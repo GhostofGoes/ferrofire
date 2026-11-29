@@ -206,6 +206,11 @@ gap of 0.0166 pu (1 Hz). The `system_frequency` block's own outputs and AGC repo
 inside one island, and the shock of closing out of phase (`close_angle` only records it). Design:
 `docs/superpowers/specs/2026-11-27-islands-design.md`.
 
+Writes to a generator's `mw`: the slack unit's `mw` (the first unit on a slack bus, `generator-1_bus-N.mw`) is
+read-only in every model, and a write is refused with "slack generator, its output is the power-flow balance". The
+refusal is fixed at load and never depends on run time: a unit that is only an island's reference while split keeps a
+writable `mw`, a write to it is acknowledged, and the solver then overrides it with the island's balance. A wired `p_set` refuses the write as before.
+
 ## Water blocks
 
 The `water` palette group lowers onto the same engine as the signal blocks: nothing in the model language is new. A

@@ -423,7 +423,8 @@ impl Drive {
                 b.id
             ));
         }
-        self.1.push((tag.clone(), wire));
+        self.1
+            .push((tag.clone(), format!("`{tag}` is driven by wire {wire}")));
         self.0.push((tag, Src::S(format!("({sym})"))));
         Ok(())
     }
