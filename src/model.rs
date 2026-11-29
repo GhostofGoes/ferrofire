@@ -258,7 +258,7 @@ struct Doc {
     /// Version 2 only: (generator device, angle state in degrees); the state is fed back to the power case each step.
     #[serde(skip)]
     island_angles: Vec<(String, String)>,
-    /// Version 2 only: (power tag, `from -> to` wire) for each tag a wire drives; writes to these are refused.
+    /// Version 2 only: (power tag, refusal reason) for each tag a wire drives and the slack `mw`; writes to these are refused.
     #[serde(skip)]
     driven: Vec<(String, String)>,
 }
@@ -344,7 +344,7 @@ pub struct Model {
     island_angles: Vec<(usize, usize)>,
     /// A power tag was written since the model values were last synced from the power state (see `apply_writes`).
     power_written: bool,
-    /// (power tag, `from -> to` wire) of each wire-driven tag (version 2 only); see `write_refusal`.
+    /// (power tag, refusal reason) of each wire-driven tag and each slack unit's `mw` (version 2 only); see `write_refusal`.
     driven: Vec<(String, String)>,
 }
 
@@ -712,6 +712,16 @@ fn compile_outputs(
     order_outputs(exprs, syms)
 }
 
+/// Refused write tags: the wire-driven ones plus each slack unit's `mw` (the solver sets it).
+fn refusals(doc: &Doc, power: Option<&PowerRt>) -> Vec<(String, String)> {
+    let slack = power.iter().flat_map(|p| p.pw.slack_mw_tags()).map(|tag| {
+        let why =
+            format!("`{tag}` is read-only: slack generator, its output is the power-flow balance");
+        (tag, why)
+    });
+    doc.driven.iter().cloned().chain(slack).collect()
+}
+
 /// Power at run time: `target = expr` drive entries, evaluated in declaration order.
 fn build_runtime(
     power: Option<PowerSlots>,
@@ -840,6 +850,7 @@ impl Model {
         let eval_order = compile_outputs(doc, &decl.outs, syms)?;
         let power = build_runtime(power, doc, syms, &mut v)?;
         let published = build_published(doc, &decl.outs, syms, power.as_ref())?;
+        let driven = refusals(doc, power.as_ref());
         let island_angles = (doc.island_angles.iter())
             .map(|(dev, st)| {
                 let g = (power.as_ref()).and_then(|p| p.pw.gen_index(dev));
@@ -869,7 +880,7 @@ impl Model {
             power,
             island_angles,
             power_written: false,
-            driven: doc.driven.clone(),
+            driven,
         })
     }
 
@@ -936,10 +947,9 @@ impl Model {
         rejected
     }
 
-    /// Why a write to `tag` is refused: a wire drives it (version 2 models only; a version 1 `drive` tag stays as is).
+    /// Why a write to `tag` is refused: a wire drives it, or it is the slack's `mw` (version 2 models only; a version 1 `drive` tag stays as is).
     pub fn write_refusal(&self, tag: &str) -> Option<String> {
-        let (_, wire) = self.driven.iter().find(|d| d.0 == tag)?;
-        Some(format!("`{tag}` is driven by wire {wire}"))
+        self.driven.iter().find(|d| d.0 == tag).map(|d| d.1.clone())
     }
 
     /// The wire type and limits a write to `tag` is judged by (None when the tag is not published or is driven).

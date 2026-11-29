@@ -743,3 +743,43 @@ fn a_preferred_island_stays_first_while_it_is_energized() {
     c.gen[1][GEN_STATUS] = 0.0; // its unit is gone: the preference lapses
     assert_eq!(pf::runpf(&c, &keep).unwrap().island, vec![1, 1, 0, 0]);
 }
+
+// ---- writes to a generator's mw ----------------------------------------------------------------------------------
+
+#[test]
+fn slack_generator_mw_write_is_refused() {
+    let mut m = Model::load(IEEE9).unwrap();
+    let tag = "generator-1_bus-1.mw";
+    let want =
+        format!("`{tag}` is read-only: slack generator, its output is the power-flow balance");
+    assert_eq!(m.write_refusal(tag).as_deref(), Some(want.as_str()));
+    assert!(!m.writable(tag) && m.write_spec(tag).is_none());
+    assert_eq!(
+        m.apply_writes(&[(tag.into(), Value::Analog(10.0))]),
+        vec![tag.to_string()]
+    );
+    m.step(m.dt);
+    assert!(matches!(m.get(tag), Some(Value::Analog(x)) if x != 10.0));
+}
+
+/// A unit that is only the reference of an island while split keeps an accepted-but-overridden mw: refusal does not
+/// depend on run-time state (docs/studio.md, "Power ports and islands").
+#[test]
+fn promoted_island_reference_mw_write_is_acked_then_overridden() {
+    let yaml = IEEE9.replace("- from: gov_3.pm\n  to: gen_3.p_set\n", "");
+    let mut m = Model::load(&yaml).unwrap();
+    let tag = "generator-1_bus-3.mw";
+    assert!(m.write_refusal(tag).is_none() && m.writable(tag));
+    for k in 0..20 {
+        if k == 10 {
+            open_ties(&mut m);
+        }
+        m.step(m.dt);
+    }
+    // unit 3 now carries island {3,5,6,7} alone (190 MW of load): the solver sets its output
+    assert!(m
+        .apply_writes(&[(tag.into(), Value::Analog(50.0))])
+        .is_empty());
+    m.step(m.dt);
+    assert!(matches!(m.get(tag), Some(Value::Analog(x)) if x > 100.0));
+}

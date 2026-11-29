@@ -325,13 +325,25 @@ impl Power {
         }
     }
 
+    /// The `mw` tag of each slack bus's first unit: the solver sets it (its output is the power-flow balance).
+    pub fn slack_mw_tags(&self) -> Vec<String> {
+        let rows = bus_rows(&self.case);
+        (self.gen_dev.iter().zip(&self.case.gen))
+            .filter(|(d, g)| {
+                let bus = g[GEN_BUS] as i64;
+                **d == gen_dev_name(1, bus) && self.bus_slack[rows[&bus]]
+            })
+            .map(|(d, _)| format!("{d}.mw"))
+            .collect()
+    }
+
     fn add_gens(&mut self) {
         let mut cnt: HashMap<i64, usize> = HashMap::new();
         for r in 0..self.case.gen.len() {
             let bus = self.case.gen[r][GEN_BUS] as i64;
             let c = cnt.entry(bus).or_insert(0);
             *c += 1;
-            let dev = format!("generator-{}_bus-{}", c, bus);
+            let dev = gen_dev_name(*c, bus);
             self.add_device(&dev, r, &GEN_FIELDS);
             self.gen_dev.push(dev);
         }
@@ -746,4 +758,9 @@ impl Power {
             }
         }
     }
+}
+
+/// Device name of the `n`th (1-based) generator on `bus`; `slack_mw_tags` matches the first unit by it.
+fn gen_dev_name(n: usize, bus: i64) -> String {
+    format!("generator-{n}_bus-{bus}")
 }

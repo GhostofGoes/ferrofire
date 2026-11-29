@@ -787,3 +787,15 @@ fn islanded_slack_hands_the_reference_to_the_most_loaded_island() {
         [true, true, false, false]
     );
 }
+
+#[test]
+fn v1_slack_mw_write_is_refused() {
+    let mut m = Model::load(&yaml_power("    \"load-1_bus-2.mw\": \"1\"\n")).unwrap();
+    let t = "generator-1_bus-1.mw";
+    assert!(m.write_refusal(t).unwrap().contains("slack generator"));
+    assert!(!m.writable(t));
+    assert_eq!(
+        m.apply_writes(&[(t.into(), Value::Analog(10.0))]),
+        vec![t.to_string()]
+    );
+}
