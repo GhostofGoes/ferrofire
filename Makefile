@@ -24,7 +24,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench
+.PHONY: siren-check helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench
 help:    # list targets
 	@grep -E '^[a-z-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -112,6 +112,9 @@ helics: dut   # ferrofire run as a HELICS federate next to a Python controller f
 physics: src-free   # bennu's OpenDSS and HELICS providers drive our field device and stock's, same registers (ww-82n; bench/physics/README.md)
 	$(IN) cargo build --release --bin ferrofire
 	sh bench/physics/run.sh $(SCENARIO)
+siren-check: src-free   # bennu's unchanged pybennu-siren on a software LabJack against ferrofire on models/soap.yaml, both directions (docs/siren.md; SAMPLES=300 for the report numbers)
+	$(IN) cargo build --release --bin ferrofire
+	sh bench/siren/run.sh
 conformance-selftest:   # prove the harness fails on a damaged and on an empty capture (negative control)
 	$(TP) SELFTEST=1 conformance/run.sh dnp3
 
