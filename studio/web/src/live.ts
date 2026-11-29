@@ -1,6 +1,6 @@
 // The pure parts of the live run view, and the three calls the view makes.
 import { useEffect, useState } from "react";
-import { api, ApiError, type Issue, type RunEvent, type TagInfo } from "./api";
+import { api, ApiError, type HwCheck, type Issue, type RunEvent, type TagInfo } from "./api";
 
 export type Control =
   | { tag: string; kind: "switch" }
@@ -62,11 +62,15 @@ export const issuesOf = (e: unknown): Issue[] => {
 
 const base = (name: string) => `/api/diagrams/${encodeURIComponent(name)}`;
 
-/** Start a run and fetch its first event, so the live view opens at once. */
-export async function startRun(name: string): Promise<RunEvent | undefined> {
-  await api("POST", `${base(name)}/run`, {});
+/** Start a run and fetch its first event, so the live view opens at once. `hardware` drives the diagram's devices. */
+export async function startRun(name: string, hardware = false): Promise<RunEvent | undefined> {
+  await api("POST", `${base(name)}/run`, hardware ? { hardware } : {});
   return api<RunEvent>("GET", `${base(name)}/run`).catch(() => undefined);
 }
 export const stopRun = (name: string) => api("DELETE", `${base(name)}/run`);
 export const writeTags = (name: string, writes: { tag: string; value: number | boolean }[]) =>
   api<{ refused: { tag: string; reason: string }[] }>("POST", `${base(name)}/run/writes`, { writes });
+/** Connect to the diagram's hardware and poll it once; nothing is written. */
+export const checkHardware = (name: string) => api<HwCheck>("POST", `${base(name)}/hardware/check`, {});
+/** Write every output its safe value and stop writing; the run goes on. */
+export const disarmRun = (name: string) => api("POST", `${base(name)}/run/disarm`, {});

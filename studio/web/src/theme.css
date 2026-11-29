@@ -193,3 +193,9 @@ header .btn[aria-pressed="true"] { border-color: #93c5fd; }
 .subsystem { position: absolute; top: 0; left: 0; pointer-events: none; border: 1.5px dashed var(--c); border-radius: 12px; background: color-mix(in srgb, var(--c) 6%, transparent); z-index: -1; }
 .subsystem span { position: absolute; top: 4px; left: 10px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase; color: var(--c); }
 .toast .undo { background: none; border: 0; padding: 0; color: #93c5fd; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+
+.steps { display: flex; gap: 12px; list-style: none; padding: 0; margin: 0 0 8px; font-size: 11.5px; color: var(--sub, #64748b); }
+.steps .on { font-weight: 700; color: var(--ink); }
+.dev { border: 1px solid var(--border2); border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; }
+.hwbar { display: flex; align-items: center; gap: 12px; padding: 6px 12px; font-weight: 700; background: #dc2626; color: #fff; }
+.hwbar.off { background: var(--panel); color: var(--ink); border-bottom: 1px solid var(--border2); font-weight: 400; }

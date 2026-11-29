@@ -1,0 +1,79 @@
+# Hardware in the loop
+
+Design: [superpowers/specs/2026-11-28-hil-bridge-design.md](superpowers/specs/2026-11-28-hil-bridge-design.md). Part 1 (here): the field
+device bridges a LabJack T4 over Modbus TCP, replacing bennu's Siren on the SOAP rig. Part 2 (hardware blocks in the model) and the Arduino
+UNO Q loopback rig are below.
+
+## Part 1: the field device bridges a LabJack T4
+
+A T4 on Ethernet is a Modbus TCP server. Its analog pins are 32-bit floats over two registers (high word first), its digital lines 0/1
+registers, and it answers a request in a few milliseconds, so the field device's `fep` mode can poll it every 20 ms instead of Siren's
+0.5 s and tie each pin to a simulation tag.
+
+| Pin | Modbus address | Type | `<type>` | Direction |
+|---|---|---|---|---|
+| AIN0 to AIN3 | 0, 2, 4, 6 | float32 | `f32` | read (input-register) |
+| DAC0, DAC1 | 1000, 1002 | float32 | `f32` | read and write (holding-register) |
+| FIO4 to FIO7 | 2004 to 2007 | 0 or 1 | `binary` | read and write (holding-register) |
+
+(LabJack's published Modbus map: `AIN#(0:13)` FLOAT32 at 0, `DAC#(0:1)` FLOAT32 at 1000, `DIO#(0:22)` UINT16 at 2000; on the T4 FIO4 to FIO7
+are DIO4 to DIO7. A line is read or written as it is configured on the T4 itself: set a line to output in LJM or LabJack's Kipling before
+the bridge drives it.)
+
+A 32-bit point is the number itself in its tag: `<type>f32</type>` on a register element, `<word-order>big</word-order>` (the default; `little`
+for a device that sends the low word first). One poll reads each run of contiguous registers in one request; one write is one FC16 of the
+two registers. See [field-device-clients.md](field-device-clients.md) for the keys.
+
+### Swapping Siren out of the SOAP rig
+
+The SOAP topology runs `siren` in a VM with `siren.json` (the simulation's REP `tcp://172.16.1.2:5555` and publish group
+`239.0.0.1:40000`) and `s7-labjack.json` (T4 pins). To bridge the T4 with the field device instead:
+
+1. Plug the T4 into the rig's network with a fixed address instead of USB (LabJack's Kipling sets the Ethernet configuration), and note it.
+2. Copy `examples/hil/soap-labjack-t4.xml`. It does what `siren.json` plus `s7-labjack.json` do: FIO6 and AIN0 (0 to 5 V) become
+   `branch-1_243-244.active` and `generator-1_bus-243.mw`; those two tags go out to FIO4 and DAC0, 0 to 100 scaled to 0 to 5 V (`mw_to_sim
+   = ain0 * 20`, `dac0 = mw_from_sim * 0.05` in its `<logic>`).
+3. Replace `T4_IP_PLACEHOLDER` with the T4's address, and the `<input>` (publish group) and `<output>` (REP) endpoints if the rig's differ. While the T4 does not answer (`t4_up` is 0), the file's logic holds the two to-simulation tags at their last value, so a wrong address or an unplugged cable does not open the branch or zero the generator; still check the address first.
+4. Run `ferrofire field-device` with the file as its file option on the machine that replaces the Siren VM (any machine that reaches the T4,
+   the provider's REP and the publish group), and stop Siren: two writers on one T4 pin fight.
+
+The example sets a 10 ms `<cycle-time>` and a 20 ms `<scan-rate>`: polls and write-downs run on the cycle tick, so a scan under the
+cycle-time is the cycle-time, and a smaller cycle-time shortens the delay from a model write to the device output by about one cycle.
+
+### Delay
+
+Measured by `cargo test --test hil_fd -- --ignored --nocapture` against a fake T4 on 127.0.0.1 and a `ferrofire run` model publishing every
+0.1 s ([bench/results/hil-fd.md](bench/results/hil-fd.md)), next to Siren's figures from `make siren-check` (bead `ferrofire-1ik`).
+
+## Part 2: hardware blocks in the model
+
+A diagram's `modbus_device`, `labjack_t4` and `arduino_modbus` blocks are driven over Modbus TCP by one thread per device; the tick only reads the
+latest inputs and hands over the latest outputs, so it never waits on a device. They are driven only by `ferrofire run` (unless `--no-hardware`) and by a
+studio run armed in Hardware mode ([studio.md](studio.md)); `check`, `bench`, `explain`, `simulate` and a run started over MCP never open a socket. A clean
+stop and Disarm write every output's `safe` value; a block with `watchdog` is rewritten at least every 200 ms, whatever its `period_ms`. Stopping `ferrofire studio` with SIGINT or SIGTERM stops its runs the same way; a kill -9 cannot.
+
+## The Arduino UNO Q loopback rig
+
+[hardware/arduino/README.md](../hardware/arduino/README.md) has the board's map, its documentation findings, wiring, flashing and the safety notes. In short:
+the UNO Q's Linux side serves the Modbus map (A0..A3 float32 volts at 0..6, DAC0 float32 at 1000, D2..D5 at 2002..2005, D6..D9 coils at 2006..2009), with
+a 1 s watchdog that zeroes DAC0 and D6..D9. Jumper A0 (the DAC pin) to A2 and D6 to D2, then:
+
+- `make hil-arduino-fake`: the check against a software fake of the board on 127.0.0.1 (ff-physics container, the release ferrofire), then the same
+  with ferrofire in another container, then a negative control (a DAC 5 % of span off must fail). No hardware; passes here.
+- `make hil-arduino HOST=<board ip>`: the same check against the real board. Not run here: the board is the user's.
+
+`bench/hil/arduino_check.py` runs ferrofire on `models/hil-loopback.yaml` (dt 2 ms, scan 20 ms) and ramps DAC0 through 0.5 to 3.0 V in 0.25 V steps and toggles D6.
+It requires the read-back on A2 within 2 % of the 3.3 V span (5 % with `--pwm`, the PWM and RC filter fallback) and D2 following D6 within 3 scan periods
+(60 ms) at p99, and prints p50, p99 and max of both round trips. Results: [bench/results/hil-arduino.md](bench/results/hil-arduino.md).
+
+Why the model's dt is 2 ms: the loop is one model step, one device cycle writing the output and polling, a second cycle's poll that sees it, and a step. At dt 20 ms
+the digital p99 was 100 ms, at 5 ms 64 ms (over the 60 ms bound), at 2 ms with the server pushing a written output to the board at once, 26 to 35 ms.
+ferrofire idles at about 0.7 % of a core at dt 2 ms.
+
+### The Jetson as the simulator box
+
+The user's NVIDIA Jetson Orin Nano Super (linux/arm64, like the ff-rust container) can run ferrofire next to the board: copy the release binary and
+`models/hil-loopback.yaml` to it, point the model's `endpoint` at the UNO Q, run `ferrofire run hil-loopback.yaml`, and run
+`make hil-arduino HOST=<uno ip> FERROFIRE_HOST=<jetson ip>` (or `bench/hil/arduino_check.py --ferrofire-host <jetson ip>`) so the check drives a ferrofire that runs
+elsewhere. Details and the Jetson-only variant: [hardware/arduino/README.md](../hardware/arduino/README.md). The second leg of `make hil-arduino-fake` is this shape
+(ferrofire and the check in separate containers). The Jetson's own loop is not measured here: the hardware is not reachable.

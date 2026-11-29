@@ -17,6 +17,7 @@ pub mod groundtruth;
 pub mod gt;
 pub mod helics;
 pub mod hint;
+pub mod hw;
 pub mod log;
 pub mod model;
 pub mod power;

@@ -3,7 +3,7 @@
 
 use super::actions::{self, Bases, CaseFormat, SimError, SimRequest};
 use super::assets::{self, Table};
-use super::run::{publish_interval, RunError, RunEvent, Runs};
+use super::run::{self, publish_interval, RunError, RunEvent, Runs};
 use super::workspace::{
     edit_shared, name_ok, Edited, Event, EventKind, Op, Shared, Workspace, WsError,
 };
@@ -67,6 +67,8 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
             get(run_status).post(run_start).delete(run_stop),
         )
         .route("/api/diagrams/{name}/run/writes", post(run_writes))
+        .route("/api/diagrams/{name}/run/disarm", post(run_disarm))
+        .route("/api/diagrams/{name}/hardware/check", post(hardware_check))
         .route("/api/runs", get(run_list))
         .route("/api/import", post(import))
         .route("/api/bundles/{file}", get(download))
@@ -449,17 +451,20 @@ impl From<RunError> for ApiErr {
 #[derive(Deserialize)]
 struct RunStart {
     publish_ms: Option<u64>,
+    /// Open and drive the diagram's hardware (the page asks for this only after the arm walk-through).
+    #[serde(default)]
+    hardware: bool,
 }
 
 async fn run_start(State(st): State<AppState>, Path(name): Path<String>, b: Bytes) -> Res {
     let r: RunStart = body(&b)?;
     let (d, rev) = st.ws.lock().unwrap().get(&name)?;
     let (runs, dir) = (st.runs.clone(), st.cfg.dir.clone());
-    let publish = publish_interval(r.publish_ms);
+    let (publish, hardware) = (publish_interval(r.publish_ms), r.hardware);
     let ws = st.ws.clone();
     let tags = blocking(move || {
         let alive = || ws.lock().unwrap().get(&name).is_ok();
-        runs.start(&name, &d, rev, &dir, publish, alive)
+        runs.start(&name, &d, rev, &dir, publish, hardware, alive)
     })
     .await??;
     ok(json!({ "tags": tags }))
@@ -486,6 +491,20 @@ async fn run_stop(State(st): State<AppState>, Path(name): Path<String>) -> Res {
     let runs = st.runs.clone();
     blocking(move || runs.stop(&name, "stopped")).await??;
     ok(json!({}))
+}
+
+async fn run_disarm(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let runs = st.runs.clone();
+    blocking(move || runs.disarm(&name)).await??;
+    ok(json!({}))
+}
+
+/// Connect to the diagram's hardware and poll it once; nothing is written.
+async fn hardware_check(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    let d = snapshot(&st, &name)?;
+    let dir = st.cfg.dir.clone();
+    let devices = blocking(move || run::hardware_check(&d, &dir)).await??;
+    ok(json!({ "devices": devices }))
 }
 
 async fn run_status(State(st): State<AppState>, Path(name): Path<String>) -> Res {
@@ -583,12 +602,28 @@ fn sse_event(r: Result<Event, BroadcastStreamRecvError>) -> Result<sse::Event, I
     })
 }
 
+/// Disarms the armed runs when dropped.
+struct Disarmer(Arc<Runs>);
+
+impl Drop for Disarmer {
+    fn drop(&mut self) {
+        self.0.disarm_all();
+    }
+}
+
 async fn events(
     State(st): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
     let rx = st.ws.lock().unwrap().subscribe();
     let runs = BroadcastStream::new(st.runs.subscribe()).map(run_event);
-    Sse::new(BroadcastStream::new(rx).map(sse_event).merge(runs)).keep_alive(KeepAlive::default())
+    let guard = Disarmer(st.runs.clone());
+    let stream = BroadcastStream::new(rx).map(sse_event).merge(runs);
+    // the page's live connection closing (a reload, a closed tab) disarms every armed run
+    let stream = stream.map(move |e| {
+        let _held = &guard;
+        e
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 #[cfg(test)]

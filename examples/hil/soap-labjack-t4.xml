@@ -1,0 +1,62 @@
+<!--
+  The SOAP rig's Siren VM (siren.json + s7-labjack.json in sceptre-phenix-topologies/soap/injects/siren/) as one field device:
+  a LabJack T4 on Ethernet (not USB) polled every 20 ms instead of every 0.5 s, no Python in between.
+
+    T4 FIO6 and AIN0 (0 to 5 V)  ->  branch-1_243-244.active and generator-1_bus-243.mw in the simulation
+    those two tags               ->  T4 FIO4 and DAC0 (0 to 100 scaled to 0 to 5 V)
+
+  While the T4 is not answering (`t4_up` is 0: wrong address, cable out, still booting) the two to-simulation tags hold their last value
+  instead of publishing the zeros that FIO6 and AIN0 read before the first poll. Still check the address before you start.
+
+  Edit the three endpoints, then start `ferrofire field-device` with this file as its file option.
+  Docs: docs/hil.md.  The T4's register map: AIN# FLOAT32 at 0, 2, ...; DAC# FLOAT32 at 1000, 1002; DIO# UINT16 at 2000 + n
+  (FIO4 to FIO7 are DIO4 to DIO7).  A 32-bit float is two registers, the high word first (<word-order> big, the default).
+-->
+<SCEPTRE>
+  <field-device>
+    <name>soap-labjack-t4</name>
+    <!-- the cycle is how often the FEP looks for changes to write down; keep it at or below the scan rate -->
+    <cycle-time>10</cycle-time>
+    <tags>
+      <!-- from the simulation (published by ferrofire run / the provider) -->
+      <external-tag><name>branch_from_sim</name><io>I0</io><type>binary</type></external-tag>
+      <external-tag><name>mw_from_sim</name><io>I1</io><type>analog</type></external-tag>
+      <!-- to the simulation -->
+      <external-tag><name>branch_to_sim</name><io>O0</io><type>binary</type></external-tag>
+      <external-tag><name>mw_to_sim</name><io>O1</io><type>analog</type></external-tag>
+    </tags>
+    <comms>
+      <modbus-client>
+        <mode>fep</mode>
+        <modbus-connection>
+          <!-- the T4's own address: replace T4_IP_PLACEHOLDER (it listens on Modbus TCP port 502) -->
+          <endpoint>tcp://T4_IP_PLACEHOLDER:502</endpoint>
+          <unit-id>1</unit-id>
+          <scan-rate>0.02</scan-rate>
+          <status-tag>t4_up</status-tag>
+          <input-register><address>0</address><type>f32</type><tag>ain0</tag></input-register>
+          <holding-register><address>1000</address><type>f32</type><tag>dac0</tag></holding-register>
+          <holding-register><address>2004</address><type>binary</type><tag>fio4</tag></holding-register>
+          <holding-register><address>2006</address><type>binary</type><tag>fio6</tag></holding-register>
+        </modbus-connection>
+      </modbus-client>
+    </comms>
+    <!-- the simulation, as in the SOAP topology: its publish group and its REP (the provider is 172.16.1.2) -->
+    <input>
+      <endpoint>udp://239.0.0.1:40000</endpoint>
+      <binary><id>I0</id><name>branch-1_243-244.active</name></binary>
+      <analog><id>I1</id><name>generator-1_bus-243.mw</name></analog>
+    </input>
+    <output>
+      <endpoint>tcp://172.16.1.2:5555</endpoint>
+      <binary><id>O0</id><name>branch-1_243-244.active</name></binary>
+      <analog><id>O1</id><name>generator-1_bus-243.mw</name></analog>
+    </output>
+    <logic>
+      branch_to_sim = t4_up * fio6 + (1 - t4_up) * branch_to_sim
+      mw_to_sim = t4_up * ain0 * 20 + (1 - t4_up) * mw_to_sim
+      fio4 = branch_from_sim
+      dac0 = mw_from_sim * 0.05
+    </logic>
+  </field-device>
+</SCEPTRE>

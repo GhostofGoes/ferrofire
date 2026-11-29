@@ -28,7 +28,8 @@ beforeEach(async () => {
   list = [{ name: "a", rev: 1, blocks: 1 }];
   h.api.mockReset();
   h.api.mockImplementation(async (m: string, p: string, b?: { name: string }) => {
-    if (p === "/api/blocks") return [];
+    if (p === "/api/blocks") return [{ name: "gain", group: "hardware", doc: "", ports: [], params: [] }];
+    if (p.endsWith("/hardware/check")) return { devices: [{ block: "b0", endpoint: "127.0.0.1:1", ok: true, outputs: [], watchdog: false, inputs: [] }] };
     if (p === "/api/diagrams" && m === "POST") {
       list = [...list, { name: b!.name, rev: 1, blocks: 0 }];
       return { rev: 1 };
@@ -74,5 +75,30 @@ describe("App", () => {
     expect(t.textContent).toBe("Error: boom");
     await act(async () => t.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(host.querySelector(".toast")).toBeNull();
+  });
+
+  it("hardware mode is passed to the run, and a refused start turns it off again", async () => {
+    await change(host.querySelector("select")!, "a", HTMLSelectElement.prototype);
+    const btn = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(label)) as HTMLButtonElement;
+    const click = (label: string) => act(async () => btn(label).click());
+    const arm = async () => {
+      await click("Hardware mode");
+      for (let i = 0; i < 3; i++) await click("Next");
+      await click("Confirm");
+      expect(btn("Hardware mode").getAttribute("aria-pressed")).toBe("true");
+    };
+    const base = h.api.getMockImplementation()!;
+    h.api.mockImplementation(async (m: string, p: string, b?: unknown) => {
+      if (m === "POST" && p.endsWith("/run")) throw new Error("refused");
+      return base(m, p, b as { name: string });
+    });
+    await arm();
+    await click("Run live");
+    expect(h.api).toHaveBeenCalledWith("POST", "/api/diagrams/a/run", { hardware: true });
+    expect(btn("Hardware mode").getAttribute("aria-pressed")).toBe("false");
+    // the next Run live is a plain one until the operator walks through again
+    h.api.mockClear();
+    await click("Run live");
+    expect(h.api).toHaveBeenCalledWith("POST", "/api/diagrams/a/run", {});
   });
 });

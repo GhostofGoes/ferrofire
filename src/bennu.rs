@@ -423,7 +423,7 @@ pub fn send_all(
     (dropped, last)
 }
 
-const USAGE: &str = "ferrofire run [model.yaml | --model model.yaml] [--server tcp://0.0.0.0:5555] [--publish 'udp://*;239.0.0.1:40000'] [--publish-tags 'ENDPOINT=a,b,c' | 'ENDPOINT=@config.xml']... [--rate 0.1] [--gt-addr HOST:PORT [--gt-stale-after 2]] [--stamp-writes]";
+const USAGE: &str = "ferrofire run [model.yaml | --model model.yaml] [--server tcp://0.0.0.0:5555] [--publish 'udp://*;239.0.0.1:40000'] [--publish-tags 'ENDPOINT=a,b,c' | 'ENDPOINT=@config.xml']... [--rate 0.1] [--gt-addr HOST:PORT [--gt-stale-after 2]] [--stamp-writes] [--no-hardware]";
 
 pub fn main(args: RunArgs) {
     exit_on_err("run", USAGE, run(args));
@@ -473,6 +473,9 @@ pub struct RunArgs {
     /// Print an `Applied:` line per accepted write: when it was applied and when the step that re-solved it finished (unix ns)
     #[arg(long)]
     pub stamp_writes: bool,
+    /// Do not open any `hardware:` device of the model: its inputs read their `initial` and nothing is written
+    #[arg(long)]
+    pub no_hardware: bool,
     #[command(flatten)]
     pub helics: crate::helics::Cli,
 }
@@ -802,6 +805,18 @@ fn resolved_slices(
         .collect()
 }
 
+/// Open the model's hardware devices unless `--no-hardware`.
+fn start_hardware(a: &RunArgs, model: &mut Model) {
+    if a.no_hardware || model.hardware_count() == 0 {
+        return;
+    }
+    model.enable_hardware();
+    println!(
+        "Info: ferrofire run: driving {} hardware device(s); --no-hardware turns them off",
+        model.hardware_count()
+    );
+}
+
 fn run(a: RunArgs) -> Result<(), String> {
     STAMP.store(a.stamp_writes, Ordering::Relaxed);
     let mut model = load_model(a.path())?;
@@ -833,9 +848,11 @@ fn run(a: RunArgs) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join("; ")
     );
+    start_hardware(&a, &mut model);
     let every = ((period / model.dt).round() as u64).max(1);
     let ran = crate::helics::run_engine(&a.helics, a.path(), &mut model, &sh, &targets, every);
     let _ = rep_t.join();
+    model.stop_hardware();
     crate::log::stop();
     println!("Info: stopped");
     ran

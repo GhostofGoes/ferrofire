@@ -24,7 +24,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench
+.PHONY: siren-check helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake
 help:    # list targets
 	@grep -E '^[a-z-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -88,6 +88,14 @@ bench-maxrate: image   # maximum publish rate, ferrofire provider -> ferrofire f
 	SECS=10 python3 bench/maxrate/run.py
 bench-maxrate-control: image   # grid flip latency at each engine dt (bench/run_control.py DT_MS; about 1 h) -> docs/bench/results/maxrate/control/dt<ms>
 	for d in 50 20 10 5 2 1; do DT_MS=$$d REPS=3 RS=1,10 CELLS=breaker:seq:100,breaker:sim:100 OUTDIR=docs/bench/results/maxrate/control/dt$$d python3 bench/run_control.py || exit 1; done
+hil-arduino-fake: src-free   # the UNO Q loopback check against a software fake (bench/hil/run.sh): local, ferrofire in another container, and a broken-DAC negative control
+	$(IN) cargo build --release --bin ferrofire
+	sh bench/hil/run.sh
+hil-arduino: image src-free   # the loopback check against the real board: make hil-arduino HOST=<board ip> [PORT=502] [FERROFIRE_HOST=<jetson ip>] [PWM=1]
+	@test -n "$(HOST)" || { echo "usage: make hil-arduino HOST=<board ip> [PORT=502] [FERROFIRE_HOST=<jetson ip>] [PWM=1]"; exit 2; }
+	$(IN) cargo build --release --bin ferrofire
+	docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src:ro -w /src ff-physics:22.04 python3 -B bench/hil/arduino_check.py --uno $(HOST):$(or $(PORT),502) \
+	  --ferrofire-bin target-linux/release/ferrofire $(if $(FERROFIRE_HOST),--ferrofire-host $(FERROFIRE_HOST)) $(if $(PWM),--pwm)
 bench-dg-report:   # docs/bench/datagram-v1-bench.md from the datagram v1 raw results
 	python3 bench/dg_report.py
 FUZZ_TARGETS := request datagram expr model fd_datagram fd_config fd_cmdif fd_modbus fd_modbus_client fd_dnp3 fd_dnp3_master fd_iec61850 fd_iccp fd_mqtt fd_scpi fd_hislip fd_vxi11
