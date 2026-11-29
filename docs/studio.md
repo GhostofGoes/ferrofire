@@ -175,6 +175,37 @@ The editor holds no block semantics: types, groups, ports, parameters, tags and 
 `make web-e2e` drives it in Chrome against a studio in a container (build a diagram, an agent edit arriving, issues, dark
 mode, tripping a breaker live on `ieee9`, reattaching after a reload, a refused write).
 
+## Power ports and islands
+
+Ports added with islands (all read-only outputs):
+
+| Block | Port | Meaning |
+|---|---|---|
+| generator | `island` | its island number: 0 off or dead, 1 the reference island, 2 and up the other energized islands |
+| generator | `dw`, `hz` | speed deviation (pu) and frequency of its island, from the `system_frequency` block; 0 with no such block |
+| line, transformer, breaker | `sync_angle` | degrees, wrapped to (-180, 180]: bus angle at the `a` end minus the `b` end while the branch is open between two different energized islands, else 0 |
+| line, transformer, breaker | `sync_slip_hz` | frequency of the `a` island minus the `b` island under the same condition, else 0 (0 with no `system_frequency`) |
+| line, transformer, breaker | `close_angle` | the `sync_angle` the branch had when it was last closed; 0 until then |
+
+A breaker's ports are those of the branch it names.
+
+An island is a set of buses joined by closed branches. Every island with an in-service generator stays energized and
+is solved on its own; an island with none reads 0 V. When a grid splits, island 1 is the most loaded one (sum of bus
+load, ties by the in-service `pmax` sum, then the lowest bus row); while it stays split and that island keeps a unit it
+stays island 1 even if load moves to the other, so the system frequency never jumps between islands. An unsplit grid is
+island 1 and publishes what it always did. A unit that is out of service follows the speed and angle of the island its
+bus is in, so it rejoins without a step. The
+reference bus of an island is its slack if that has an in-service unit, else the bus of its largest unit. Each unit
+carries a speed and a phase angle state; units in one island share a speed, and the published bus angles of an island
+other than 1 move by that island's angle minus island 1's; that offset is accumulated phase, not wrapped, so while
+split those `bus-N.angle` values keep growing (about 360 degrees per Hz of slip per second) and only `sync_angle` is
+wrapped to (-180, 180]. When two islands join, the units' speeds and angles are
+pulled together with time constant `max(0.1, 2 * dt)` seconds, so the merged frequency settles to the inertia-weighted
+mean instead of jumping: after 5 time constants about 0.7 % of the gap is left, after 11 it is below 1e-6 pu for a
+gap of 0.0166 pu (1 Hz). The `system_frequency` block's own outputs and AGC report island 1; each governor follows the island of the unit it drives. Not modelled: swing between machines
+inside one island, and the shock of closing out of phase (`close_angle` only records it). Design:
+`docs/superpowers/specs/2026-11-27-islands-design.md`.
+
 ## Water blocks
 
 The `water` palette group lowers onto the same engine as the signal blocks: nothing in the model language is new. A

@@ -2,7 +2,7 @@
 //! case (`power:` of the lowered doc). A wired input becomes a `power.drive` entry on the bennu tag; each output
 //! port is an expression over the bennu tags, so the lowered signal `block.port` reads like any other.
 
-use super::{end, num, signal, text, Block, Diagram, Dir, Doc, Drivers, PortKind, Wire};
+use super::{end, freq, num, signal, text, Block, Diagram, Dir, Doc, Drivers, PortKind, Wire};
 use crate::model::{Kind, Ordered, PowerDef, Src};
 use crate::power::case::{BusType, IBranch, IBus, IGen, Inline};
 use crate::power::{Islands, Power};
@@ -249,13 +249,13 @@ fn flows(b: &Block, (vf, vt, af, at): (&str, &str, &str, &str)) -> (String, Stri
     (p, q)
 }
 
-fn bus_tag(n: i64, field: &str) -> String {
+pub(super) fn bus_tag(n: i64, field: &str) -> String {
     format!("`bus-{n}`.{field}")
 }
 
 type Ports = Vec<(&'static str, String)>;
 
-fn branch_outputs(b: &Block, dev: &Devices) -> Ports {
+fn branch_outputs(d: &Diagram, b: &Block, dev: &Devices) -> Ports {
     let (f, t, name) = &dev.branch[&b.id];
     let on = format!("`{name}`.active");
     let (p, q) = flows(
@@ -272,11 +272,77 @@ fn branch_outputs(b: &Block, dev: &Devices) -> Ports {
         bus_tag(*f, "voltage"),
         bus_tag(*t, "voltage")
     );
-    vec![
+    let mut ports = vec![
         ("p_from", format!("(({live}) ? {p} : 0)")),
         ("q_from", format!("(({live}) ? {q} : 0)")),
         ("active", on),
+    ];
+    ports.extend(sync_ports(d, b, &dev.branch[&b.id]));
+    ports
+}
+
+/// `sync_angle` and `sync_slip_hz` of a branch (a breaker's is the branch it names), `close_angle` its latch. They
+/// read what a sync-check relay does: nonzero only while the branch is open between two different energized islands.
+/// `sync_raw` is the angle across the two islands whether or not the branch is open; it is the cached value of the
+/// last full evaluation, which is what `latch` reads after a close.
+fn sync_ports(d: &Diagram, b: &Block, (f, t, name): &(i64, i64, String)) -> Ports {
+    if !can_split(d) {
+        return ["sync_raw", "sync_angle", "sync_slip_hz", "close_angle"]
+            .map(|p| (p, "0".to_string()))
+            .into();
+    }
+    let (isl_f, isl_t) = (bus_tag(*f, "island"), bus_tag(*t, "island"));
+    let apart = format!("{isl_f} > 0 && {isl_t} > 0 && {isl_f} != {isl_t}");
+    let diff = format!("{} - {}", bus_tag(*f, "angle"), bus_tag(*t, "angle"));
+    // wrapped to (-180, 180]: 180 - ((180 - a) mod 360)
+    let wrap = format!("180 - ((180 - ({diff})) - 360 * floor((180 - ({diff})) / 360))");
+    let slip = d
+        .blocks
+        .iter()
+        .find(|s| s.ty == "system_frequency")
+        .map_or("0".into(), |sf| {
+            let dw = |i: &str| freq::island_dw(d, sf, i);
+            format!(
+                "{} * ({} - {})",
+                freq::opt(sf, "f0", 60.0),
+                dw(&isl_f),
+                dw(&isl_t)
+            )
+        });
+    let open = format!("`{name}`.active == 0");
+    vec![
+        ("sync_raw", format!("(({apart}) ? {wrap} : 0)")),
+        ("sync_angle", format!("(({open}) ? {}.sync_raw : 0)", b.id)),
+        (
+            "sync_slip_hz",
+            format!("(({open} && {apart}) ? {slip} : 0)"),
+        ),
+        ("close_angle", format!("{}.close_at", b.id)),
     ]
+}
+
+/// Only a diagram with two units can hold two energized islands; with fewer the sync ports are constant 0.
+fn can_split(d: &Diagram) -> bool {
+    d.blocks.iter().filter(|g| g.ty == "generator").count() > 1
+}
+
+/// The `close_angle` latch of a branch-like block: the sync angle of the last evaluation before the branch closed.
+/// The close reaches `active` and the solver before the step's resets run, but the output `sync_raw` is still what
+/// the last evaluation left (the islands merge only in the next evaluation), so the reset reads exactly the last
+/// published angle; in any other state `sync_raw` is 0 on a closed branch.
+/// A close at exactly 0 or a multiple of 360 degrees (`sync_raw` == 0) is not latched: `close_angle` keeps the
+/// previous close's angle. With real slip that angle is never hit exactly.
+fn latch(d: &Diagram, b: &Block, dev: &Devices, doc: &mut Doc) {
+    if !can_split(d) {
+        return;
+    }
+    let Some((_, _, name)) = branch_of(b, dev) else {
+        return;
+    };
+    let (raw, close) = (format!("{}.sync_raw", b.id), format!("{}.close_at", b.id));
+    signal::ode(doc, &close, "0".into(), "0".into());
+    doc.resets
+        .push((close, format!("`{name}`.active != 0 && {raw} != 0"), raw));
 }
 
 /// The output ports of one power block as (port, expression).
@@ -289,13 +355,19 @@ fn outputs(b: &Block, net: &Net, dev: &Devices, drv: &Drivers) -> Result<Ports, 
                 ("angle", bus_tag(n, "angle")),
             ]
         }
-        "line" | "transformer" => branch_outputs(b, dev),
-        "breaker" => vec![("closed", format!("`{}`.active", breaker_branch(b, dev)?.2))],
+        "line" | "transformer" => branch_outputs(net.d, b, dev),
+        "breaker" => {
+            let br = breaker_branch(b, dev)?;
+            let mut p = vec![("closed", format!("`{}`.active", br.2))];
+            p.extend(sync_ports(net.d, b, br));
+            p
+        }
         "generator" => {
             let (n, name) = &dev.gen[&b.id];
             vec![
                 ("p", format!("`{name}`.mw")),
                 ("q", format!("`{name}`.mvar")),
+                ("island", format!("`{name}`.island")),
                 (
                     "online",
                     format!("`{name}`.active && {} > 0", bus_tag(*n, "voltage")),
@@ -316,6 +388,15 @@ fn load_outputs(b: &Block, net: &Net, drv: &Drivers) -> Result<Ports, String> {
         false => "0".into(),
     };
     Ok(vec![("p", rd("p", "mw")), ("q", rd("q", "mvar"))])
+}
+
+/// The branch a line, transformer or breaker stands for.
+fn branch_of<'a>(b: &Block, dev: &'a Devices) -> Option<&'a (i64, i64, String)> {
+    match b.ty.as_str() {
+        "line" | "transformer" => dev.branch.get(&b.id),
+        "breaker" => breaker_branch(b, dev).ok(),
+        _ => None,
+    }
 }
 
 /// The branch a breaker's `on` names.
@@ -398,6 +479,20 @@ fn tag_names(inline: &Inline, drive: &[(String, Src)]) -> Result<Vec<String>, St
     Ok((0..p.n_tags()).map(|i| p.tag_name(i).to_string()).collect())
 }
 
+/// Bennu device name of every generator block, by block id.
+pub(super) fn gen_devices(d: &Diagram) -> Result<HashMap<String, (i64, String)>, String> {
+    if !d.blocks.iter().any(|b| is_power(&b.ty)) {
+        return Ok(HashMap::new());
+    }
+    let net = Net {
+        d,
+        at: attachments(d)?,
+        numbers: numbers(d)?,
+    };
+    let (_, dev) = case_of(&net)?;
+    Ok(dev.gen)
+}
+
 /// Lower every power block into `doc`; returns the power tags to publish after the Output-block tags.
 pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<Vec<String>, String> {
     if !d.blocks.iter().any(|b| is_power(&b.ty)) {
@@ -410,6 +505,7 @@ pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<Vec<Str
     };
     let (inline, dev) = case_of(&net)?;
     for b in d.blocks.iter().filter(|b| is_power(&b.ty)) {
+        latch(d, b, &dev, doc);
         let ports = outputs(b, &net, &dev, drv)?;
         doc.outputs.0.extend(
             ports

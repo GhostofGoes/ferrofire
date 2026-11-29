@@ -255,6 +255,9 @@ struct Doc {
     /// Version 2 only: (state, expression) pairs that set a state from the first evaluation of the outputs.
     #[serde(skip)]
     seeds: Vec<(String, String)>,
+    /// Version 2 only: (generator device, angle state in degrees); the state is fed back to the power case each step.
+    #[serde(skip)]
+    island_angles: Vec<(String, String)>,
     /// Version 2 only: (power tag, `from -> to` wire) for each tag a wire drives; writes to these are refused.
     #[serde(skip)]
     driven: Vec<(String, String)>,
@@ -285,10 +288,14 @@ struct Bound {
     min: f64,
     max: f64,
 }
+/// The power case with the slots of its published tags and of its internal island symbols.
+type PowerSlots = (Power, Vec<usize>, Vec<usize>);
 /// Power block at run time: `slots[i]` is the value slot of power tag `i`.
 struct PowerRt {
     pw: Power,
     slots: Vec<usize>,
+    /// Slots of `Power::island_symbols`: internal, not published.
+    island_slots: Vec<usize>,
     drive: Vec<(usize, Node)>,
     max_interval: f64,
     last_solve: f64,
@@ -298,6 +305,9 @@ impl PowerRt {
     fn sync(&self, v: &mut [f64]) {
         for (i, &s) in self.slots.iter().enumerate() {
             v[s] = self.pw.get(i);
+        }
+        for (i, &s) in self.island_slots.iter().enumerate() {
+            v[s] = self.pw.island_value(i);
         }
     }
 }
@@ -330,6 +340,8 @@ pub struct Model {
     eval_order: Vec<(usize, Node)>, // output slots with their expression, dependency order
     published: Vec<(String, Kind, usize)>,
     power: Option<PowerRt>,
+    /// (generator index in the power case, slot of its angle state in degrees), applied after each step's states.
+    island_angles: Vec<(usize, usize)>,
     /// A power tag was written since the model values were last synced from the power state (see `apply_writes`).
     power_written: bool,
     /// (power tag, `from -> to` wire) of each wire-driven tag (version 2 only); see `write_refusal`.
@@ -386,6 +398,10 @@ impl Syms {
 }
 
 fn parse_doc(yaml: &str) -> Result<Doc, String> {
+    // v1 and v2 alike: only the frequency lowering may write the name, and it does so after this point
+    if yaml.contains(crate::expr::ISLAND_SUM) {
+        return Err(format!("model: `{}` is internal", crate::expr::ISLAND_SUM));
+    }
     let doc = if diagram::sniff_version(yaml) == Ok(2) {
         diagram::lower(&diagram::parse(yaml)?)?
     } else {
@@ -562,7 +578,7 @@ fn build_power(
     doc: &Doc,
     dir: Option<&Path>,
     syms: &mut Syms,
-) -> Result<Option<(Power, Vec<usize>)>, String> {
+) -> Result<Option<PowerSlots>, String> {
     let Some(pd) = &doc.power else {
         return Ok(None);
     };
@@ -585,7 +601,10 @@ fn build_power(
     let slots = (0..p.n_tags())
         .map(|i| syms.add(p.tag_name(i), "power tag"))
         .collect::<Result<_, _>>()?;
-    Ok(Some((p, slots)))
+    let island_slots = (p.island_symbols().iter())
+        .map(|n| syms.add(n, "island symbol"))
+        .collect::<Result<_, _>>()?;
+    Ok(Some((p, slots, island_slots)))
 }
 
 /// A state advances either by an ODE or by moving toward a target.
@@ -695,12 +714,12 @@ fn compile_outputs(
 
 /// Power at run time: `target = expr` drive entries, evaluated in declaration order.
 fn build_runtime(
-    power: Option<(Power, Vec<usize>)>,
+    power: Option<PowerSlots>,
     doc: &Doc,
     syms: &Syms,
     v: &mut [f64],
 ) -> Result<Option<PowerRt>, String> {
-    let (Some((pw, slots)), Some(pd)) = (power, &doc.power) else {
+    let (Some((pw, slots, island_slots)), Some(pd)) = (power, &doc.power) else {
         return Ok(None);
     };
     let mut drive = vec![];
@@ -714,6 +733,7 @@ fn build_runtime(
     let rt = PowerRt {
         pw,
         slots,
+        island_slots,
         drive,
         max_interval: pd.max_interval.unwrap_or(1.0),
         last_solve: 0.0,
@@ -810,7 +830,7 @@ impl Model {
     fn compile(
         doc: &Doc,
         decl: Decl,
-        power: Option<(Power, Vec<usize>)>,
+        power: Option<PowerSlots>,
         syms: &Syms,
     ) -> Result<Model, String> {
         let mut v = initial_values(syms.n, &decl.init);
@@ -820,6 +840,15 @@ impl Model {
         let eval_order = compile_outputs(doc, &decl.outs, syms)?;
         let power = build_runtime(power, doc, syms, &mut v)?;
         let published = build_published(doc, &decl.outs, syms, power.as_ref())?;
+        let island_angles = (doc.island_angles.iter())
+            .map(|(dev, st)| {
+                let g = (power.as_ref()).and_then(|p| p.pw.gen_index(dev));
+                Ok((
+                    g.ok_or(format!("island angle: no generator `{dev}`"))?,
+                    syms.map[st],
+                ))
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Model {
             dt: doc.dt,
             publish_rate: doc.publish_rate,
@@ -838,6 +867,7 @@ impl Model {
             eval_order,
             published,
             power,
+            island_angles,
             power_written: false,
             driven: doc.driven.clone(),
         })
@@ -1040,8 +1070,23 @@ impl Model {
         for (slot, x) in rs {
             self.v[slot] = x;
         }
+        self.feed_island_angles();
         self.time += dt;
         self.eval();
+    }
+
+    /// Each unit's angle state goes to the power case; the bus angles are published again only if one moved.
+    fn feed_island_angles(&mut self) {
+        let Some(p) = self.power.as_mut() else {
+            return;
+        };
+        let mut moved = false;
+        for &(g, slot) in &self.island_angles {
+            moved |= p.pw.set_gen_angle(g, self.v[slot]);
+        }
+        if moved {
+            p.sync(&mut self.v);
+        }
     }
 
     fn body_step(&self, b: &Body, dt: f64) -> (f64, f64) {
@@ -1154,6 +1199,19 @@ fn order_outputs(exprs: Vec<(usize, Node)>, syms: &Syms) -> Result<Vec<(usize, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_sum_is_not_user_syntax() {
+        let y =
+            "version: 1\ndt: 0.1\noutputs:\n  a: {type: analog, expr: \"__island_sum(0, a, a)\"}\n";
+        assert!(Model::load(y).err().unwrap().contains("internal"));
+    }
+
+    #[test]
+    fn island_sum_is_not_v2_syntax() {
+        let y = "version: 2\ndt: 0.1\nblocks:\n- {id: e, type: expression, params: {expr: \"__island_sum(0, 1, 1)\"}}\n";
+        assert!(Model::load(y).err().unwrap().contains("internal"));
+    }
 
     #[test]
     fn rejects_bad_models() {

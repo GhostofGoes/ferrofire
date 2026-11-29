@@ -115,7 +115,7 @@ flowchart LR
 | Generator Q limits | `power: {enforce_q_lims: true}` holds a PV or slack generator to its `mvar_min`/`mvar_max` (PYPOWER `ENFORCE_Q_LIMS`); off by default, as sceptre runs PyPower |
 | Ground-truth page | `ferrofire run --gt-addr 127.0.0.1:8080`: live tag table with value, age and staleness, and `/tags.json`; read-only, off by default (replaces `simulinkgt`) |
 | HELICS federate | a `helics:` section in the model makes `ferrofire run` join a HELICS federation: its engine steps on the grants, subscriptions write model inputs, publications carry tags ([docs/helics.md](docs/helics.md), worked example in [bench/helics](bench/helics/README.md)); libhelics is loaded at run time, nothing to link |
-| Islands | `deenergize` (zero the voltage on dead buses) or `fail` (raise `bus-alert`, PyPower behaviour) |
+| Islands | `deenergize`: every island with an in-service generator stays energized with its own reference, frequency and drifting phase angle, and an open branch between two live islands reads a sync-check angle and slip; islands without a unit read 0 V. Or `fail` (raise `bus-alert`, PyPower behaviour) |
 | Tags | Waterway tags and the full PYPOWER/pybennu tag vocabulary (`bus-N.voltage`, `branch-1_F-T.active`, ...) |
 
 ## Frontends
