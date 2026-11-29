@@ -95,7 +95,7 @@ Semantics inferred from the RTU logic: lowervalve open drains the lock toward `l
 transcription of the RTU logic.
 
 ## Build target: glibc, not musl (found by the IPC test)
-The binary must be `aarch64-unknown-linux-gnu`, built against jammy glibc (2.35, see `build-linux.sh`). A static musl build
+The binary must be `aarch64-unknown-linux-gnu` (`x86_64-unknown-linux-gnu` from `PLATFORM=linux/amd64 ./build-linux.sh`), built against jammy glibc (2.35, see `build-linux.sh`). A static musl build
 starts and publishes shm fine, but the POSIX semaphore files in `/dev/shm` use a different `sem_t` layout in musl than in
 glibc, so the glibc `bennu-simulink-provider` blocks forever in its constructor `sem_wait(publish_sem)` (P:123).
 `ipc-test.sh` runs solver + stock provider in `bennu:arm64` and checks 15 points and lock.height changes.

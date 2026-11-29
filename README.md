@@ -323,6 +323,8 @@ elasticsearch-ca-file = /etc/ssl/es-ca.pem
 - `make test`: builds the `ff-rust:22.04` container and runs every unit and integration test.
 - `make golden`: generates PYPOWER 5.1.19 reference results into `target/golden` (needs `uv`; never committed). `make test` runs it first.
 - `make linux`: builds glibc aarch64 binaries into `dist/ferrofire` and `dist/simulinksolver`.
+- `PLATFORM=linux/amd64 ./build-linux.sh`: the same for x86-64, into `dist/linux-amd64/` (the arm64 `dist/` is untouched). It uses its own image `ff-rust:22.04-amd64` and target dir `target-linux-amd64`, so arm64 and amd64 artifacts never mix. On an Apple-silicon Mac Docker emulates amd64: measured 4m42s cold with cargo's default jobs (image build 2m50s, release build 1m48s); later runs reuse the cached image and target dir. `CARGO_BUILD_JOBS=n` is passed through if set. Check: `docker run --rm --platform linux/amd64 -v $PWD/dist/linux-amd64:/d ubuntu:22.04 /d/ferrofire --version`.
+- amd64 guest overlay: `PLATFORM=linux/amd64 deploy/build-overlay.sh` installs `dist/linux-amd64/ferrofire` into `deploy/overlays/ferrofire-amd64/` (the default arm64 run is unchanged and writes `deploy/overlays/ferrofire/`; any other PLATFORM is refused). The Buildroot image (`image/build.sh`) is arm64 only (aarch64 defconfig, kernel and grub-efi) and refuses `PLATFORM=linux/amd64`; `image/board/ferrofire-rtu/post-build.sh` takes `FERROFIRE_BIN` (default `dist/ferrofire`) for a future x86-64 defconfig.
 - Run a model offline and print a snapshot:
 
 ```
