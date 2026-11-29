@@ -43,7 +43,7 @@ def writes(label):
     for ip in M: ev("%s: FC6 40001=65535 on %s -> %s" % (label, ip, M[ip].fc6(40001, 65535)))
 def pid(): return int(subprocess.check_output(["pgrep", "-x", "ferrofire"]).split()[0])
 def start():
-    subprocess.Popen("cd /root/ff && exec ./ferrofire run waterway.yaml --server tcp://172.16.1.2:5555 --publish 'udp://*;239.0.0.1:40000' >> prov.log 2>&1", shell=True, start_new_session=True, stdin=subprocess.DEVNULL)
+    subprocess.Popen("cd /root/ff && exec ./ferrofire run waterway.yaml --no-health-tags --server tcp://172.16.1.2:5555 --publish 'udp://*;239.0.0.1:40000' >> prov.log 2>&1", shell=True, start_new_session=True, stdin=subprocess.DEVNULL)
 ev("start " + mode)
 while True:   # wait for the boat to be well into the lower approach so a restart (boat back at 0) is unmistakable
     sample(); r = reg("10.1.1.101", 30008)

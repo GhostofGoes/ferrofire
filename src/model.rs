@@ -9,7 +9,7 @@ use crate::expr::{compile, Node};
 use crate::helics::HelicsDef;
 use crate::hint::did_you_mean;
 use crate::hw::{self, Device, DeviceSpec};
-use crate::power::{case, Islands, Power};
+use crate::power::{case, feeder, Cost, Grid, Islands, Power};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
@@ -235,6 +235,8 @@ struct PointDef {
 #[serde(deny_unknown_fields)]
 struct PowerDef {
     case: Option<String>,
+    /// A `ferrofire-feeder` file (see `tools/dss-export`): an unbalanced distribution feeder instead of a balanced case.
+    feeder: Option<String>,
     tags: Option<String>,
     resolve: Option<String>,
     max_interval: Option<f64>,
@@ -280,6 +282,8 @@ struct Doc {
     substeps: usize,
     #[allow(dead_code)]
     publish_rate: Option<f64>,
+    /// Period of the full tag set when it is slower than the publish period (spread over the publishes in between).
+    publish_full_rate: Option<f64>,
     /// Per-RTU publish endpoints, each carrying a slice of the tags.
     #[serde(default)]
     publish_slices: Vec<SliceSpec>,
@@ -339,11 +343,9 @@ struct Bound {
     min: f64,
     max: f64,
 }
-/// The power case with the slots of its published tags and of its internal island symbols.
-type PowerSlots = (Power, Vec<usize>, Vec<usize>);
 /// Power block at run time: `slots[i]` is the value slot of power tag `i`.
 struct PowerRt {
-    pw: Power,
+    pw: Box<dyn Grid>,
     slots: Vec<usize>,
     /// Slots of `Power::island_symbols`: internal, not published.
     island_slots: Vec<usize>,
@@ -351,6 +353,8 @@ struct PowerRt {
     max_interval: f64,
     last_solve: f64,
     dirty: bool,
+    /// Drive targets already logged as refused, so a refusal is one log line and not one per step.
+    refused: std::collections::HashSet<usize>,
 }
 impl PowerRt {
     fn sync(&self, v: &mut [f64]) {
@@ -385,6 +389,7 @@ struct Body {
 pub struct Model {
     pub dt: f64,
     pub publish_rate: Option<f64>,
+    pub publish_full_rate: Option<f64>,
     pub publish_slices: Vec<SliceSpec>,
     pub helics: Option<HelicsDef>,
     pub time: f64,
@@ -401,6 +406,8 @@ pub struct Model {
     bodies: Vec<Body>,
     eval_order: Vec<(usize, Node)>, // output slots with their expression, dependency order
     published: Vec<(String, Kind, usize)>,
+    /// Index into `published` by tag name.
+    by_name: HashMap<String, usize>,
     power: Option<PowerRt>,
     /// (generator index in the power case, slot of its angle state in degrees), applied after each step's states.
     island_angles: Vec<(usize, usize)>,
@@ -717,8 +724,35 @@ fn power_case(pd: &PowerDef, dir: Option<&Path>) -> Result<case::Case, String> {
     match (&pd.case, &pd.inline) {
         (Some(f), None) => case::load_file(&dir.map(|d| d.join(f)).unwrap_or_else(|| f.into())),
         (None, Some(i)) => i.to_case().map_err(|e| format!("power.inline: {e}")),
-        _ => Err("power: exactly one of `case` or `inline` is required".into()),
+        _ => Err("power: exactly one of case, inline or feeder is required".into()),
     }
+}
+
+/// The balanced-only keys a feeder refuses, each named in its error.
+fn feeder_refuses(pd: &PowerDef) -> Result<(), String> {
+    let set = [
+        ("islands", pd.islands.is_some()),
+        ("dc_fallback", pd.dc_fallback),
+        ("enforce_q_lims", pd.enforce_q_lims),
+        ("ramp", pd.ramp.is_some()),
+        ("tags", pd.tags.is_some()),
+    ];
+    match set.iter().find(|s| s.1) {
+        Some((key, _)) => Err(format!("power.{key} does not apply to a feeder")),
+        None => Ok(()),
+    }
+}
+
+/// The feeder named by `power.feeder`, read and assembled.
+fn power_feeder(pd: &PowerDef, f: &str, dir: Option<&Path>) -> Result<Box<dyn Grid>, String> {
+    if pd.case.is_some() || pd.inline.is_some() {
+        return Err("power: exactly one of case, inline or feeder is required".into());
+    }
+    feeder_refuses(pd)?;
+    let path = dir.map(|d| d.join(f)).unwrap_or_else(|| f.into());
+    let file = feeder::read(&path)?;
+    let fd = feeder::Feeder::new(file).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Box::new(fd))
 }
 
 /// Bus numbers of the `load-1_bus-N` / `shunt-1_bus-N` devices named by `power.drive` targets.
@@ -736,15 +770,11 @@ fn drive_devices(pd: &PowerDef) -> (Vec<i64>, Vec<i64>) {
     (loads, shunts)
 }
 
-/// The case and tag vocabulary; every power tag gets a slot so expressions can read it.
-fn build_power(
-    doc: &Doc,
-    dir: Option<&Path>,
-    syms: &mut Syms,
-) -> Result<Option<PowerSlots>, String> {
-    let Some(pd) = &doc.power else {
-        return Ok(None);
-    };
+/// The power model and the value slot of each of its tags.
+type PowerBuilt = (Box<dyn Grid>, Vec<usize>, Vec<usize>);
+
+/// The balanced case, its islands and ramp options.
+fn power_balanced(pd: &PowerDef, dir: Option<&Path>) -> Result<Box<dyn Grid>, String> {
     check_power_options(pd)?;
     let islands = power_islands(pd)?;
     let cs = power_case(pd, dir)?;
@@ -761,6 +791,22 @@ fn build_power(
         p.enable_ramp(r.rate, &r.gens.0)
             .map_err(|e| format!("power: {e}"))?;
     }
+    Ok(Box::new(p))
+}
+
+/// The case and tag vocabulary; every power tag gets a slot so expressions can read it.
+fn build_power(
+    doc: &Doc,
+    dir: Option<&Path>,
+    syms: &mut Syms,
+) -> Result<Option<PowerBuilt>, String> {
+    let Some(pd) = &doc.power else {
+        return Ok(None);
+    };
+    let p = match &pd.feeder {
+        Some(f) => power_feeder(pd, f, dir)?,
+        None => power_balanced(pd, dir)?,
+    };
     let slots = (0..p.n_tags())
         .map(|i| syms.add(p.tag_name(i), "power tag"))
         .collect::<Result<_, _>>()?;
@@ -893,7 +939,7 @@ fn refusals(doc: &Doc, power: Option<&PowerRt>) -> Vec<(String, String)> {
 
 /// Power at run time: `target = expr` drive entries, evaluated in declaration order.
 fn build_runtime(
-    power: Option<PowerSlots>,
+    power: Option<PowerBuilt>,
     doc: &Doc,
     syms: &Syms,
     v: &mut [f64],
@@ -917,6 +963,7 @@ fn build_runtime(
         max_interval: pd.max_interval.unwrap_or(1.0),
         last_solve: 0.0,
         dirty: true,
+        refused: Default::default(),
     };
     rt.sync(v);
     Ok(Some(rt))
@@ -1009,7 +1056,7 @@ impl Model {
     fn compile(
         doc: &Doc,
         decl: Decl,
-        power: Option<PowerSlots>,
+        power: Option<PowerBuilt>,
         syms: &Syms,
     ) -> Result<Model, String> {
         let mut v = initial_values(syms.n, &decl.init);
@@ -1032,6 +1079,7 @@ impl Model {
         Ok(Model {
             dt: doc.dt,
             publish_rate: doc.publish_rate,
+            publish_full_rate: doc.publish_full_rate,
             publish_slices: doc.publish_slices.clone(),
             helics: doc.helics.clone(),
             time: 0.0,
@@ -1045,6 +1093,11 @@ impl Model {
             resets,
             bodies,
             eval_order,
+            by_name: published
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.0.clone(), i))
+                .collect(),
             published,
             power,
             island_angles,
@@ -1165,6 +1218,9 @@ impl Model {
         let Some(i) = p.pw.tag_index(tag).filter(|&i| p.pw.writable(i)) else {
             return false;
         };
+        if p.pw.check(i, x).is_err() {
+            return false;
+        }
         p.pw.set(i, x);
         p.dirty = true;
         self.power_written = true; // `apply_writes` syncs the values once, after the whole batch
@@ -1209,15 +1265,37 @@ impl Model {
                 max: i.max,
             });
         }
-        let (_, kind) = self.tags().find(|(t, _)| *t == tag)?;
+        let (_, kind, _) = &self.published[*self.by_name.get(tag)?];
         if self.write_refusal(tag).is_some() {
             return None;
         }
+        let (min, max) = (self.power.as_ref())
+            .and_then(|p| Some(p.pw.limits(p.pw.tag_index(tag)?)))
+            .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
         Some(WriteSpec {
-            kind,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
+            kind: *kind,
+            min,
+            max,
         })
+    }
+
+    /// Whether the power model accepts `x` for `tag` (a tap outside its regulator's range is refused); Ok for any
+    /// tag that is not a power tag.
+    pub fn check(&self, tag: &str, x: f64) -> Result<(), String> {
+        match self.power.as_ref() {
+            Some(p) => p.pw.tag_index(tag).map_or(Ok(()), |i| p.pw.check(i, x)),
+            None => Ok(()),
+        }
+    }
+
+    /// Iterations the last power solve took (a feeder only).
+    pub fn iterations(&self) -> Option<usize> {
+        self.power.as_ref()?.pw.iterations()
+    }
+
+    /// Times of one refactor, solve and derive of a feeder (see `Grid::cost`).
+    pub fn grid_cost(&mut self) -> Result<Option<Cost>, String> {
+        self.power.as_mut().map_or(Ok(None), |p| p.pw.cost())
     }
 
     /// The model's input tags (what a write can set besides writable power tags).
@@ -1236,10 +1314,13 @@ impl Model {
     }
 
     pub fn get(&self, tag: &str) -> Option<Value> {
-        self.published
-            .iter()
-            .find(|p| p.0 == tag)
-            .map(|(_, k, s)| self.wire(*k, self.v[*s]))
+        let (_, k, s) = &self.published[*self.by_name.get(tag)?];
+        Some(self.wire(*k, self.v[*s]))
+    }
+
+    /// False while the power solve is failing (`bus-alert` raised); true for a model without a power section.
+    pub fn converged(&self) -> bool {
+        self.power.as_ref().is_none_or(|p| p.pw.converged())
     }
 
     /// Any compiled symbol's current value (a published tag, a lowered `block.port`, a state), binary as 0 or 1.
@@ -1265,10 +1346,20 @@ impl Model {
         let mut changed = false;
         for (ti, f) in &p.drive {
             let x = f.eval(&self.v);
-            if (p.pw.get(*ti) - x).abs() > 1e-9 {
+            if (p.pw.get(*ti) - x).abs() <= 1e-9 {
+                continue;
+            }
+            if let Err(e) = p.pw.check(*ti, x) {
+                if p.refused.insert(*ti) {
+                    tracing::warn!(
+                        "power.drive {}: write of {x} refused: {e}",
+                        p.pw.tag_name(*ti)
+                    );
+                }
+            } else {
                 p.pw.set(*ti, x);
                 p.dirty = true;
-                p.sync(&mut self.v); // later drive entries may read this one (`load-1_bus-3`.mw)
+                self.v[p.slots[*ti]] = p.pw.get(*ti); // later drive entries may read this one (`load-1_bus-3`.mw)
                 changed = true;
             }
         }

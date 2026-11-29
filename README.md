@@ -150,6 +150,12 @@ Where the CPU goes and which optimizations were measured: [docs/profiling.md](do
 slices to separate endpoints, one RADIO group each; a tag may appear in several slices. `--publish` stays the all-tags endpoint
 (used alone when no slice is given).
 
+`publish_full_rate: SECONDS` in the model YAML (or `run --full-rate SECONDS`, which wins) puts the all-tags endpoint on a slower clock: each
+publish sends the next 1/N of the tags in snapshot order (N = that period / the publish period), so every tag goes out once per
+period and each tick costs the same. Slices, the REP side and the Elasticsearch export still get every publish. Unset: every
+publish carries every tag, as before. The ground-truth page and `top` see a tag only when it is sent, so with this set keep
+`--gt-stale-after` above the full period or tags flicker `STALE`; the startup tag warning's MB/s assumes no spread (divide by N).
+
 ### Pull instead of push (prototype)
 
 Push sends every tag to every subscriber; without multicast N RTUs would cost N copies of the whole tag list.
@@ -316,6 +322,44 @@ elasticsearch-ca-file = /etc/ssl/es-ca.pem
 
     ferrofire groundtruth -d -c config.ini start
 
+## Knowing ahead of time
+
+`ferrofire bench MODEL.yaml [--dt S] [--seconds N] [--json]` times the engine's whole tick (writes, step, snapshot,
+format, chunk, send to a loopback sink) with no sleeping, once per event class: `cold` (the first tick), `steady`
+(`seconds / dt` ticks), `toggle` (each writable binary tag flipped and back), `step` (each writable analog moved 10%
+and back), `swing` (every writable analog together, 10 ticks and back) and `loads` (every second writable binary
+tag named `load*` switched off together for 10 ticks and back, the large load swing). A class with nothing to write is left out;
+tags a wire drives are listed under `refused writes`. It prints p50, p99 and max per class, the datagram size and the
+largest lag a real-time engine would have built up, and exits 1 unless **max < 50% of dt, p99 < 25% of dt and no
+non-converged step outside cold start**. Run it on the machine the range will run on: the report names the host.
+A model with `publish_full_rate` or `publish_slices` is benched as `run` publishes it (the full set spread, the slices every tick).
+
+`ferrofire check MODEL.yaml [--steps N] [--dt S]` also predicts a feeder model's worst tick on the host, before anything runs:
+it times one refactor, one solver iteration, one derive and one publish tick (the slices and one full-set share) and prints
+`Info: predicted worst tick X ms (P% of dt D)`, plus a `Warn:` above 25% of dt. The worst tick is `refactor + 20 * iteration +
+derive + publish`: a typical busy tick, not an upper bound (it leaves out a dead-section search and restamps), so it can sit below the
+measured worst; `ferrofire bench` measures that.
+
+### The IEEE 8500 feeder
+
+`power: {feeder: PATH}` (exclusive with `case` and `inline`; none of `islands`, `dc_fallback`, `enforce_q_lims`, `ramp`,
+`tags` applies) runs an unbalanced distribution feeder exported by `tools/dss-export` (OpenDSS, authoring time only) in
+pybennu's OpenDSS tag names. `models/ieee8500.yaml` is the IEEE 8500: dt 50 ms, slices every step, the full set of
+367,921 tags (pybennu's 367,792 numeric fields plus 129 switch `active_p*` tags) spread over 2 s. `ferrofire bundle` carries the feeder file like a case file.
+`ferrofire run` serves and publishes four health tags after the model's own (READ only; a model that names a `ferrofire.*`
+tag is refused unless `--no-health-tags`): `ferrofire.overruns` (ticks that took longer than `dt`), `ferrofire.lag_ms` (how far behind its due time the
+last tick ended), `ferrofire.worst_tick_ms` (the slowest tick so far) and `ferrofire.converged` (whether the last solve
+converged). `--no-health-tags` leaves the four out, so the tag set is the model's alone. It does not silence the operator log:
+the engine still prints `Warn: tick took X ms (dt D ms); N late ticks, lag L ms` for a late tick, at most once per 10 s, because
+that line is a log line, not a tag.
+
+The bench has no class yet for a few hundred simulated seconds with controls acting (regulators, capacitors, switches moving
+under their controls); that comes with the controls, phase 5 (bead ferrofire-1ij.11).
+
+`make ieee8500` (manual, not CI) runs the 8500 tests, `check` and `bench` and writes
+[the report](docs/bench/results/ieee8500-feeder.md) beside bennu's [baseline](docs/bench/results/ieee8500-baseline.md);
+the 8500 data is fetched by `bench/ieee8500/fetch.sh`, never committed.
+
 ## Quick start
 
 - The compiler is pinned in `rust-toolchain.toml` (exact version, with `rust-version` in `Cargo.toml` and `docker/Dockerfile` kept in step; `tests/toolchain.rs` checks it). To bump: change all three, then `docker build -t ff-rust:22.04 docker`.
@@ -356,7 +400,7 @@ outputs:
 ```
 
 - Optional `units: m3/s` on an input, state or output is documentation only; `ferrofire explain MODEL.YAML TAG` prints it with the tag's kind (param, input, state, body, output, power tag), type, defining expression (`ode`, `toward`, `expr`, `drive`, or "AC power flow"), `default`/`init`, `min`/`max`, what it `depends on` and what it is `used by`. Offline, nothing is stepped; an unknown tag gets a "did you mean". Power tags get units from their field name (`MW`, `MVAr`, `pu`, `deg`, `kV`).
-- `power:` options: `case` / `inline`, `islands: fail|deenergize`, `dc_fallback`, `drive`, and `enforce_q_lims: true`. With it a generator whose reactive output leaves `[mvar_min, mvar_max]` is held at the limit (its bus becomes PQ for that solve, the voltage deviates to suit) and the flow is re-run until none violates, as PYPOWER's `ENFORCE_Q_LIMS = 1`; if the slack generator is held, the first PV bus becomes the slack and angles are shifted back to the original slack. If every PV and slack generator violates, the solve reports no solution (`bus-alert`). A system with several slacks cannot hold one (an error, as in PYPOWER). The default is off because sceptre's PyPower runs without it; writing `generator-N_bus-M.mvar_max` changes the limit live.
+- `power:` options: `case` / `inline` / `feeder` (one of them), `islands: fail|deenergize`, `dc_fallback`, `drive`, and `enforce_q_lims: true`. With it a generator whose reactive output leaves `[mvar_min, mvar_max]` is held at the limit (its bus becomes PQ for that solve, the voltage deviates to suit) and the flow is re-run until none violates, as PYPOWER's `ENFORCE_Q_LIMS = 1`; if the slack generator is held, the first PV bus becomes the slack and angles are shifted back to the original slack. If every PV and slack generator violates, the solve reports no solution (`bus-alert`). A system with several slacks cannot hold one (an error, as in PYPOWER). The default is off because sceptre's PyPower runs without it; writing `generator-N_bus-M.mvar_max` changes the limit live.
 - `hardware:` is a list of Modbus TCP devices the model exchanges values with (hardware in the loop): `name`, `endpoint` (`host:port`), `unit_id` (1), `period_ms` (20: how often the device is polled), `timeout_ms` (200: a request not answered in time marks the device down), `watchdog` (false: rewrite every output at least every 250 ms, for a device with its own watchdog) and `points`, keyed by name. A point has `address`, `table` (`holding`, `input`, `coil`, `discrete`; default `holding`), `type` (`bit`, `u16`, `i16`, `u32`, `i32`, `f32`; default `u16`, `bit` on a coil or discrete input), `order` (`big` or `little` word first for a 32-bit type; default `big`, LabJack's), `dir` (`in`, device to model, the default; or `out`), `initial` (an `in` point before the first answered poll; 0), `safe` (an `out` point's value on a clean stop and on disarm; 0) and, for an `out` point, `expr`. Each point is a model symbol `device.point`, and `device.ok` (1 while the last poll was answered) and `device.age_ms` are too, so an expression or an output can use them. An I/O thread per device does the Modbus; a step only reads the latest inputs and hands over the latest outputs, so a silent or dead device never slows it: `ok` goes 0 after `timeout_ms`, inputs hold, the thread reconnects after 1, 2, 4 ... 30 s and writes every output again. A NaN, infinite or out-of-range output value is not written (the last good one stays; one WARN names the point). Devices are driven only by `ferrofire run` (add `--no-hardware` to leave them all alone) and never by `check`, `explain` or a test that did not ask; until enabled, inputs read `initial` and `ok` reads 0. Part 1 of the bridge (the field device polling a LabJack) is in `docs/hil.md`.
 - Full examples: `models/waterway.yaml`, `models/pump-station.yaml`.
 - Full design: `docs/provider-spec.md` in the [range repo](https://github.com/adamsrnmsu) and `docs/field-device-spec.md` here.
@@ -390,7 +434,7 @@ How each component and protocol is tested, against what, and where the gaps are:
 ## Releases
 
 - **Cutting a version:** [Releasaurus](https://releasaurus.rgon.io) keeps a release PR open on `main` (CalVer: the next version is the release date, `vYYYY.M.D` unpadded because Cargo needs semver; changelog from the conventional commits; `Cargo.toml` bump; one release per day). Merging it tags `vYYYY.M.D`, publishes the GitHub Release and attaches the binaries. Nothing else cuts a version.
-- **Binaries:** the [Releases page](https://github.com/adamsrnmsu/ferrofire/releases) has, for `x86_64` and `aarch64`, a `-linux-musl` and a `-linux-gnu` archive (`ferrofire-<version>-x86_64-linux-musl.tar.gz`, `ferrofire-<version>-x86_64-linux-gnu.tar.gz`, and the same for `aarch64`; each holds the binary, README, LICENSE, NOTICE) plus `SHA256SUMS`.
+- **Binaries:** the [Releases page](https://github.com/adamsrnmsu/ferrofire/releases) has, for `x86_64` and `aarch64`, a `-linux-musl` and a `-linux-gnu` archive (`ferrofire-<version>-x86_64-linux-musl.tar.gz`, `ferrofire-<version>-x86_64-linux-gnu.tar.gz`, and the same for `aarch64`; each holds the binary, README, LICENSE, NOTICE) plus `SHA256SUMS`. The binary has the studio editor built in: the release run builds `studio/web` first and checks that `ferrofire studio` serves the editor, not the "no editor" notice.
 - **Which archive:**
   - `musl`: fully static, runs on any Linux of that CPU with no libc. It cannot do `simulink` mode against a glibc bennu provider (musl's POSIX shared-memory and semaphore layout differs).
   - `gnu`: dynamically linked against glibc only, built for glibc 2.17, so it runs on glibc >= 2.17 (CentOS 7, Debian 9, Ubuntu 16.04 and newer). Use it for `simulink` mode with the stock bennu simulink provider.

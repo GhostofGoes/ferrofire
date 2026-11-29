@@ -71,7 +71,9 @@ Counters are per endpoint (per group), so each per-RTU stream has its own `seq`.
 `udp://[iface;]host:port`, `host` an IPv4 address (multicast or unicast). Default `udp://*;239.0.0.1:40000`; `iface` is the local address
 that owns the outgoing interface (`IP_MULTICAST_IF`), `*` or absent lets the kernel pick. TTL 1, loopback on. One endpoint carries all
 tags by default; `publish_slices:` in the model or `--publish-tags ENDPOINT=a,b,c|@config.xml` add endpoints that carry only the
-named tags (a tag may be in several). Two endpoints with the same group would share a stream, so duplicates are refused at startup.
+named tags (a tag may be in several). `publish_full_rate:` / `run --full-rate` makes the all-tags endpoint carry 1/N of the tags per
+cycle (N = full period / publish period), in snapshot order, so the whole set refreshes once per full period; a cycle may then be a
+partial message, as a multi-datagram cycle already is. `gt`/`top` update a tag only when it is sent, so `--gt-stale-after` must exceed the full period. Two endpoints with the same group would share a stream, so duplicates are refused at startup.
 
 ## Refresh and loss model
 

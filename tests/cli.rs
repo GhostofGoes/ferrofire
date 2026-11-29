@@ -122,7 +122,7 @@ fn run_serves_requests_publishes_and_stops_on_sigterm() {
         .spawn()
         .unwrap();
 
-    assert_eq!(req(&server, "QUERY=").matches(',').count(), 15);
+    assert_eq!(req(&server, "QUERY=").matches(',').count(), 19); // 15 model tags + 4 health tags
     assert_eq!(req(&server, "WRITE=lowervalve.open:1"), "ACK=");
     let mut buf = [0u8; 2000];
     let n = rx.recv(&mut buf).unwrap();
@@ -226,6 +226,11 @@ fn check_rejects_bad_invocations() {
         let o = ff(&args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
         assert!(text(&o.stderr).contains("--help"));
+    }
+    for dt in ["0", "-1", "NaN"] {
+        let o = ff(&["check", MODEL, &format!("--dt={dt}")]);
+        assert_eq!(o.status.code(), Some(1), "--dt {dt}");
+        assert!(text(&o.stderr).contains("--dt must be > 0"), "{dt}");
     }
     let o = ff(&["check", "/nonexistent.yaml"]);
     assert_eq!(o.status.code(), Some(1));
@@ -350,6 +355,94 @@ fn run_publishes_per_rtu_slices_to_their_own_endpoints_with_a_counter_each() {
     assert!(text(&o.stderr).contains("unknown tags: nope"));
 }
 
+/// `--full-rate` (or the model's `publish_full_rate`): the all-tags group gets about a tenth of the tags per cycle and
+/// all of them within the full period; a slice still carries its tag every cycle.
+fn run_spreads_the_full_set_with(model_extra: &str, flags: &[&str]) {
+    let dir =
+        std::env::temp_dir().join(format!("ff-fullset-{}-{}", std::process::id(), flags.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let outs: String = (0..100)
+        .map(|i| format!("  fsc.o{i}: {{type: analog, expr: \"{i}\"}}\n"))
+        .collect();
+    let yaml = dir.join("m.yaml");
+    std::fs::write(
+        &yaml,
+        format!("version: 1\ndt: 0.05\n{model_extra}outputs:\n{outs}"),
+    )
+    .unwrap();
+    let rx = || {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    };
+    let (all, slice) = (rx(), rx());
+    let ep =
+        |s: &std::net::UdpSocket| format!("udp://127.0.0.1:{}", s.local_addr().unwrap().port());
+    let child = Command::new(BIN)
+        .args(["run", yaml.to_str().unwrap()])
+        .args(["--server", &format!("tcp://127.0.0.1:{}", free_port())])
+        .args(["--publish", &ep(&all)])
+        .args(["--publish-tags", &format!("{}=fsc.o0", ep(&slice))])
+        .args(["--rate", "0.05"])
+        .args(flags)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let real = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .filter(|p| !p.starts_with("_ff."))
+            .map(|p| p.split(':').next().unwrap().to_string())
+            .collect()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut cycles = 0;
+    while !(0..100).all(|i| seen.contains(&format!("fsc.o{i}"))) && cycles < 30 {
+        let tags = real(next_pairs(&all));
+        assert!(
+            (8..=14).contains(&tags.len()),
+            "about 10 tags a cycle: {tags:?}"
+        );
+        seen.extend(tags);
+        cycles += 1;
+    }
+    for i in 0..5 {
+        assert_eq!(real(next_pairs(&slice)), ["fsc.o0"], "slice cycle {i}");
+    }
+    let (ok, out) = terminate(child);
+    assert!(ok);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        (0..100).all(|i| seen.contains(&format!("fsc.o{i}"))),
+        "{} of 100",
+        seen.len()
+    );
+    assert!(
+        cycles <= 11,
+        "every tag within one full period: {cycles} cycles"
+    );
+    assert!(out.contains("full set every 0.5s"), "{out}");
+}
+
+#[test]
+fn run_spreads_the_full_set() {
+    run_spreads_the_full_set_with("", &["--full-rate", "0.5"]);
+    // the model's key does the same; the flag, when given, wins over it
+    run_spreads_the_full_set_with("publish_full_rate: 0.5\n", &[]);
+    run_spreads_the_full_set_with("publish_full_rate: 9\n", &["--full-rate", "0.5"]);
+}
+
+#[test]
+fn run_refuses_a_full_rate_shorter_than_the_publish_period() {
+    let o = ff(&["run", MODEL, "--rate", "0.1", "--full-rate", "0.05"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o.stderr).contains("publish_full_rate 0.05 is shorter than the publish period 0.1")
+    );
+    let o = ff(&["run", MODEL, "--full-rate", "0"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("publish_full_rate must be greater than 0"));
+}
+
 #[test]
 fn every_subcommand_has_help_and_typos_get_a_suggestion() {
     for sub in ["run", "pull-bridge", "pypower", "check", "scpi"] {
@@ -382,4 +475,110 @@ fn completions_are_printed_for_each_shell() {
         );
     }
     assert_eq!(ff(&["completions", "nosh"]).status.code(), Some(2));
+}
+
+/// A chain of `n` buses as an inline v1 model.
+fn chain_yaml(n: usize) -> String {
+    let buses: Vec<String> = (1..=n)
+        .map(|i| match i {
+            1 => "{id: 1, type: slack}".to_string(),
+            _ => format!("{{id: {i}, type: pq, pd: 0.01}}"),
+        })
+        .collect();
+    let branches: Vec<String> = (1..n)
+        .map(|i| format!("{{from: {i}, to: {}, r: 0.001, x: 0.002}}", i + 1))
+        .collect();
+    format!(
+        "version: 1\ndt: 0.1\npower:\n  inline:\n    buses: [{}]\n    branches: [{}]\n    gens: [{{bus: 1, qmax: 500, qmin: -500, pmax: 500}}]\n",
+        buses.join(", "),
+        branches.join(", ")
+    )
+}
+
+#[test]
+fn check_warns_on_tag_count() {
+    let d = std::env::temp_dir().join(format!("ff-tagwarn-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let big = d.join("big.yaml");
+    std::fs::write(&big, chain_yaml(1500)).unwrap();
+    let o = ff(&["check", big.to_str().unwrap(), "--steps", "0"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    let line = err.lines().find(|l| l.starts_with("Warn: ")).expect(&err);
+    let n: usize = line
+        .strip_prefix("Warn: ")
+        .and_then(|l| l.split(" published tags").next())
+        .and_then(|n| n.parse().ok())
+        .expect(line);
+    assert!(n > 10_000, "{line}");
+    assert_eq!(
+        text(&o.stdout)
+            .lines()
+            .filter(|l| l.contains('=') && !l.starts_with("t="))
+            .count(),
+        n
+    );
+    assert!(
+        line.contains("MB/s of datagram text at dt 0.1") && line.contains("about "),
+        "{line}"
+    );
+    // ieee9 is far below the limit: no warning
+    let o = ff(&[
+        "check",
+        &format!("{}/models/ieee9.yaml", env!("CARGO_MANIFEST_DIR")),
+        "--steps",
+        "0",
+    ]);
+    assert!(!text(&o.stderr).contains("Warn:"), "{}", text(&o.stderr));
+}
+
+#[test]
+fn check_predicts_the_worst_tick() {
+    let d = std::env::temp_dir().join(format!("ff-cli-predict-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/feeder/ieee123.feeder.json"
+    );
+    let m = d.join("m.yaml");
+    std::fs::write(&m, format!("version: 1\ndt: 10\npower:\n  feeder: {fx}\n")).unwrap();
+    let m = m.to_str().unwrap();
+    let o = ff(&["check", m, "--steps", "1"]);
+    let err = text(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("Info: predicted worst tick "))
+        .unwrap();
+    let (x, rest) = line["Info: predicted worst tick ".len()..]
+        .split_once(" ms (")
+        .unwrap();
+    let x: f64 = x.parse().unwrap();
+    assert!(x > 0.0 && x < 2500.0, "{line}"); // a 10 s tick: far below a quarter of it, loaded or not
+    let (p, rest) = rest.split_once("% of dt ").unwrap();
+    assert!(p.parse::<f64>().unwrap() < 100.0 && rest == "10)", "{line}");
+    assert!(!err.contains("Warn: predicted"), "{err}");
+    // a dt of 0.1 ms cannot hold it
+    let o = ff(&["check", m, "--steps", "1", "--dt", "0.0001"]);
+    let err = text(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("Info: predicted worst tick "), "{err}");
+    let warn = err
+        .lines()
+        .find(|l| l.starts_with("Warn: predicted worst tick "))
+        .unwrap();
+    assert!(
+        warn.contains(" ms is above 25% of dt 0.0001; run ferrofire bench"),
+        "{warn}"
+    );
+    // the prediction times its own copy: `--steps 0` still prints t=0 (it used to print t=20)
+    let o = ff(&["check", m, "--steps", "0"]);
+    assert!(
+        text(&o.stdout).starts_with("t=0.000\n"),
+        "{}",
+        text(&o.stdout)
+    );
+    // a balanced model prints no prediction
+    let o = ff(&["check", MODEL, "--steps", "1"]);
+    assert!(!text(&o.stderr).contains("predicted"));
 }

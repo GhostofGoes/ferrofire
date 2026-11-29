@@ -3,7 +3,7 @@
 source /var/tmp/ff-prof/scripts/lib.sh
 IMG=ffprof-perf:22.04; CLI=/src/target-prof/release/ffbench
 guard && cleanup
-dr --name ffp-prov --network-alias provider $IMG $FF run /src/bench/models/m800.yaml --rate 0.01 >/dev/null
+dr --name ffp-prov --network-alias provider $IMG $FF run /src/bench/models/m800.yaml --no-health-tags --rate 0.01 >/dev/null
 sleep 3; docker logs ffp-prov 2>&1 | tail -1 | cut -c1-160
 # 4a: datagram encode (provider) + decode (ffbench dg --whole) at 800 tags 100 Hz
 dr --name ffp-dg --network-alias dg $IMG $CLI dg --whole --period 0.01 --secs 55 --host provider >/dev/null

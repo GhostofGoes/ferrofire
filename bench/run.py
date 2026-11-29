@@ -52,7 +52,7 @@ def cell(tr, n, p, rep):
     if MODE == "pull":  # nobody subscribes: publish once per 10 s on loopback so only the batched READs load the provider
         pargs = ["--transport", tr, "--rate", "10", "--publish", "udp://127.0.0.1:40000" if tr == "zmq" else "tcp://0.0.0.0:5556"]
     sh("docker", "run", "-d", "--name", "ffb-prov", "--network", NET, *MNT, IMG, FF, "run", f"/src/bench/models/m{800 if multi else n}.yaml",
-       *pargs, stdout=subprocess.DEVNULL)
+       "--no-health-tags", *pargs, stdout=subprocess.DEVNULL)
     time.sleep(1.5)
     rel = out.relative_to(ROOT)
     # offloads off in both namespaces so a captured frame is a real <=1514-byte wire frame, not a GSO super-packet

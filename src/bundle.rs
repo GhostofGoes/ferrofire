@@ -9,6 +9,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"FFBNDL01";
+/// The payload name of the bundled bench result.
+const BENCH_FILE: &str = "bench.json";
 const TRAILER: u64 = 8 + 32 + 8;
 
 /// The machine an executable is built for.
@@ -52,6 +54,12 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// The bench result bundled beside the model (`ferrofire bundle --bench`), if there is one.
+    pub fn bench(&self) -> Option<crate::bench::Report> {
+        let (_, bytes) = self.files.iter().find(|(n, _)| n == BENCH_FILE)?;
+        serde_json::from_slice(bytes).ok()
+    }
+
     /// Write the files under a per-bundle temp directory and return the model's path.
     pub fn extract(&self) -> Result<PathBuf, String> {
         let dir = std::env::temp_dir().join(format!("ferrofire-bundle-{}", self.id));
@@ -93,18 +101,24 @@ fn safe_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `power: case:` names in a v1 model; a v2 diagram has none.
+/// `power: case:` and `power: feeder:` names in a v1 model; a v2 diagram has none.
 fn case_files(yaml: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Power {
         case: Option<String>,
+        feeder: Option<String>,
     }
     #[derive(serde::Deserialize)]
     struct Peek {
         power: Option<Power>,
     }
     let peek: Peek = serde_saphyr::from_str(yaml).map_err(|e| e.to_string())?;
-    Ok(peek.power.and_then(|p| p.case).into_iter().collect())
+    Ok(peek
+        .power
+        .into_iter()
+        .flat_map(|p| [p.case, p.feeder])
+        .flatten()
+        .collect())
 }
 
 fn le_u64(b: &[u8]) -> u64 {
@@ -138,7 +152,20 @@ fn read_base(base: &Path, target: Arch) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The payload for `model`: itself, then the case files it names; refused if the model does not load.
+/// The `bench.json` record for the report at `path`, refused if it is not a bench report.
+fn bench_record(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice::<crate::bench::Report>(&bytes)
+        .map_err(|e| format!("{}: not a bench report: {e}", path.display()))?;
+    let mut out = vec![];
+    out.extend((BENCH_FILE.len() as u32).to_le_bytes());
+    out.extend(BENCH_FILE.as_bytes());
+    out.extend((bytes.len() as u64).to_le_bytes());
+    out.extend(bytes);
+    Ok(out)
+}
+
+/// The payload for `model`: itself, then the case and feeder files it names; refused if the model does not load.
 fn payload(model: &Path) -> Result<Vec<u8>, String> {
     let yaml = std::fs::read_to_string(model).map_err(|e| format!("{}: {e}", model.display()))?;
     let dir = model.parent().unwrap_or(Path::new("."));
@@ -162,8 +189,22 @@ fn payload(model: &Path) -> Result<Vec<u8>, String> {
 
 /// Pack `model` (and its case files) into a copy of `base` for `target`, written to `out` with mode 0755.
 pub fn write(base: &Path, model: &Path, target: Arch, out: &Path) -> Result<(), String> {
+    write_with(base, model, target, out, None)
+}
+
+/// `write`, also carrying the bench report at `bench` as `bench.json`.
+pub fn write_with(
+    base: &Path,
+    model: &Path,
+    target: Arch,
+    out: &Path,
+    bench: Option<&Path>,
+) -> Result<(), String> {
     let mut bytes = read_base(base, target)?;
-    let payload = payload(model)?;
+    let mut payload = payload(model)?;
+    if let Some(b) = bench {
+        payload.extend(bench_record(b)?);
+    }
     bytes.extend(&payload);
     bytes.extend((payload.len() as u64).to_le_bytes());
     bytes.extend(Sha256::digest(&payload));

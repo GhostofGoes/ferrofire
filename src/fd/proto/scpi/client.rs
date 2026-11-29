@@ -909,11 +909,9 @@ mod tests {
 
     #[test]
     fn an_instrument_that_stays_away_is_logged_once_and_retried_until_stop() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port(); // closed again at once: every connect is refused
+        // Every connect is refused: bind(":0") never hands out a port below 1024, so no parallel test's server can be here
+        // (a released :0 port can be, and was: ferrofire-p70).
+        let port = 1;
         let log = std::env::temp_dir().join(format!("scpi-client-away-{}.log", std::process::id()));
         let c = parse_with(
             &format!(

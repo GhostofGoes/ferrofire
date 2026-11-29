@@ -98,20 +98,87 @@ fn reach(
     }
 }
 
-/// Row indices of the nonzeros of each column of dense row-major `a`.
-fn pattern(a: &[f64], n: usize) -> Vec<Vec<usize>> {
-    let mut cols = vec![vec![]; n];
-    for (i, row) in a.chunks(n.max(1)).enumerate() {
-        for (j, _) in row.iter().enumerate().filter(|(_, x)| **x != 0.0) {
-            cols[j].push(i);
+/// Compressed sparse columns of a square matrix: column `k` is `idx[ptr[k]..ptr[k + 1]]` (row numbers, ascending)
+/// with values `val[..]` at the same positions.
+pub struct Csc {
+    pub n: usize,
+    pub ptr: Vec<usize>,
+    pub idx: Vec<usize>,
+    pub val: Vec<f64>,
+}
+
+impl Csc {
+    /// The nonzeros of dense row-major `a` (n x n).
+    pub fn from_dense(a: &[f64], n: usize) -> Csc {
+        let mut c = Csc {
+            n,
+            ptr: vec![0],
+            idx: vec![],
+            val: vec![],
+        };
+        for j in 0..n {
+            for i in (0..n).filter(|&i| a[i * n + j] != 0.0) {
+                c.idx.push(i);
+                c.val.push(a[i * n + j]);
+            }
+            c.ptr.push(c.idx.len());
         }
+        c
     }
-    cols
+
+    /// The real expansion of a complex `nc` x `nc` matrix given as `(row, col, re, im)` entries (repeats add):
+    /// `[[G, -B], [B, G]]` with complex index `i` at rows `2i` (re) and `2i + 1` (im).
+    pub fn from_complex(nc: usize, entries: &[(usize, usize, f64, f64)]) -> Csc {
+        let mut e: Vec<(usize, usize, f64)> = Vec::with_capacity(entries.len() * 4);
+        for &(i, j, g, b) in entries {
+            e.extend([(2 * j, 2 * i, g), (2 * j, 2 * i + 1, b)]);
+            e.extend([(2 * j + 1, 2 * i, -b), (2 * j + 1, 2 * i + 1, g)]);
+        }
+        e.sort_by_key(|&(c, r, _)| (c, r));
+        let mut c = Csc {
+            n: 2 * nc,
+            ptr: vec![0; 2 * nc + 1],
+            idx: vec![],
+            val: vec![],
+        };
+        let mut last = (usize::MAX, usize::MAX);
+        for (col, row, v) in e {
+            if (col, row) == last {
+                *c.val.last_mut().unwrap() += v;
+            } else {
+                c.idx.push(row);
+                c.val.push(v);
+                c.ptr[col + 1] += 1;
+                last = (col, row);
+            }
+        }
+        for k in 0..2 * nc {
+            c.ptr[k + 1] += c.ptr[k];
+        }
+        c
+    }
+
+    fn col(&self, k: usize) -> std::ops::Range<usize> {
+        self.ptr[k]..self.ptr[k + 1]
+    }
+}
+
+/// A column order, from the pattern alone; reusable for any values (and any subset of the entries) on that pattern.
+pub struct Order {
+    q: Vec<usize>,
+}
+
+/// Minimum-degree order of the pattern of A + A^T.
+pub fn order(a: &Csc) -> Order {
+    let cols: Vec<Vec<usize>> = (0..a.n).map(|j| a.idx[a.col(j)].to_vec()).collect();
+    Order {
+        q: min_degree(a.n, &cols),
+    }
 }
 
 /// P A Q = L U: `q` the column order, `pivrow[k]` the row pivoted at step k, L unit lower (rows in original numbering),
 /// U strictly upper (columns by step) with its diagonal apart.
-struct Lu {
+pub struct Factors {
     q: Vec<usize>,
     pivrow: Vec<usize>,
     l: Cols,
@@ -137,18 +204,12 @@ fn pick_pivot(w: &Work, pinv: &[usize], n: usize) -> (usize, f64) {
 }
 
 /// Left-looking step: load column `c` of A, solve L x = it over the reached rows and append the U entries to `u`.
-fn load_and_solve(
-    a: &[f64],
-    n: usize,
-    (c, rows): (usize, &[usize]),
-    lu: (&Cols, &mut Cols, &[usize]),
-    w: &mut Work,
-    k: usize,
-) {
+fn load_and_solve(a: &Csc, c: usize, lu: (&Cols, &mut Cols, &[usize]), w: &mut Work, k: usize) {
     let (l, u, pinv) = lu;
     w.post.clear();
-    for &i in rows {
-        w.x[i] = a[i * n + c];
+    for e in a.col(c) {
+        let i = a.idx[e];
+        w.x[i] = a.val[e];
         reach(i, (l, pinv), (&mut w.seen, k), (&mut w.stack, &mut w.post));
     }
     for &i in w.post.iter().rev().filter(|&&i| pinv[i] != usize::MAX) {
@@ -163,13 +224,12 @@ fn load_and_solve(
     u.close();
 }
 
-/// Factor `a` (singular when a pivot is at most 1e-13 of the largest entry).
-fn factor(a: &[f64], n: usize) -> Result<Lu, String> {
-    let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let cols = pattern(a, n);
-    let q = min_degree(n, &cols);
-    let mut lu = Lu {
-        q,
+/// Factor `a` in the order `o`, no ordering inside (singular when a pivot is at most 1e-13 of the largest entry).
+pub fn refactor(o: &Order, a: &Csc) -> Result<Factors, String> {
+    let n = a.n;
+    let scale = a.val.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let mut lu = Factors {
+        q: o.q.clone(),
         pivrow: vec![],
         l: Cols::new(),
         u: Cols::new(),
@@ -184,7 +244,7 @@ fn factor(a: &[f64], n: usize) -> Result<Lu, String> {
     };
     for k in 0..n {
         let c = lu.q[k];
-        load_and_solve(a, n, (c, &cols[c]), (&lu.l, &mut lu.u, &pinv), &mut w, k);
+        load_and_solve(a, c, (&lu.l, &mut lu.u, &pinv), &mut w, k);
         let (p, pv) = pick_pivot(&w, &pinv, n);
         if pv <= 1e-13 * scale {
             return Err("singular matrix".into());
@@ -205,8 +265,13 @@ fn factor(a: &[f64], n: usize) -> Result<Lu, String> {
     Ok(lu)
 }
 
-impl Lu {
-    fn solve(&self, mut b: Vec<f64>) -> Vec<f64> {
+impl Factors {
+    /// Entries held in L and U, diagonal included.
+    pub fn nnz(&self) -> usize {
+        self.l.idx.len() + self.u.idx.len() + self.udiag.len()
+    }
+
+    pub fn solve(&self, mut b: Vec<f64>) -> Vec<f64> {
         for (k, &p) in self.pivrow.iter().enumerate() {
             let yk = b[p];
             for e in self.l.col(k) {
@@ -228,7 +293,8 @@ impl Lu {
 
 /// Solve A x = b for dense row-major `a` (n x n). Err when singular.
 pub fn lu_solve(a: &[f64], n: usize, b: Vec<f64>) -> Result<Vec<f64>, String> {
-    Ok(factor(a, n)?.solve(b))
+    let c = Csc::from_dense(a, n);
+    Ok(refactor(&order(&c), &c)?.solve(b))
 }
 
 #[cfg(test)]

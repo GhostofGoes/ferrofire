@@ -78,7 +78,7 @@ def target(name, es, auth_keys, client):
         f"[elastic]\nenabled = true\nhost = {es.url}\nindex_basename = {index}\nthreads = 2\nfrequency = grid.freq\n{auth_keys}",
     )
     log = f"/tmp/scorch-{name}.log"
-    p = spawn([FERROFIRE, "run", "/conf/grid.yaml", "--server", "tcp://127.0.0.1:5555", "--publish", "udp://*;239.0.0.1:40010", "--rate", "0.1", "--config", ini], log)
+    p = spawn([FERROFIRE, "run", "/conf/grid.yaml", "--server", "tcp://127.0.0.1:5555", "--publish", "udp://*;239.0.0.1:40010", "--rate", "0.1", "--no-health-tags", "--config", ini], log)
     time.sleep(8)
     ok = dict(min_documents=50, min_new_documents=20, doc_count_wait=3, expected_frequency=60)
     check(f"{name}: providerdata start() passes against ferrofire", (err := outcome(component(es, index, client, **ok))) is None, err)

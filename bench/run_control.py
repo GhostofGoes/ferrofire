@@ -75,7 +75,7 @@ STREAM = {"ferrofire": "udp://*;239.0.1.{n}:40000", "stock": "udp://*;239.0.0.1:
 def start_provider(prov, r):
     d = f"/src/{GRID.relative_to(ROOT)}/R{r}"
     if prov == "ferrofire":
-        docker_run("ffc-prov", "provider", FF, "run", f"{d}/model.yaml", "--stamp-writes")
+        docker_run("ffc-prov", "provider", FF, "run", f"{d}/model.yaml", "--stamp-writes", "--no-health-tags")
     else:  # pybennu-power-solver (PyPower; bench/stock_provider.py = stock plus `Applied:` stamps); stock publishes the whole model, once a second, to the one endpoint of config.ini
         docker_run("ffc-prov", "provider", "python3", "/src/bench/stock_provider.py", "start", "-c", f"{d}/config.ini", img=STOCK_IMG,
                    extra=["-v", f"{GRID}/case.py:/etc/sceptre/case_control.py:ro", "-e", f"STOCK_PUBLISH_S={PUB}", "-e", "STOCK_PUBLISH_STATS=1"])

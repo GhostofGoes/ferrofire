@@ -55,6 +55,8 @@ enum Cmd {
         path: String,
         tag: String,
     },
+    /// Time a model's whole tick per event class against its dt; exit 1 when it does not fit
+    Bench(ferrofire::bench::BenchArgs),
     /// Print a MATPOWER/PYPOWER case (.py or .m) as a version 2 block diagram of power blocks
     ImportCase {
         /// Case file
@@ -75,6 +77,9 @@ enum Cmd {
         /// Output file
         #[arg(short, value_name = "OUT")]
         o: String,
+        /// A `ferrofire bench --json` report to carry; `run` warns when started on another host
+        #[arg(long, value_name = "REPORT.JSON")]
+        bench: Option<String>,
     },
     /// Stand-in for bennu-field-device: reads a sceptre config.xml, serves protocols over the provider's data
     FieldDevice(ferrofire::fd::Cli),
@@ -139,7 +144,8 @@ fn offline(cmd: Cmd) -> Option<Cmd> {
             target,
             base,
             o,
-        } => bundle(&model, target, base, &o),
+            bench,
+        } => bundle(&model, target, base, &o, bench.as_deref()),
         other => return Some(other),
     }
     None
@@ -162,6 +168,7 @@ fn device(cmd: Cmd) -> Option<Cmd> {
     match cmd {
         Cmd::FieldDevice(a) => std::process::exit(ferrofire::fd::main(a)),
         Cmd::Watch(a) => std::process::exit(ferrofire::watch::main(a)),
+        Cmd::Bench(a) => std::process::exit(ferrofire::bench::main(a)),
         other => Some(other),
     }
 }
@@ -229,6 +236,9 @@ struct CheckArgs {
     /// Steps to run
     #[arg(long, default_value_t = 100)]
     steps: usize,
+    /// Tick length in seconds (default: the model's)
+    #[arg(long)]
+    dt: Option<f64>,
     /// Set a tag at model time t, repeatable
     #[arg(long = "write", value_name = "TAG=VALUE[@T]", value_parser = parse_write)]
     writes: Vec<Write>,
@@ -259,12 +269,19 @@ fn import_case(path: &str) {
 }
 
 /// Pack `model` into a copy of `base` (default: this executable).
-fn bundle(model: &str, target: ferrofire::bundle::Arch, base: Option<String>, out: &str) {
+fn bundle(
+    model: &str,
+    target: ferrofire::bundle::Arch,
+    base: Option<String>,
+    out: &str,
+    bench: Option<&str>,
+) {
     let base = base.map_or_else(
         || std::env::current_exe().unwrap_or_else(|e| fail(e)),
         Into::into,
     );
-    ferrofire::bundle::write(&base, model.as_ref(), target, out.as_ref())
+    let bench = bench.map(std::path::Path::new);
+    ferrofire::bundle::write_with(&base, model.as_ref(), target, out.as_ref(), bench)
         .unwrap_or_else(|e| fail(e));
 }
 
@@ -286,17 +303,36 @@ fn apply_due(m: &mut Model, writes: &mut Vec<Write>) {
     }
 }
 
+/// `check --dt`, then the model's warnings and, for a feeder, the predicted worst tick (on stderr).
+fn set_dt_and_predict(m: &mut Model, dt: Option<f64>, yaml: &str, path: &str) {
+    if let Some(dt) = dt {
+        if dt.is_nan() || dt <= 0.0 {
+            fail("check: --dt must be > 0");
+        }
+        m.dt = dt;
+    }
+    if let Some(w) = ferrofire::bennu::tag_warning(m) {
+        eprintln!("{w}");
+    }
+    match ferrofire::bench::predict(yaml, std::path::Path::new(path).parent(), m.dt) {
+        Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
+        Err(e) => fail(format!("{path}: {e}")),
+    }
+}
+
 /// Offline run printing the snapshot at t=0 and after N steps; `--write tag=value@t` applies at model time t.
 fn check(
     CheckArgs {
         path,
         steps,
+        dt,
         mut writes,
     }: CheckArgs,
 ) {
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let mut m = Model::load_in(&yaml, std::path::Path::new(&path).parent())
         .unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    set_dt_and_predict(&mut m, dt, &yaml, &path);
     for _ in 0..steps {
         apply_due(&mut m, &mut writes);
         m.step(m.dt);

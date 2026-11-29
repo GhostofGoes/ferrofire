@@ -170,6 +170,19 @@ pub const MAX_REQUEST: usize = 64 * 1024;
 const WARN_EVERY: Duration = Duration::from_secs(10);
 
 impl Meta {
+    /// The same `Meta` with the provider health tags listed after the model's (READ only: they are no model input).
+    pub fn with_health(mut self) -> Meta {
+        self.tags.extend(crate::health::TAGS.map(String::from));
+        self.query = format!(
+            "ACK={}",
+            self.tags
+                .iter()
+                .map(|t| format!("{t},"))
+                .collect::<String>()
+        );
+        self
+    }
+
     pub fn of(m: &Model) -> Meta {
         let tags: Vec<String> = m.tags().map(|(t, _)| t.to_string()).collect();
         let writable = tags.iter().filter(|t| m.writable(t)).cloned().collect();
@@ -423,7 +436,7 @@ pub fn send_all(
     (dropped, last)
 }
 
-const USAGE: &str = "ferrofire run [model.yaml | --model model.yaml] [--server tcp://0.0.0.0:5555] [--publish 'udp://*;239.0.0.1:40000'] [--publish-tags 'ENDPOINT=a,b,c' | 'ENDPOINT=@config.xml']... [--rate 0.1] [--gt-addr HOST:PORT [--gt-stale-after 2]] [--stamp-writes] [--no-hardware]";
+const USAGE: &str = "ferrofire run [model.yaml | --model model.yaml] [--server tcp://0.0.0.0:5555] [--publish 'udp://*;239.0.0.1:40000'] [--publish-tags 'ENDPOINT=a,b,c' | 'ENDPOINT=@config.xml']... [--rate 0.1] [--full-rate 2] [--gt-addr HOST:PORT [--gt-stale-after 2]] [--stamp-writes] [--no-hardware]";
 
 pub fn main(args: RunArgs) {
     exit_on_err("run", USAGE, run(args));
@@ -457,6 +470,9 @@ pub struct RunArgs {
     /// Publish period in seconds (default: the model's publish_rate, else 0.1)
     #[arg(long, value_name = "SECONDS")]
     pub rate: Option<f64>,
+    /// Period of the all-tags endpoint's full set in seconds, spread over the publishes in between (default: the model's publish_full_rate, else every publish)
+    #[arg(long, value_name = "SECONDS")]
+    pub full_rate: Option<f64>,
     /// Per-RTU slice 'ENDPOINT=a,b,c' or 'ENDPOINT=@config.xml', repeatable
     #[arg(long = "publish-tags", value_name = "SPEC")]
     pub slices: Vec<String>,
@@ -476,6 +492,9 @@ pub struct RunArgs {
     /// Do not open any `hardware:` device of the model: its inputs read their `initial` and nothing is written
     #[arg(long)]
     pub no_hardware: bool,
+    /// Leave out the `ferrofire.*` provider health tags (overruns, lag, worst tick, converged); the tag set is then the model's alone
+    #[arg(long)]
+    pub no_health_tags: bool,
     #[command(flatten)]
     pub helics: crate::helics::Cli,
 }
@@ -573,6 +592,8 @@ pub type Plan = Vec<(String, Option<Vec<String>>)>;
 pub struct Target {
     out: Box<dyn Publisher>,
     part: Option<Part>,
+    /// The all-tags set goes out in this many chunks, one per publish (1: every publish carries all of it).
+    spread: u64,
     /// The message text of the last publish; its capacity is reused.
     msg: RefCell<String>,
 }
@@ -588,9 +609,15 @@ struct Part {
 impl Target {
     /// Carries every tag.
     pub fn all(out: Box<dyn Publisher>) -> Target {
+        Target::all_spread(out, 1)
+    }
+
+    /// Carries every tag, `n` publishes to the round: publish `j` sends the chunk `j % n` of `n` (`n == 1`: `all`).
+    pub fn all_spread(out: Box<dyn Publisher>, n: u64) -> Target {
         Target {
             out,
             part: None,
+            spread: n.max(1),
             msg: RefCell::default(),
         }
     }
@@ -608,30 +635,125 @@ impl Target {
         Target {
             out,
             part: Some(part),
+            spread: 1,
             msg: RefCell::default(),
         }
     }
 }
 
-/// Send each target its part of `snap`, in snapshot order. A snapshot of another length than the slice was built for
-/// is filtered by name instead of by position.
-pub fn publish_all(targets: &[Target], snap: &[(String, Value)]) {
-    for t in targets {
-        let point = |i: usize| (snap[i].0.as_str(), snap[i].1);
-        let msg = &mut *t.msg.borrow_mut();
-        match &t.part {
-            None => msg_of(msg, snap.iter().map(|(n, v)| (n.as_str(), *v))),
-            Some(p) if p.len == snap.len() => msg_of(msg, p.at.iter().map(|&i| point(i))),
-            Some(p) => {
-                let named = snap.iter().filter(|(n, _)| p.tags.contains(n));
-                msg_of(msg, named.map(|(n, v)| (n.as_str(), *v)))
+/// The indices of `Target::points`; only a snapshot of another length than a slice was built for needs the box.
+enum Points<'a> {
+    Range(std::ops::Range<usize>),
+    At(std::iter::Copied<std::slice::Iter<'a, usize>>),
+    ByName(Box<dyn Iterator<Item = usize> + 'a>),
+}
+
+impl Iterator for Points<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Points::Range(r) => r.next(),
+            Points::At(i) => i.next(),
+            Points::ByName(i) => i.next(),
+        }
+    }
+}
+
+impl Target {
+    /// The message publish `j` sends this target (None when a spread target has nothing to send that round).
+    pub fn message(&self, snap: &[(String, Value)], j: u64) -> Option<String> {
+        let mut msg = String::new();
+        msg_of(
+            &mut msg,
+            self.points(snap, j)
+                .map(|i| (snap[i].0.as_str(), snap[i].1)),
+        );
+        (self.spread == 1 || !msg.is_empty()).then_some(msg)
+    }
+
+    /// The indices into `snap` that publish `j` sends to this target, in snapshot order. A snapshot of another
+    /// length than the slice was built for is filtered by name instead of by position.
+    fn points<'a>(&'a self, snap: &'a [(String, Value)], j: u64) -> Points<'a> {
+        match &self.part {
+            None => {
+                let (len, n) = (snap.len(), self.spread as usize);
+                let c = (j % self.spread) as usize;
+                Points::Range(c * len / n..(c + 1) * len / n)
             }
+            Some(p) if p.len == snap.len() => Points::At(p.at.iter().copied()),
+            Some(p) => Points::ByName(Box::new(
+                (0..snap.len()).filter(|&i| p.tags.contains(&snap[i].0)),
+            )),
+        }
+    }
+}
+
+/// Send each target its part of `snap` (publish number `j`, counted from 0), in snapshot order. A spread target
+/// sends its chunk `j % n` of `n` and nothing when that chunk is empty. `sent` is cleared, then gets the indices of
+/// the points sent (a point in several targets is listed once per target; `top::publish` does not mind).
+pub fn publish_all(targets: &[Target], snap: &[(String, Value)], j: u64, sent: &mut Vec<usize>) {
+    sent.clear();
+    for t in targets {
+        let msg = &mut *t.msg.borrow_mut();
+        let before = sent.len();
+        let at = t.points(snap, j).inspect(|&i| sent.push(i));
+        msg_of(msg, at.map(|i| (snap[i].0.as_str(), snap[i].1)));
+        if t.spread > 1 && msg.is_empty() {
+            sent.truncate(before);
+            continue;
         }
         t.out.publish(msg);
     }
 }
 
-fn load_model(path: Option<&str>) -> Result<Model, String> {
+/// Rounds of the full set: `full / period` rounded, 1 when `full` is unset.
+pub fn full_every(period: f64, full: Option<f64>) -> Result<u64, String> {
+    let Some(full) = full else { return Ok(1) };
+    if !full.is_finite() || full <= 0.0 {
+        return Err("publish_full_rate must be greater than 0".into());
+    }
+    if full < period {
+        return Err(format!(
+            "publish_full_rate {full} is shorter than the publish period {period}"
+        ));
+    }
+    Ok((full / period).round() as u64)
+}
+
+/// The full-set period: `--full-rate`, else the model's `publish_full_rate`.
+pub fn full_period(rate: Option<f64>, model: &Model) -> Option<f64> {
+    rate.or(model.publish_full_rate)
+}
+
+/// Published tags above which a snapshot's datagram text is worth a warning.
+const TAG_WARN: usize = 10_000;
+
+/// A warning when the model's snapshot has more than 10,000 tags: how many, and the MB/s of datagram text at its dt.
+pub fn tag_warning(model: &Model) -> Option<String> {
+    let snap = owned_snapshot(model);
+    let dt = model.dt;
+    (snap.len() > TAG_WARN).then(|| {
+        format!(
+            "Warn: {} published tags, about {:.1} MB/s of datagram text at dt {dt}",
+            snap.len(),
+            snapshot_msg(&snap).len() as f64 / dt / 1e6
+        )
+    })
+}
+
+/// A warning when the bundled bench result `bench` came from another host than `here`.
+pub fn bench_warning(
+    bench: Option<&crate::bench::Report>,
+    here: &crate::bench::Host,
+) -> Option<String> {
+    let h = &bench.filter(|r| r.host != *here)?.host;
+    Some(format!(
+        "Warn: bench result is from {} ({} cores, {}); this host is {} ({} cores, {}); run ferrofire bench here",
+        h.cpu, h.cores, h.arch, here.cpu, here.cores, here.arch
+    ))
+}
+
+pub fn load_model(path: Option<&str>) -> Result<Model, String> {
     let path = path.ok_or("no model given")?;
     let yaml = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Model::load_in(&yaml, std::path::Path::new(path).parent()).map_err(|e| format!("{path}: {e}"))
@@ -669,6 +791,10 @@ fn refresh(snap: &mut Vec<(String, Value)>, now: &[(&str, Value)], same_names: b
 
 /// `--stamp-writes`: log when each accepted write was applied and solved (ww-1df.23.3).
 static STAMP: AtomicBool = AtomicBool::new(false);
+
+/// Provider health (see `health`), served and published after the model's tags while `HEALTH_ON`.
+static HEALTH_ON: AtomicBool = AtomicBool::new(false);
+static HEALTH: Mutex<crate::health::Health> = Mutex::new(crate::health::Health::new());
 
 fn unix_ns() -> u64 {
     std::time::SystemTime::now()
@@ -712,7 +838,10 @@ fn engine_tick(
     for tag in &rejected {
         println!("Warn: write to {tag} rejected");
     }
-    let now = model.snapshot();
+    let mut now = model.snapshot();
+    if HEALTH_ON.load(Ordering::Relaxed) {
+        now.extend(lock(&HEALTH).values());
+    }
     refresh(&mut lock(sh).snap, &now, same_names);
     if let Some(out) = out {
         refresh(out, &now, same_names);
@@ -744,8 +873,20 @@ pub fn tick_and_publish(
     if publishing {
         #[cfg(feature = "elastic")]
         crate::elastic::provider::set_sim_time(t);
-        crate::top::publish(snap, Instant::now());
-        publish_all(targets, snap);
+        thread_local!(static SENT: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) });
+        SENT.with_borrow_mut(|sent| {
+            publish_all(targets, snap, k / every, sent);
+            crate::top::publish(sent.iter().map(|&i| &snap[i]), Instant::now());
+        });
+    }
+}
+
+/// Record one finished tick in the health tags (and log an overrun line), `lag` being how far behind its due time it ended.
+pub fn record_health(model: &Model, started: Instant, lag: Duration) {
+    let now = Instant::now();
+    let line = lock(&HEALTH).record(now - started, lag, model.dt, model.converged(), now);
+    if let Some(line) = line {
+        println!("{line}");
     }
 }
 
@@ -755,21 +896,24 @@ pub fn engine(model: &mut Model, sh: &Mutex<Shared>, targets: &[Target], every: 
     let mut k = 0u64;
     let mut snap = vec![];
     while !STOP.load(Ordering::SeqCst) {
+        let started = Instant::now();
         tick_and_publish(model, sh, targets, &mut snap, k, every);
         k += 1;
         let due = t0 + Duration::from_secs_f64(k as f64 * model.dt);
-        if let Some(d) = due.checked_duration_since(Instant::now()) {
+        let now = Instant::now();
+        record_health(model, started, now.saturating_duration_since(due));
+        if let Some(d) = due.checked_duration_since(now) {
             std::thread::sleep(d);
         }
     }
 }
 
-fn targets_of(plan: Plan, order: &[String]) -> Result<Vec<Target>, String> {
+fn targets_of(plan: Plan, order: &[String], n: u64) -> Result<Vec<Target>, String> {
     plan.into_iter()
         .map(|(ep, tags)| {
             let out = transport::publisher(&ep)?;
             Ok(match tags {
-                None => Target::all(out),
+                None => Target::all_spread(out, n),
                 Some(t) => Target::slice(out, t.into_iter().collect(), order),
             })
         })
@@ -817,15 +961,48 @@ fn start_hardware(a: &RunArgs, model: &mut Model) {
     );
 }
 
+/// `meta` with the health tags added (and the engine told to serve them) when `on`; a model's own `ferrofire.*` tag is refused then.
+fn health_meta(meta: Meta, on: bool) -> Result<Meta, String> {
+    HEALTH_ON.store(on, Ordering::Relaxed);
+    if !on {
+        return Ok(meta);
+    }
+    if let Some(t) = meta.tags.iter().find(|t| t.starts_with("ferrofire.")) {
+        return Err(format!("tag {t} is reserved for provider health"));
+    }
+    Ok(meta.with_health())
+}
+
+/// The model, its publish period and its REP tag list, as `run` was asked for them.
+fn load_run(a: &RunArgs) -> Result<(Model, f64, Meta), String> {
+    let model = load_model(a.path())?;
+    let period = publish_period(a.rate, &model)?;
+    let meta = health_meta(Meta::of(&model), !a.no_health_tags)?;
+    Ok((model, period, meta))
+}
+
+/// Say so when the bundle this executable carries holds a bench result from another host.
+fn warn_bench() {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|e| crate::bundle::embedded(&e).ok()?);
+    let report = bundled.and_then(|b| b.bench());
+    if let Some(w) = bench_warning(report.as_ref(), &crate::bench::host()) {
+        println!("{w}");
+    }
+}
+
 fn run(a: RunArgs) -> Result<(), String> {
     STAMP.store(a.stamp_writes, Ordering::Relaxed);
-    let mut model = load_model(a.path())?;
-    let period = publish_period(a.rate, &model)?;
-    let meta = Meta::of(&model);
+    let (mut model, period, meta) = load_run(&a)?;
+    warn_bench();
     let base = a.path().and_then(|p| std::path::Path::new(p).parent());
 
     let slices = resolved_slices(&a, &model, base)?;
-    let mut targets = targets_of(plan(a.publish.as_deref(), slices, &meta.tags)?, &meta.tags)?;
+    let full = full_period(a.full_rate, &model);
+    let n = full_every(period, full)?;
+    let plan = plan(a.publish.as_deref(), slices, &meta.tags)?;
+    let mut targets = targets_of(plan, &meta.tags, n)?;
     targets.extend(elastic_target(&a)?);
     let sh = Arc::new(Mutex::new(Shared {
         snap: owned_snapshot(&model),
@@ -838,7 +1015,7 @@ fn run(a: RunArgs) -> Result<(), String> {
     let sh2 = sh.clone();
     let rep_t = transport::serve(&a.server, Box::new(move |req| handle(req, &meta, &sh2)))?;
     println!(
-        "Info: ferrofire run: {} dt={}s; REP {}; {} every {period}s",
+        "Info: ferrofire run: {} dt={}s; REP {}; {} every {period}s{}",
         a.path().unwrap_or(""),
         model.dt,
         a.server,
@@ -846,7 +1023,9 @@ fn run(a: RunArgs) -> Result<(), String> {
             .iter()
             .map(|t| t.out.describe())
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; "),
+        full.filter(|_| n > 1)
+            .map_or(String::new(), |f| format!(", full set every {f}s"))
     );
     start_hardware(&a, &mut model);
     let every = ((period / model.dt).round() as u64).max(1);

@@ -138,6 +138,19 @@ jobs:
               --hash=sha256:b7c5f02fccd40f89b999ee16a1f5ddced56e6182370f8affe494bcf8a28cf07e
           EOF
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      # build.rs embeds studio/web/dist (git-ignored) into the binary, so the editor must be built before cargo or studio
+      # serves its "no editor" notice. No npm cache: a release build does not restore anything another run wrote. Skipped
+      # for a rebuild of a tag from before studio existed.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ hashFiles('studio/web/package-lock.json') != '' }}
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Build the studio editor
+        if: ${{ hashFiles('studio/web/package-lock.json') != '' }}
+        working-directory: studio/web
+        # --ignore-scripts: no dependency install script runs in the job that builds the release binaries (none is needed).
+        run: npm ci --ignore-scripts && npm run build
       # rust-toolchain.toml pins the compiler; adding the target here installs that toolchain first.
       - run: rustup target add ${{ matrix.target }}
       - name: Build
@@ -166,6 +179,18 @@ jobs:
           echo "max symbol version: $max"
           [ -n "$max" ] && [ "$(printf '%s\n' "${max#GLIBC_}" 2.17 | sort -V | tail -1)" = 2.17 ]
           "$bin" --version
+      - name: Verify the studio editor is embedded
+        if: ${{ hashFiles('studio/web/package-lock.json') != '' }}
+        run: |
+          bin=target/${{ matrix.target }}/release/ferrofire
+          mkdir -p "$RUNNER_TEMP/studio"
+          "$bin" studio --dir "$RUNNER_TEMP/studio" --listen 127.0.0.1:17655 &
+          pid=$!
+          trap 'kill $pid' EXIT
+          page=$(curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:17655/)
+          echo "$page" | grep -q 'id="root"' || { echo "studio served no editor: $page" >&2; exit 1; }
+          js=$(echo "$page" | grep -o '/assets/[^"]*\.js' | head -1)
+          [ -n "$js" ] && curl -fsS -o /dev/null "http://127.0.0.1:17655$js"
       - name: Package
         env:
           VERSION: ${{ needs.plan.outputs.version }}

@@ -799,3 +799,38 @@ fn v1_slack_mw_write_is_refused() {
         vec![t.to_string()]
     );
 }
+
+/// A chain of `n` buses as an inline v1 model: bus 1 the slack, a small load on every other bus.
+fn chain_yaml(n: usize) -> String {
+    let buses: Vec<String> = (1..=n)
+        .map(|i| match i {
+            1 => "{id: 1, type: slack}".to_string(),
+            _ => format!("{{id: {i}, type: pq, pd: 0.01}}"),
+        })
+        .collect();
+    let branches: Vec<String> = (1..n)
+        .map(|i| format!("{{from: {i}, to: {}, r: 0.001, x: 0.002}}", i + 1))
+        .collect();
+    format!(
+        "version: 1\ndt: 0.1\npower:\n  inline:\n    buses: [{}]\n    branches: [{}]\n    gens: [{{bus: 1, qmax: 500, qmin: -500, pmax: 500}}]\n",
+        buses.join(", "),
+        branches.join(", ")
+    )
+}
+
+#[test]
+fn dense_guard_refuses_big_cases() {
+    let e = Model::load(&chain_yaml(4000))
+        .err()
+        .expect("4000 buses refused");
+    assert!(
+        e.contains("power: 4000 buses need about 0.8 GB in the dense solver (limit 0.5 GB)"),
+        "{e}"
+    );
+    assert!(Model::load(&chain_yaml(2000)).is_ok());
+    // the line sits at 48 * n^2 bytes against DENSE_LIMIT_BYTES
+    assert_eq!(ferrofire::power::DENSE_LIMIT_BYTES, 512 * 1024 * 1024);
+    assert_eq!(ferrofire::power::dense_bytes(4000), 768_000_000);
+    assert!(ferrofire::power::dense_guard(3344).is_ok());
+    assert!(ferrofire::power::dense_guard(3345).is_err());
+}

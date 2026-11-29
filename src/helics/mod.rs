@@ -252,8 +252,11 @@ fn engine(
     );
     let (mut snap, mut k) = (vec![], 0u64);
     let mut tick = |m: &mut Model, writes: Vec<(String, Value)>| {
+        let started = std::time::Instant::now();
         crate::hint::lock(sh).queue.extend(writes);
         crate::bennu::tick_and_publish(m, sh, targets, &mut snap, k, every);
+        // the broker paces a federate, so there is no wall-clock due time to lag behind: lag stays 0
+        crate::bennu::record_health(m, started, std::time::Duration::ZERO);
         k += 1;
     };
     run_federate(model, plan, &mut fed, &stopped, &mut tick)

@@ -30,7 +30,7 @@ OUT = "/out"
 
 
 def run_provider(args, log="/tmp/provider.log"):
-    return spawn([FERROFIRE, "run", "/conf/grid.yaml", "--server", "tcp://127.0.0.1:5555", "--rate", "0.1", *args], log)
+    return spawn([FERROFIRE, "run", "/conf/grid.yaml", "--server", "tcp://127.0.0.1:5555", "--rate", "0.1", "--no-health-tags", *args], log)
 
 
 def mapping_type(m, path):
