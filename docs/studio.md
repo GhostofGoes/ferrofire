@@ -75,7 +75,18 @@ removes a param), `move {id, at: [x, y]}`, `connect {from: "block.port", to: "bl
 
 Ops check structure only (known type, wire ends that exist, direction and kind that fit, one driver per input), so a
 half-built diagram is editable; `validate` checks that it loads. Without `base_rev` the last write wins; with a stale
-`base_rev` the edit is refused with 409 and the current revision.
+`base_rev` the edit is refused with 409 and the current revision (over MCP the tool error is the same JSON,
+`{"error": "...", "current": N}`). An edit is computed on a snapshot taken under the workspace lock and committed
+under it again, so a slow `arrange` never blocks other calls; if the diagram changed in between, the edit is
+refused with the same 409 when `base_rev` was given; without `base_rev` it is redone on the new snapshot (up to 5
+times), so last-write-wins holds. A file that does not parse on disk refuses every edit and `replace` until it is
+fixed or removed.
+
+`set_params` on a variadic block (`sum`, `product`, `and`, `or`, `expression`) whose ports shrink (fewer `signs`,
+a smaller `n`) also removes the wires to the ports that are gone. `set_model` takes `substeps` from 1 to 10000.
+Deleting a diagram whose file is already gone succeeds. A diagram whose file on disk was changed by hand is picked
+up before an edit; one that does not parse refuses every edit and replace (400, naming the parse error) until the file
+is fixed or removed, so an edit never saves over the user's hand edit. Changes on disk are noticed by mtime and size.
 
 ### Arrange
 
@@ -218,7 +229,10 @@ Tools (each returns its JSON result as text; a failure is a tool error, `isError
 `moved` when an arrange ran (see Arrange above); `arrange_diagram` is the `arrange` op alone, for discoverability.
 
 The server's instructions tell an agent the workflow: list the block types, create, edit with ops, validate, simulate,
-bundle. Block ids and port names come from `list_block_types`.
+bundle. Block ids and port names come from `list_block_types`. They also say that published tags come from `output`
+blocks (or `set_model` `publish`), that writes (`run_write`, a simulation's `writes`) target `input` blocks' tags, and
+that `bundle` works for the host architecture only unless the server was started with `--base-x86-64` or
+`--base-aarch64`. A revision conflict is a tool error whose text is `{"error": ..., "current": N}`.
 
 ### Claude Code
 
@@ -244,5 +258,6 @@ The HTTP endpoint is stateless (one JSON reply per POST, no session id).
   cross-site protection the MCP spec asks for.
 - Writes need `Content-Type: application/json`, which forces a CORS preflight that is never answered.
 - Simulation is capped (200,000 steps, 5,000 returned samples) and runs off the request thread.
-- The token is compared as given, not in constant time, and `?token=` is not percent-decoded: use a URL-safe token and
-  keep the listener on a trusted network or behind TLS you terminate yourself.
+- The token is compared in constant time (only its length can leak) and `?token=` on `/api/events` is
+  percent-decoded. Keep the listener on a trusted network or behind TLS you terminate yourself.
+- The `Content-Type` media type is matched case-insensitively (`Application/JSON; charset=utf-8` is fine).

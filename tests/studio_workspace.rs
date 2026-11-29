@@ -536,3 +536,167 @@ fn two_arranges_in_one_edit_report_first_from_and_last_to() {
         .unwrap();
     assert_eq!(e.moved.unwrap(), vec![]);
 }
+
+#[test]
+fn shrinking_a_variadic_block_drops_wires_to_ports_that_are_gone() {
+    let mut ws = ws_with_a("shrink");
+    let text = |s: &str| Param::Text(s.into());
+    let k = |id| add(id, "constant", &[("value", Param::Num(1.0))]);
+    ws.edit(
+        "a",
+        None,
+        &[
+            add("s", "sum", &[("signs", text("++"))]),
+            k("c1"),
+            k("c2"),
+            wire("c1.out", "s.in1"),
+            wire("c2.out", "s.in2"),
+        ],
+    )
+    .unwrap();
+    let set: Vec<Op> =
+        serde_json::from_str(r#"[{"op":"set_params","id":"s","params":{"signs":"+"}}]"#).unwrap();
+    ws.edit("a", None, &set).unwrap();
+    let (d, _) = ws.get("a").unwrap();
+    let ends: Vec<_> = d.wires.iter().map(|w| w.to.as_str()).collect();
+    assert_eq!(ends, ["s.in1"]);
+    // get-then-replace works on what the edit left
+    ws.replace("a", None, d).unwrap();
+}
+
+#[test]
+fn deleting_a_file_that_is_already_gone_succeeds() {
+    let mut ws = ws_with_a("gone");
+    fs::remove_file(ws.dir().join("a.yaml")).unwrap();
+    let mut rx = ws.subscribe();
+    ws.delete("a").unwrap();
+    assert_eq!(ws.get("a"), Err(WsError::NotFound("a".into())));
+    assert_eq!(rx.try_recv().unwrap().kind, EventKind::Deleted);
+    // a file that cannot be removed for another reason is still an error
+    ws.create("b", None).unwrap();
+    fs::remove_file(ws.dir().join("b.yaml")).unwrap();
+    fs::create_dir(ws.dir().join("b.yaml")).unwrap();
+    assert!(matches!(ws.delete("b"), Err(WsError::Io(_))));
+    assert!(ws.get("b").is_ok());
+}
+
+#[test]
+fn a_same_mtime_edit_of_another_size_is_seen() {
+    let mut ws = ws_with_a("sig");
+    let p = ws.dir().join("a.yaml");
+    let m = fs::metadata(&p).unwrap().modified().unwrap();
+    fs::write(
+        &p,
+        "version: 2\ndt: 0.5\nblocks: []\nwires: []\n# longer than before\n",
+    )
+    .unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(m)
+        .unwrap();
+    assert_eq!(ws.rescan(), ["a"]);
+    assert_eq!(ws.get("a").unwrap().0.dt, 0.5);
+}
+
+#[test]
+fn an_edit_never_saves_over_a_broken_hand_edit() {
+    let mut ws = ws_with_a("handedit");
+    hand_write(&ws, "blocks: [");
+    // before the poll noticed: the edit itself looks at the disk
+    let e = ws.edit("a", None, &const_out()).unwrap_err();
+    assert!(
+        matches!(&e, WsError::Invalid(m) if m.contains("a.yaml") && m.contains("parse")),
+        "{e:?}"
+    );
+    assert!(matches!(
+        ws.replace("a", None, ws.get("a").unwrap().0),
+        Err(WsError::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(ws.dir().join("a.yaml")).unwrap(),
+        "blocks: ["
+    );
+    // after the poll too
+    ws.rescan();
+    assert!(ws.edit("a", None, &const_out()).is_err());
+    assert_eq!(
+        fs::read_to_string(ws.dir().join("a.yaml")).unwrap(),
+        "blocks: ["
+    );
+    // once the user fixes the file, edits work again, on what they wrote
+    hand_write(&ws, "version: 2\ndt: 0.2\n");
+    let rev = ws.edit("a", None, &const_out()).unwrap().rev;
+    assert_eq!(rev, 3);
+    assert_eq!(ws.get("a").unwrap().0.dt, 0.2);
+}
+
+#[test]
+fn set_model_substeps_is_bounded() {
+    let mut ws = ws_with_a("substeps");
+    let sub = |n: usize| {
+        serde_json::from_value::<Vec<Op>>(serde_json::json!([{"op": "set_model", "substeps": n}]))
+            .unwrap()
+    };
+    for n in [0, 10_001] {
+        assert!(
+            matches!(ws.edit("a", None, &sub(n)), Err(WsError::Invalid(m)) if m.contains("substeps")),
+            "{n}"
+        );
+    }
+    for n in [1, 10_000] {
+        ws.edit("a", None, &sub(n)).unwrap();
+        assert_eq!(ws.get("a").unwrap().0.substeps, Some(n));
+    }
+}
+
+#[test]
+fn an_edit_made_off_the_lock_is_refused_when_the_diagram_moved_on() {
+    let mut ws = ws_with_a("snap");
+    let (_, rev) = ws.snapshot("a", None).unwrap();
+    let (mut d, _) = ws.get("a").unwrap();
+    ws.edit("a", None, &const_out()).unwrap(); // someone else got in
+    d.dt = 0.5;
+    assert_eq!(
+        ws.commit_edit("a", rev, d, None),
+        Err(WsError::Conflict { current: 2 })
+    );
+    assert_eq!(ws.get("a").unwrap().0.blocks.len(), 2, "their edit stands");
+}
+
+#[test]
+fn edit_shared_arranges_off_the_lock_and_commits() {
+    use ferrofire::studio::workspace::edit_shared;
+    let mut ws = ws_with_a("shared");
+    ws.edit("a", None, &const_out()).unwrap();
+    let ws = std::sync::Arc::new(std::sync::Mutex::new(ws));
+    let e = edit_shared(&ws, "a", Some(2), &[arrange_op("layered", "lr")]).unwrap();
+    assert_eq!(e.rev, 3);
+    assert_eq!(e.moved.unwrap().len(), 2);
+    assert_eq!(
+        edit_shared(&ws, "a", Some(2), &[arrange_op("layered", "tb")]),
+        Err(WsError::Conflict { current: 3 })
+    );
+    // the lock is free while the layout runs: a layout error leaves it usable
+    assert!(edit_shared(&ws, "a", None, &[wire("x.out", "y.in")]).is_err());
+    assert_eq!(ws.lock().unwrap().get("a").unwrap().1, 3);
+}
+
+#[test]
+fn concurrent_edits_without_base_rev_all_land() {
+    use ferrofire::studio::workspace::edit_shared;
+    let ws = std::sync::Arc::new(std::sync::Mutex::new(ws_with_a("lww")));
+    let hs: Vec<_> = (0..6)
+        .map(|_| {
+            let ws = ws.clone();
+            std::thread::spawn(move || {
+                (0..10).for_each(|_| {
+                    edit_shared(&ws, "a", None, &[arrange_op("layered", "lr")]).unwrap();
+                })
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    assert_eq!(ws.lock().unwrap().get("a").unwrap().1, 61);
+}

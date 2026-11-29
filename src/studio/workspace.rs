@@ -10,6 +10,7 @@ use crate::model::diagram::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -112,6 +113,17 @@ pub enum WsError {
     Io(String),
 }
 
+impl WsError {
+    /// The JSON body both the HTTP API and MCP return: `{error}`, plus `current` for a revision conflict.
+    pub fn json(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({ "error": self.to_string() });
+        if let Self::Conflict { current } = self {
+            body["current"] = (*current).into();
+        }
+        body
+    }
+}
+
 impl fmt::Display for WsError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -130,6 +142,18 @@ impl fmt::Display for WsError {
 
 pub type Shared = Arc<Mutex<Workspace>>;
 
+/// Most substeps one tick may be split into: each costs a full pass over the model, so this bounds the work a
+/// single `set_model` can ask of every later run (a stiff tank needs `dt * k / area + 1`, far below this).
+const MAX_SUBSTEPS: usize = 10_000;
+
+/// What identifies a file's content cheaply: its mtime and size. Known gap: a hand edit that keeps the size and lands
+/// inside one mtime tick of the previous write is missed until the next change (hash the content to close it).
+type Sig = (SystemTime, u64);
+
+fn sig(m: &Metadata) -> Option<Sig> {
+    Some((m.modified().ok()?, m.len()))
+}
+
 struct Entry {
     d: Diagram,
     rev: u64,
@@ -138,8 +162,10 @@ struct Entry {
 pub struct Workspace {
     dir: PathBuf,
     entries: BTreeMap<String, Entry>,
-    /// mtime of every `*.yaml` already read or written, so the poll reloads only what changed on disk.
-    seen: HashMap<String, SystemTime>,
+    /// mtime and size of every `*.yaml` already read or written, so the poll reloads only what changed on disk.
+    seen: HashMap<String, Sig>,
+    /// Files whose last version on disk does not parse, with why: edits refuse to save over them.
+    broken: HashMap<String, String>,
     /// Highest revision each name has reached, kept across delete so a recreated diagram never reuses a revision.
     high: HashMap<String, u64>,
     tx: broadcast::Sender<Event>,
@@ -256,6 +282,15 @@ fn set_params(
             None => b.params.remove(k),
         };
     }
+    // a variadic block whose ports shrank loses the wires to the ports that are gone
+    let live: Vec<String> = block_ports(b)
+        .map_err(bad)?
+        .into_iter()
+        .map(|(n, _)| format!("{id}.{n}"))
+        .collect();
+    let p = format!("{id}.");
+    let gone = |e: &String| e.starts_with(&p) && !live.contains(e);
+    d.wires.retain(|w| !gone(&w.from) && !gone(&w.to));
     Ok(())
 }
 
@@ -288,6 +323,9 @@ fn set_model(
             return Err(bad("dt must be a positive number"));
         }
         d.dt = dt;
+    }
+    if substeps.is_some_and(|n| !(1..=MAX_SUBSTEPS).contains(&n)) {
+        return Err(bad(format!("substeps must be from 1 to {MAX_SUBSTEPS}")));
     }
     d.substeps = substeps.or(d.substeps);
     if let Some(p) = params {
@@ -338,6 +376,59 @@ fn apply(d: &mut Diagram, op: &Op) -> Result<Option<Vec<Moved>>, WsError> {
     }
 }
 
+/// `ops` applied in order to `d`; the blocks an arrange moved, if one ran.
+pub fn apply_ops(d: &mut Diagram, ops: &[Op]) -> Result<Option<Vec<Moved>>, WsError> {
+    let mut moved: Option<Vec<Moved>> = None;
+    for op in ops {
+        let Some(m) = apply(d, op)? else {
+            continue;
+        };
+        // two arranges in one edit: keep each block's first `from` and last `to`
+        let all = moved.get_or_insert_with(Vec::new);
+        for x in m {
+            match all.iter_mut().find(|y| y.id == x.id) {
+                Some(y) => y.to = x.to,
+                None => all.push(x),
+            }
+        }
+    }
+    // a block a later arrange put back where it started did not move
+    if let Some(m) = &mut moved {
+        m.retain(|x| x.from != Some(x.to));
+    }
+    Ok(moved)
+}
+
+/// `Workspace::edit` with the work (a layout can take a while) done on a snapshot, outside the lock; the lock is
+/// taken again only to commit. If the diagram changed in between, the edit is refused with a `Conflict`, unless the
+/// caller gave no `base_rev` (it asked for last-write-wins): then it is redone on the new snapshot, a few times.
+pub fn edit_shared(
+    ws: &Shared,
+    name: &str,
+    base_rev: Option<u64>,
+    ops: &[Op],
+) -> Result<Edited, WsError> {
+    for _ in 0..if base_rev.is_none() { 4 } else { 1 } {
+        match try_edit(ws, name, base_rev, ops) {
+            Err(WsError::Conflict { .. }) if base_rev.is_none() => {}
+            r => return r,
+        }
+    }
+    // An edit without a base revision must land: after losing the race this often, apply it under the lock (a layout then
+    // holds it, as before the layout moved off the lock).
+    let mut w = ws.lock().unwrap();
+    let (mut d, rev) = w.snapshot(name, None)?;
+    let moved = apply_ops(&mut d, ops)?;
+    w.commit_edit(name, rev, d, moved)
+}
+
+/// One optimistic edit: snapshot and lay out off the lock, then commit under it (`Conflict` when another edit landed first).
+fn try_edit(ws: &Shared, name: &str, base_rev: Option<u64>, ops: &[Op]) -> Result<Edited, WsError> {
+    let (mut d, rev) = ws.lock().unwrap().snapshot(name, base_rev)?;
+    let moved = apply_ops(&mut d, ops)?;
+    ws.lock().unwrap().commit_edit(name, rev, d, moved)
+}
+
 /// A whole diagram checked as ops would build it.
 fn check(d: &Diagram) -> Result<(), WsError> {
     if d.version != 2 {
@@ -366,6 +457,7 @@ impl Workspace {
             dir: dir.to_path_buf(),
             entries: BTreeMap::new(),
             seen: HashMap::new(),
+            broken: HashMap::new(),
             high: HashMap::new(),
             tx: broadcast::channel(256).0,
         };
@@ -457,9 +549,10 @@ impl Workspace {
             return Err(io(e));
         }
         self.high.insert(name.into(), rev);
-        if let Ok(m) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-            self.seen.insert(name.into(), m);
+        if let Some(s) = std::fs::metadata(&path).ok().and_then(|m| sig(&m)) {
+            self.seen.insert(name.into(), s);
         }
+        self.broken.remove(name);
         self.emit(name, rev, EventKind::Changed, Some(d.clone()), None);
         self.entries.insert(name.into(), Entry { d, rev });
         Ok(rev)
@@ -486,12 +579,49 @@ impl Workspace {
         self.commit(name, d, rev)
     }
 
-    fn current(&self, name: &str, base_rev: Option<u64>) -> Result<(Diagram, u64), WsError> {
+    /// The diagram and its revision for an edit based on `base_rev`, after a look at the disk: a hand edit that
+    /// landed since the last poll is loaded first, and one that does not parse refuses the edit.
+    fn current(&mut self, name: &str, base_rev: Option<u64>) -> Result<(Diagram, u64), WsError> {
+        self.entry(name)?;
+        let path = self.path(name);
+        let on_disk = std::fs::metadata(&path).ok().filter(Metadata::is_file);
+        if let Some(s) = on_disk.as_ref().and_then(sig) {
+            if self.seen.insert(name.into(), s) != Some(s) {
+                self.reload(name, &path);
+            }
+        }
+        if let Some(why) = self.broken.get(name) {
+            return Err(bad(format!(
+                "{name}.yaml on disk does not parse ({why}): fix or remove it first"
+            )));
+        }
         let e = self.entry(name)?;
         match base_rev {
             Some(b) if b != e.rev => Err(WsError::Conflict { current: e.rev }),
             _ => Ok((e.d.clone(), e.rev)),
         }
+    }
+
+    /// The first half of an edit done outside the lock: see `edit_shared`.
+    pub fn snapshot(
+        &mut self,
+        name: &str,
+        base_rev: Option<u64>,
+    ) -> Result<(Diagram, u64), WsError> {
+        self.current(name, base_rev)
+    }
+
+    /// The second half: save `d`, made from `snapshot`'s diagram at `rev`, unless the diagram moved on since.
+    pub fn commit_edit(
+        &mut self,
+        name: &str,
+        rev: u64,
+        d: Diagram,
+        moved: Option<Vec<Moved>>,
+    ) -> Result<Edited, WsError> {
+        self.current(name, Some(rev))?;
+        let rev = self.commit(name, d, rev + 1)?;
+        Ok(Edited { rev, moved })
     }
 
     pub fn edit(
@@ -501,24 +631,7 @@ impl Workspace {
         ops: &[Op],
     ) -> Result<Edited, WsError> {
         let (mut d, rev) = self.current(name, base_rev)?;
-        let mut moved: Option<Vec<Moved>> = None;
-        for op in ops {
-            let Some(m) = apply(&mut d, op)? else {
-                continue;
-            };
-            // two arranges in one edit: keep each block's first `from` and last `to`
-            let all = moved.get_or_insert_with(Vec::new);
-            for x in m {
-                match all.iter_mut().find(|y| y.id == x.id) {
-                    Some(y) => y.to = x.to,
-                    None => all.push(x),
-                }
-            }
-        }
-        // a block a later arrange put back where it started did not move
-        if let Some(m) = &mut moved {
-            m.retain(|x| x.from != Some(x.to));
-        }
+        let moved = apply_ops(&mut d, ops)?;
         let rev = self.commit(name, d, rev + 1)?;
         Ok(Edited { rev, moved })
     }
@@ -536,9 +649,14 @@ impl Workspace {
 
     pub fn delete(&mut self, name: &str) -> Result<(), WsError> {
         let rev = self.entry(name)?.rev;
-        std::fs::remove_file(self.path(name)).map_err(io)?;
+        match std::fs::remove_file(self.path(name)) {
+            // already gone (removed by hand since the last poll): the goal is met
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
+        }
         self.entries.remove(name);
         self.seen.remove(name);
+        self.broken.remove(name);
         self.emit(name, rev, EventKind::Deleted, None, None);
         Ok(())
     }
@@ -565,31 +683,14 @@ impl Workspace {
                 continue;
             };
             on_disk.push(name.clone());
-            let Ok(m) = f.metadata().and_then(|m| m.modified()) else {
+            let Some(s) = f.metadata().ok().and_then(|m| sig(&m)) else {
                 continue;
             };
-            if self.seen.insert(name.clone(), m) == Some(m) {
+            if self.seen.insert(name.clone(), s) == Some(s) {
                 continue;
             }
-            match Self::load(&p) {
-                Ok(Some(d)) => {
-                    let rev = self.next_rev(&name);
-                    self.high.insert(name.clone(), rev);
-                    self.emit(&name, rev, EventKind::Changed, Some(d.clone()), None);
-                    self.entries.insert(name.clone(), Entry { d, rev });
-                    changed.push(name);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let rev = self.entries.get(&name).map_or(0, |e| e.rev);
-                    self.emit(
-                        &name,
-                        rev,
-                        EventKind::Error,
-                        None,
-                        Some(format!("{name}.yaml: {e}")),
-                    );
-                }
+            if self.reload(&name, &p) {
+                changed.push(name);
             }
         }
         let gone: Vec<String> = self
@@ -601,10 +702,34 @@ impl Workspace {
         for n in gone {
             let e = self.entries.remove(&n).expect("listed above");
             self.seen.remove(&n);
+            self.broken.remove(&n);
             self.emit(&n, e.rev, EventKind::Deleted, None, None);
             changed.push(n);
         }
         changed
+    }
+
+    /// Read `name` from `p`: a diagram replaces the entry (true), one that does not parse is remembered as broken
+    /// and announced, a file that is not version 2 is ignored.
+    fn reload(&mut self, name: &str, p: &Path) -> bool {
+        match Self::load(p) {
+            Ok(Some(d)) => {
+                let rev = self.next_rev(name);
+                self.high.insert(name.into(), rev);
+                self.broken.remove(name);
+                self.emit(name, rev, EventKind::Changed, Some(d.clone()), None);
+                self.entries.insert(name.into(), Entry { d, rev });
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                let rev = self.entries.get(name).map_or(0, |e| e.rev);
+                let msg = format!("{name}.yaml: {e}");
+                self.emit(name, rev, EventKind::Error, None, Some(msg));
+                self.broken.insert(name.into(), e);
+                false
+            }
+        }
     }
 
     /// `Ok(None)`: not a version 2 file, ignored.

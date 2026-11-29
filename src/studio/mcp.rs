@@ -4,7 +4,7 @@
 use super::actions::{self, CaseFormat, SimError, SimRequest, TimedWrite};
 use super::http::{edited, AppState};
 use super::run::{publish_interval, RunError};
-use super::workspace::{name_ok, Op, WsError};
+use super::workspace::{edit_shared, name_ok, Op, Workspace, WsError};
 use crate::bundle::Arch;
 use crate::model::diagram::layout::{self, ArrangeRequest};
 use crate::model::diagram::{registry, Diagram};
@@ -166,8 +166,13 @@ fn text(v: Value) -> Out {
     Ok(v.to_string())
 }
 
+/// A workspace error as the tool's error text: JSON `{error, current}` for a revision conflict, as over HTTP,
+/// so the agent can read the current revision; the message alone otherwise.
 fn ws(e: WsError) -> String {
-    e.to_string()
+    match e {
+        WsError::Conflict { .. } => e.json().to_string(),
+        e => e.to_string(),
+    }
 }
 
 fn run_err(e: RunError) -> String {
@@ -189,6 +194,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 impl StudioMcp {
+    /// Run `f` on the workspace on a blocking thread: edits write the disk under its lock.
+    async fn with_ws<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Workspace) -> Result<T, WsError> + Send + 'static,
+    ) -> Result<T, String> {
+        let w = self.state.ws.clone();
+        blocking(move || f(&mut w.lock().unwrap()))
+            .await?
+            .map_err(ws)
+    }
+
     fn snapshot(&self, name: &str) -> Result<Diagram, String> {
         Ok(self.state.ws.lock().unwrap().get(name).map_err(ws)?.0)
     }
@@ -219,13 +235,7 @@ impl StudioMcp {
     )]
     async fn create_diagram(&self, Parameters(a): Parameters<CreateArgs>) -> Out {
         let d = a.diagram.map(parse::<Diagram>).transpose()?;
-        let rev = self
-            .state
-            .ws
-            .lock()
-            .unwrap()
-            .create(&a.name, d)
-            .map_err(ws)?;
+        let rev = self.with_ws(move |w| w.create(&a.name, d)).await?;
         text(json!({ "rev": rev }))
     }
 
@@ -241,8 +251,9 @@ impl StudioMcp {
             .into_iter()
             .map(parse::<Op>)
             .collect::<Result<Vec<_>, _>>()?;
-        let e = (self.state.ws.lock().unwrap())
-            .edit(&a.name, a.base_rev, &ops)
+        let w = self.state.ws.clone();
+        let e = blocking(move || edit_shared(&w, &a.name, a.base_rev, &ops))
+            .await?
             .map_err(ws)?;
         text(edited(&e))
     }
@@ -257,8 +268,9 @@ impl StudioMcp {
         let req = parse::<ArrangeRequest>(json!({
             "layout": a.layout, "ids": a.ids, "direction": a.direction, "coords": a.coords,
         }))?;
-        let e = (self.state.ws.lock().unwrap())
-            .edit(&a.name, a.base_rev, &[Op::Arrange(req)])
+        let w = self.state.ws.clone();
+        let e = blocking(move || edit_shared(&w, &a.name, a.base_rev, &[Op::Arrange(req)]))
+            .await?
             .map_err(ws)?;
         text(edited(&e))
     }
@@ -269,18 +281,14 @@ impl StudioMcp {
     async fn replace_diagram(&self, Parameters(a): Parameters<ReplaceArgs>) -> Out {
         let d = parse::<Diagram>(a.diagram)?;
         let rev = self
-            .state
-            .ws
-            .lock()
-            .unwrap()
-            .replace(&a.name, a.base_rev, d)
-            .map_err(ws)?;
+            .with_ws(move |w| w.replace(&a.name, a.base_rev, d))
+            .await?;
         text(json!({ "rev": rev }))
     }
 
     #[tool(description = "Delete a diagram and its file.")]
     async fn delete_diagram(&self, Parameters(a): Parameters<Name>) -> Out {
-        self.state.ws.lock().unwrap().delete(&a.name).map_err(ws)?;
+        self.with_ws(move |w| w.delete(&a.name)).await?;
         text(json!({}))
     }
 
@@ -381,7 +389,9 @@ impl StudioMcp {
     )]
     async fn explain(&self, Parameters(a): Parameters<ExplainArgs>) -> Out {
         let d = self.snapshot(&a.name)?;
-        text(json!({ "text": actions::explain(&d, &self.state.cfg.dir, &a.tag)? }))
+        let dir = self.state.cfg.dir.clone();
+        let text_ = blocking(move || actions::explain(&d, &dir, &a.tag)).await??;
+        text(json!({ "text": text_ }))
     }
 
     #[tool(
@@ -393,13 +403,7 @@ impl StudioMcp {
         }
         let fmt = parse::<CaseFormat>(json!(a.format))?;
         let (d, warnings) = blocking(move || actions::import(&a.text, fmt)).await??;
-        let rev = self
-            .state
-            .ws
-            .lock()
-            .unwrap()
-            .create(&a.name, Some(d))
-            .map_err(ws)?;
+        let rev = self.with_ws(move |w| w.create(&a.name, Some(d))).await?;
         text(json!({ "rev": rev, "warnings": warnings }))
     }
 
@@ -429,7 +433,10 @@ impl StudioMcp {
     instructions = "Edit block diagrams (the ferrofire v2 model format) and simulate them. Workflow: \
 call list_block_types first (block type names, port names and params come from it; never guess them); \
 create_diagram; edit_diagram with a list of ops (add_block, connect, set_params, ...); validate until it returns \
-no issues; simulate to see signals over time; bundle for a standalone executable; run_start steps a diagram in real time, run_write changes its tags while it runs. An edit is atomic: all its ops \
+no issues; simulate to see signals over time; bundle for a standalone executable; run_start steps a diagram in real time, run_write changes its tags while it runs. \
+Published tags come from `output` blocks (or set_model publish); writes (run_write, simulate writes) target `input` \
+blocks' tags. bundle works for the host architecture only unless the server was started with \
+--base-x86-64/--base-aarch64. An edit is atomic: all its ops \
 apply or none do. Pass base_rev (from get_diagram) to avoid overwriting a person's concurrent edit. Wire ends are \
 \"block.port\"; block and diagram ids match ^[a-z0-9][a-z0-9_-]{0,63}$."
 )]

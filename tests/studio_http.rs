@@ -811,6 +811,16 @@ async fn token_required_when_configured() {
         StatusCode::OK
     );
     assert_eq!(g("/api/events?token=s3cret", &[]).await.0, StatusCode::OK);
+    // the query token is percent-decoded; a token of the same length that differs is still refused
+    assert_eq!(g("/api/events?token=s%33cret", &[]).await.0, StatusCode::OK);
+    assert_eq!(
+        g("/api/events?token=s%33cres", &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        g("/api/events?token=s3cre", &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         g("/api/events", &[("authorization", "Bearer s3cret")])
             .await
@@ -869,6 +879,16 @@ async fn json_content_type_required() {
         "/api/diagrams",
         Some("{\"name\":\"a\"}"),
         &[("content-type", "application/json; charset=utf-8")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // the media type is case-insensitive
+    let (s, _, _) = raw(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some("{\"name\":\"c\"}"),
+        &[("content-type", "Application/JSON; Charset=UTF-8")],
     )
     .await;
     assert_eq!(s, StatusCode::OK);

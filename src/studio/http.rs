@@ -4,7 +4,9 @@
 use super::actions::{self, Bases, CaseFormat, SimError, SimRequest};
 use super::assets::{self, Table};
 use super::run::{publish_interval, RunError, RunEvent, Runs};
-use super::workspace::{name_ok, Edited, Event, EventKind, Op, Shared, WsError};
+use super::workspace::{
+    edit_shared, name_ok, Edited, Event, EventKind, Op, Shared, Workspace, WsError,
+};
 use crate::bundle::Arch;
 use crate::model::diagram::layout;
 use crate::model::diagram::{registry, Diagram};
@@ -98,11 +100,7 @@ impl From<WsError> for ApiErr {
             WsError::Exists(_) | WsError::Conflict { .. } => StatusCode::CONFLICT,
             WsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        let mut body = json!({ "error": e.to_string() });
-        if let WsError::Conflict { current } = e {
-            body["current"] = current.into();
-        }
-        ApiErr(code, body)
+        ApiErr(code, e.json())
     }
 }
 
@@ -125,12 +123,42 @@ fn token_ok(cfg: &Config, req: &Request) -> bool {
     };
     let bearer =
         header_str(req.headers(), header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
-    // EventSource cannot set headers. ponytail: raw compare, no percent-decoding, so use a URL-safe token.
+    // EventSource cannot set headers
     let query = (req.uri().path() == "/api/events")
         .then(|| req.uri().query())
         .flatten()
-        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("token=")));
-    bearer.or(query) == Some(want)
+        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("token=")))
+        .map(percent_decode);
+    bearer
+        .map(String::from)
+        .or(query)
+        .is_some_and(|got| same(&got, want))
+}
+
+/// Equal strings, compared without stopping at the first difference (only the length can leak).
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// `%XX` escapes decoded; a `%` not followed by two hex digits stays as it is.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |k: usize| b.get(k).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn api_path(p: &str) -> bool {
@@ -171,8 +199,9 @@ fn check(cfg: &Config, req: &Request) -> Result<(), ApiErr> {
 /// A write must say it is JSON: that forces a CORS preflight no page can pass.
 fn json_ok(req: &Request) -> Result<(), ApiErr> {
     let writes = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE);
-    let json = header_str(req.headers(), header::CONTENT_TYPE)
-        .is_some_and(|c| c.split(';').next().unwrap_or("").trim() == "application/json");
+    let json = header_str(req.headers(), header::CONTENT_TYPE).is_some_and(|c| {
+        (c.split(';').next().unwrap_or("").trim()).eq_ignore_ascii_case("application/json")
+    });
     if writes && !json {
         return Err(refuse(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -275,7 +304,7 @@ struct Create {
 
 async fn create(State(st): State<AppState>, b: Bytes) -> Res {
     let r: Create = body(&b)?;
-    let rev = st.ws.lock().unwrap().create(&r.name, r.diagram)?;
+    let rev = with_ws(&st, move |w| w.create(&r.name, r.diagram)).await??;
     ok(json!({ "rev": rev }))
 }
 
@@ -292,16 +321,12 @@ struct Put {
 
 async fn put(State(st): State<AppState>, Path(name): Path<String>, b: Bytes) -> Res {
     let r: Put = body(&b)?;
-    let rev = st
-        .ws
-        .lock()
-        .unwrap()
-        .replace(&name, r.base_rev, r.diagram)?;
+    let rev = with_ws(&st, move |w| w.replace(&name, r.base_rev, r.diagram)).await??;
     ok(json!({ "rev": rev }))
 }
 
 async fn remove(State(st): State<AppState>, Path(name): Path<String>) -> Res {
-    st.ws.lock().unwrap().delete(&name)?;
+    with_ws(&st, move |w| w.delete(&name)).await??;
     ok(json!({}))
 }
 
@@ -335,7 +360,8 @@ async fn ops(State(st): State<AppState>, Path(name): Path<String>, b: Bytes) -> 
     }
     let r: Ops =
         serde_json::from_value(v).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e.to_string()))?;
-    let e = st.ws.lock().unwrap().edit(&name, r.base_rev, &r.ops)?;
+    let ws = st.ws.clone();
+    let e = blocking(move || edit_shared(&ws, &name, r.base_rev, &r.ops)).await??;
     ok(edited(&e))
 }
 
@@ -348,6 +374,15 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     let busy =
         |e: tokio::task::JoinError| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     tokio::task::spawn_blocking(f).await.map_err(busy)
+}
+
+/// Run `f` on the workspace on a blocking thread: edits write the disk under its lock.
+async fn with_ws<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&mut Workspace) -> T + Send + 'static,
+) -> Result<T, ApiErr> {
+    let ws = st.ws.clone();
+    blocking(move || f(&mut ws.lock().unwrap())).await
 }
 
 async fn validate(State(st): State<AppState>, Path(name): Path<String>) -> Res {
@@ -389,8 +424,10 @@ async fn explain(
 ) -> Res {
     let d = snapshot(&st, &name)?;
     let tag = q.get("tag").map_or("", String::as_str);
-    let text =
-        actions::explain(&d, &st.cfg.dir, tag).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))?;
+    let (dir, tag) = (st.cfg.dir.clone(), tag.to_string());
+    let text = blocking(move || actions::explain(&d, &dir, &tag))
+        .await?
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))?;
     ok(json!({ "text": text }))
 }
 
@@ -499,7 +536,7 @@ async fn import(State(st): State<AppState>, b: Bytes) -> Res {
     let (d, warnings) = blocking(move || actions::import(&r.text, r.format))
         .await?
         .map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))?;
-    let rev = st.ws.lock().unwrap().create(&r.name, Some(d))?;
+    let rev = with_ws(&st, move |w| w.create(&r.name, Some(d))).await??;
     ok(json!({ "rev": rev, "warnings": warnings }))
 }
 
@@ -623,6 +660,16 @@ mod tests {
             spa_from(T, &Method::POST, "/x").status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn token_compare_and_decode() {
+        assert!(same("abc", "abc") && !same("abc", "abx") && !same("abc", "ab") && !same("", "a"));
+        assert!(same("", ""));
+        assert_eq!(percent_decode("a%20b%2Fc%25"), "a b/c%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("a+b"), "a+b");
+        assert_eq!(percent_decode("%41%"), "A%");
     }
 
     #[test]
