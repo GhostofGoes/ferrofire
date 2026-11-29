@@ -6,7 +6,7 @@ use super::{
     BLOCK_H, BLOCK_W, COL_GAP, ROW_GAP,
 };
 use crate::model::diagram::{block_ports, find_type, Diagram, PortKind};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One end of a wire: the block, whether the port is a link's `a` (`Some(false)`: its `b`) and whether it is fluid.
 type End = (usize, Option<bool>, bool);
@@ -76,7 +76,7 @@ pub fn flow(d: &Diagram, nodes: &[usize], dir: Direction) -> Placed {
             s
         })
         .collect();
-    let at = layered_sized(&fluid, &fe, dir, ext);
+    let at = layered_sized(&fluid, &staggered(&fe), dir, ext);
     let mut out: Placed = (fluid.iter().copied().zip(at))
         .map(|(i, mut p)| {
             p[ax] += above[i] as f64 * pitch;
@@ -111,6 +111,31 @@ pub fn flow(d: &Diagram, nodes: &[usize], dir: Direction) -> Placed {
             .map(|(i, p)| (i, [p[0] + right, p[1]])),
     );
     out.sort_by_key(|&(i, _)| i);
+    out
+}
+
+/// `fe` plus an ordering edge from each link to the next one fed by the same blocks (spillway, dam, turbine, fill valve
+/// and upper gate all leave the upper pool), so parallel links take successive layers, a staircase along the flow
+/// axis, instead of one tall column across it.
+fn staggered(fe: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ins: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut outs: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &(a, b) in fe {
+        outs.entry(a).or_default().insert(b);
+        ins.entry(b).or_default().insert(a);
+    }
+    let mut groups: BTreeMap<&BTreeSet<usize>, Vec<usize>> = BTreeMap::new();
+    for (l, i) in &ins {
+        if outs.contains_key(l) {
+            groups.entry(i).or_default().push(*l);
+        }
+    }
+    let mut out = fe.to_vec();
+    out.extend(
+        groups
+            .values()
+            .flat_map(|g| g.windows(2).map(|w| (w[0], w[1]))),
+    );
     out
 }
 
