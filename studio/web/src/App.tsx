@@ -3,10 +3,11 @@ import { api, type Issue } from "./api";
 import { ArrangeMenu } from "./ArrangeMenu";
 import { Bundle } from "./Bundle";
 import { Canvas } from "./Canvas";
+import { HardwareToggle } from "./HardwareDialog";
 import { ImportDialog } from "./ImportDialog";
 import { Inspector } from "./Inspector";
 import { LivePanel, LivePlots, LiveStatus } from "./LivePanel";
-import { issuesOf, startRun, stopRun } from "./live";
+import { disarmRun, issuesOf, startRun, stopRun } from "./live";
 import { Palette } from "./Palette";
 import { RunPanel } from "./RunPanel";
 import { say, useStore } from "./store";
@@ -23,6 +24,10 @@ export function App() {
   const [subsystems, setSubsystems] = useState(false);
   const [sim, setSim] = useState(false);
   const [importing, setImporting] = useState(false);
+  // Hardware mode is off on every page load, and off again whenever the run ends or another diagram opens
+  const [hardware, setHardware] = useState(false);
+  useEffect(() => setHardware(false), [state.open?.name, state.run === undefined]);
+  const hasHardware = !!state.open?.diagram.blocks.some((b) => state.registry.find((t) => t.name === b.type)?.group === "hardware");
   // a block id means nothing in another diagram, and the simulate drawer belongs to one
   useEffect(() => {
     setSelected(undefined);
@@ -34,12 +39,14 @@ export function App() {
   const go = async () => {
     if (!running) return;
     try {
-      dispatch({ type: "run", run: await startRun(running) });
+      dispatch({ type: "run", run: await startRun(running, hardware) });
     } catch (e) {
       // a diagram that does not load: mark where
       const issues = issuesOf(e);
       if (issues.length) dispatch({ type: "issues", name: running, issues });
       toast(issues[0]?.message ?? say(e));
+      // a refused start must not leave the mode on for the next Run live: the operator confirms again
+      setHardware(false);
     }
   };
 
@@ -101,6 +108,7 @@ export function App() {
             Simulate
           </button>
         )}
+        {state.open && !state.run && hasHardware && <HardwareToggle name={state.open.name} on={hardware} onChange={setHardware} />}
         {state.open &&
           (state.run ? (
             <button className="btn red" onClick={() => void stopRun(state.open!.name).catch((e) => toast(say(e)))}>
@@ -121,6 +129,24 @@ export function App() {
           ◐
         </button>
       </header>
+      {state.run && state.run.hardware !== "off" && (
+        <div className={state.run.hardware === "armed" ? "hwbar" : "hwbar off"} role="status" aria-label="Hardware">
+          {state.run.hardware === "armed" ? (
+            <>
+              <span>HARDWARE LIVE</span>
+              <button className="btn" onClick={() => void disarmRun(state.open!.name).catch((e) => toast(say(e)))}>
+                Disarm
+              </button>
+            </>
+          ) : (
+            <span>
+              {state.run.hardware === "disarming"
+                ? "Disarming: a device is not answering, it gets its safe values when it is back"
+                : "Hardware disarmed: outputs hold their safe values"}
+            </span>
+          )}
+        </div>
+      )}
       <main>
         <Palette />
         <div className="center">

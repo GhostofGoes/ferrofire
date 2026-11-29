@@ -1087,7 +1087,15 @@ fn rejects_bad_frequency_blocks() {
 fn every_block_type_has_a_group_and_doc() {
     for t in ferrofire::model::diagram::registry() {
         assert!(
-            ["signal", "control", "power", "frequency", "water"].contains(&t.group),
+            [
+                "signal",
+                "control",
+                "power",
+                "frequency",
+                "water",
+                "hardware"
+            ]
+            .contains(&t.group),
             "{}: group `{}`",
             t.name,
             t.group

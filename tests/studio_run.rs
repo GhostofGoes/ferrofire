@@ -49,7 +49,7 @@ fn dot() -> PathBuf {
 #[test]
 fn run_steps_in_real_time() {
     let (r, mut rx) = runs();
-    r.start("a", &dg(CONST), 7, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 7, &dot(), pub100(), false, || true)
         .unwrap();
     nap(1.0);
     let evs = drain(&mut rx);
@@ -77,6 +77,7 @@ fn publish_every_rounds_to_whole_steps() {
         1,
         &dot(),
         Duration::from_millis(500),
+        false,
         || true,
     )
     .unwrap();
@@ -104,7 +105,7 @@ fn publish_interval_defaults_and_clamps() {
 fn run_trips_a_breaker() {
     let (d, m) = ieee9();
     let (r, mut rx) = runs();
-    let tags = r.start("g", &d, 1, &m, pub100(), || true).unwrap();
+    let tags = r.start("g", &d, 1, &m, pub100(), false, || true).unwrap();
     assert!(tags
         .iter()
         .any(|t| t.tag == "branch-1_3-6.active" && t.writable));
@@ -128,7 +129,7 @@ fn run_trips_a_breaker() {
 fn run_writes_are_checked_one_by_one() {
     let (d, m) = ieee9();
     let (r, _rx) = runs();
-    r.start("g", &d, 1, &m, pub100(), || true).unwrap();
+    r.start("g", &d, 1, &m, pub100(), false, || true).unwrap();
     let w = [
         ("freq.hz", json!(1)),
         ("branch-1_3-6.active", json!(2)),
@@ -170,7 +171,8 @@ fn run_writes_are_checked_one_by_one() {
 fn analog_writes_respect_the_limits_and_binary_takes_numbers() {
     let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: b, type: input, params: {tag: b, kind: binary}}\n  - {id: o, type: output, params: {tag: o}}\n  - {id: p, type: output, params: {tag: p, kind: binary}}\nwires:\n  - {from: i.out, to: o.in}\n  - {from: b.out, to: p.in}\n";
     let (r, _rx) = runs();
-    r.start("a", &dg(y), 1, &dot(), pub100(), || true).unwrap();
+    r.start("a", &dg(y), 1, &dot(), pub100(), false, || true)
+        .unwrap();
     let w = |t: &str, v: serde_json::Value| vec![(t.to_string(), v)];
     for (t, v, ok) in [
         ("i", json!(0), true),
@@ -204,19 +206,22 @@ fn one_run_per_diagram_and_at_most_four() {
     let (r, _rx) = runs();
     let d = dg(CONST);
     for n in ["a", "b", "c", "d"] {
-        r.start(n, &d, 1, &dot(), pub100(), || true).unwrap();
+        r.start(n, &d, 1, &dot(), pub100(), false, || true).unwrap();
     }
     assert_eq!(
-        r.start("a", &d, 1, &dot(), pub100(), || true).unwrap_err(),
+        r.start("a", &d, 1, &dot(), pub100(), false, || true)
+            .unwrap_err(),
         RunError::AlreadyRunning
     );
     assert_eq!(
-        r.start("e", &d, 1, &dot(), pub100(), || true).unwrap_err(),
+        r.start("e", &d, 1, &dot(), pub100(), false, || true)
+            .unwrap_err(),
         RunError::TooMany
     );
     assert_eq!(r.list(), ["a", "b", "c", "d"]);
     r.stop("b", "stopped").unwrap();
-    r.start("e", &d, 1, &dot(), pub100(), || true).unwrap();
+    r.start("e", &d, 1, &dot(), pub100(), false, || true)
+        .unwrap();
     assert_eq!(r.list(), ["a", "c", "d", "e"]);
     for n in r.list() {
         r.stop(&n, "stopped").unwrap();
@@ -227,7 +232,7 @@ fn one_run_per_diagram_and_at_most_four() {
 #[test]
 fn run_survives_without_subscribers() {
     let (r, rx) = runs();
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .unwrap();
     drop(rx);
     nap(0.2);
@@ -240,7 +245,7 @@ fn run_survives_without_subscribers() {
 #[test]
 fn stop_sends_a_final_event() {
     let (r, mut rx) = runs();
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .unwrap();
     nap(0.35);
     r.stop("a", "stopped").unwrap();
@@ -251,7 +256,7 @@ fn stop_sends_a_final_event() {
     assert!(last.t >= 0.2, "the final event keeps the last values");
     assert!(r.status("a").is_none());
     assert_eq!(r.stop("a", "stopped").unwrap_err(), RunError::NotRunning);
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .expect("a stopped run can start again");
     r.stop("a", "stopped").unwrap();
 }
@@ -260,7 +265,8 @@ fn stop_sends_a_final_event() {
 fn stop_is_prompt_even_with_a_slow_dt() {
     let y = CONST.replace("dt: 0.1", "dt: 30");
     let (r, _rx) = runs();
-    r.start("a", &dg(&y), 1, &dot(), pub100(), || true).unwrap();
+    r.start("a", &dg(&y), 1, &dot(), pub100(), false, || true)
+        .unwrap();
     nap(0.1);
     let t0 = Instant::now();
     r.stop("a", "stopped").unwrap();
@@ -270,7 +276,7 @@ fn stop_is_prompt_even_with_a_slow_dt() {
 #[test]
 fn stop_reason_is_passed_on() {
     let (r, mut rx) = runs();
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .unwrap();
     r.stop("a", "deleted").unwrap();
     assert_eq!(
@@ -284,7 +290,7 @@ fn a_diagram_that_does_not_load_is_refused() {
     let (r, _rx) = runs();
     let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
     match r
-        .start("a", &dg(y), 1, &dot(), pub100(), || true)
+        .start("a", &dg(y), 1, &dot(), pub100(), false, || true)
         .unwrap_err()
     {
         RunError::Load(i) => assert_eq!(i.block.as_deref(), Some("g")),
@@ -296,7 +302,7 @@ fn a_diagram_that_does_not_load_is_refused() {
 #[test]
 fn a_non_finite_value_ends_the_run_with_an_error() {
     let (r, mut rx) = runs();
-    r.start("a", &dg(INV), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(INV), 1, &dot(), pub100(), false, || true)
         .unwrap();
     nap(0.25);
     assert!(r.write("a", &[("i".into(), json!(0))]).unwrap().is_empty());
@@ -335,8 +341,16 @@ fn step_time_and_overruns_are_reported() {
     // a model whose step costs more than its dt: every step misses its deadline
     let y = CONST.replace("dt: 0.1", "dt: 0.0001\nsubsteps: 400000");
     let (r, _rx) = runs();
-    r.start("a", &dg(&y), 1, &dot(), Duration::from_millis(50), || true)
-        .unwrap();
+    r.start(
+        "a",
+        &dg(&y),
+        1,
+        &dot(),
+        Duration::from_millis(50),
+        false,
+        || true,
+    )
+    .unwrap();
     // the first status comes after 500 steps (50 ms of model time); wait for it, since a coverage build on a slow runner
     // takes well over the 1.5 s this used to nap
     let end = Instant::now() + Duration::from_secs(10);
@@ -352,7 +366,7 @@ fn step_time_and_overruns_are_reported() {
     r.stop("a", "stopped").unwrap();
     // an easy model never does
     let (r, _rx) = runs();
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .unwrap();
     nap(0.6);
     let s = r.status("a").unwrap();
@@ -382,7 +396,7 @@ fn deleting_a_diagram_stops_its_run() {
     for n in ["a", "b"] {
         let rev = st.ws.lock().unwrap().create(n, Some(dg(CONST))).unwrap();
         st.runs
-            .start(n, &dg(CONST), rev, &d, pub100(), || true)
+            .start(n, &dg(CONST), rev, &d, pub100(), false, || true)
             .unwrap();
     }
     nap(0.2);
@@ -423,7 +437,7 @@ fn change(name: &str, kind: EventKind) -> Event {
 fn a_lagging_watcher_checks_which_diagrams_still_exist() {
     let (r, _rx) = runs();
     for n in ["gone", "kept"] {
-        r.start(n, &dg(CONST), 1, &dot(), pub100(), || true)
+        r.start(n, &dg(CONST), 1, &dot(), pub100(), false, || true)
             .unwrap();
     }
     let (tx, ev) = broadcast::channel(2);
@@ -441,7 +455,7 @@ fn a_lagging_watcher_checks_which_diagrams_still_exist() {
 #[test]
 fn a_change_event_does_not_stop_a_run() {
     let (r, _rx) = runs();
-    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
         .unwrap();
     let (tx, ev) = broadcast::channel(8);
     tx.send(change("a", EventKind::Changed)).unwrap();
@@ -455,7 +469,7 @@ fn a_change_event_does_not_stop_a_run() {
 #[test]
 fn a_diagram_deleted_while_starting_leaves_no_run() {
     let (r, mut rx) = runs();
-    let e = r.start("a", &dg(CONST), 1, &dot(), pub100(), || false);
+    let e = r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || false);
     assert_eq!(e.unwrap_err(), RunError::Gone);
     assert!(r.list().is_empty());
     assert!(r.status("a").is_none());

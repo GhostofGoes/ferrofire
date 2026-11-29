@@ -4,6 +4,7 @@
 
 use super::actions::{self, Issue, TagInfo};
 use super::workspace::{Event, EventKind};
+use crate::hw::{self, Dir as HwDir};
 use crate::model::diagram::{Diagram, Dir, Param};
 use crate::model::{Kind, Model, Value, WriteSpec};
 use serde::Serialize;
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +35,8 @@ pub struct RunEvent {
     pub values: BTreeMap<String, f64>,
     /// Every block output port, keyed `block.port`.
     pub ports: BTreeMap<String, f64>,
+    /// Whether the run drives hardware: `off`, `armed` (outputs are written) or `disarming` (a device is down, it gets its `safe` values when it is back) or `disarmed` (they hold their `safe` values).
+    pub hardware: &'static str,
     /// Set once, on the final event: `stopped`, `deleted` or `error: ...`.
     pub stopped: Option<String>,
 }
@@ -81,13 +84,57 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// `Run::hw`: no hardware in this run; armed; a disarm was asked for; disarmed (and `HW_DISARMING` below).
+const HW_OFF: u8 = 0;
+const HW_ARMED: u8 = 1;
+const HW_DISARM: u8 = 2;
+const HW_DISARMED: u8 = 3;
+/// A disarm was asked for and a device is down: its safe values are written when it is back.
+const HW_DISARMING: u8 = 4;
+/// The longest `disarm` waits for the safe values to be written.
+const DISARM_WAIT: Duration = Duration::from_secs(30);
+
+fn hw_name(s: u8) -> &'static str {
+    match s {
+        HW_OFF => "off",
+        HW_DISARMED => "disarmed",
+        HW_DISARMING => "disarming",
+        _ => "armed",
+    }
+}
+
+/// A disarm is `disarmed` only once every device has the safe values; a device that is down is `disarming` until it has.
+fn hw_next(m: &mut Model, s: u8) -> u8 {
+    match s {
+        // ponytail: this waits on the engine thread (timeout x (outputs + 2) per device) once; a thread of its own if that hurts
+        HW_DISARM if m.disarm_hardware() => HW_DISARMED,
+        HW_DISARM => HW_DISARMING,
+        HW_DISARMING if m.hardware_disarmed() => HW_DISARMED,
+        s => s,
+    }
+}
+
 struct Run {
     stop: AtomicBool,
+    hw: AtomicU8,
     reason: Mutex<String>,
     writes: Mutex<Vec<(String, Value)>>,
     latest: Mutex<Option<RunEvent>>,
     tags: Vec<TagInfo>,
     handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Run {
+    fn ask_disarm(&self) {
+        let armed = (self.hw)
+            .compare_exchange(HW_ARMED, HW_DISARM, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if armed {
+            if let Some(h) = self.handle.lock().unwrap().as_ref() {
+                h.thread().unpark();
+            }
+        }
+    }
 }
 
 type Table = Arc<Mutex<HashMap<String, Arc<Run>>>>;
@@ -108,7 +155,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn event(&self, m: &Model, k: u64, step_ms: f64, overruns: u64) -> RunEvent {
+    fn event(&self, m: &Model, k: u64, step_ms: f64, overruns: u64, hw: u8) -> RunEvent {
         let value = |sym: &str| m.peek(sym);
         let ports = self.ports.iter();
         RunEvent {
@@ -123,6 +170,7 @@ impl Probe {
             ports: ports
                 .filter_map(|(key, sym)| Some((key.clone(), value(sym)?)))
                 .collect(),
+            hardware: hw_name(hw),
             stopped: None,
         }
     }
@@ -179,9 +227,11 @@ impl Runs {
         self.tx.subscribe()
     }
 
-    /// Compile `d` and start stepping it, publishing about every `publish`. Returns the tags the run can be asked
+    /// Compile `d` and start stepping it, publishing about every `publish`. With `hardware` the model's hardware devices are
+    /// opened and driven (only a studio page that walked through the arm steps asks for that). Returns the tags the run can be asked
     /// about and written to. `exists` is asked once the run is registered: a diagram deleted while it compiled would
     /// otherwise leave a run nothing stops.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         name: &str,
@@ -189,10 +239,16 @@ impl Runs {
         rev: u64,
         dir: &Path,
         publish: Duration,
+        hardware: bool,
         exists: impl FnOnce() -> bool,
     ) -> Result<Vec<TagInfo>, RunError> {
         let m = actions::load(d, dir).map_err(RunError::Load)?;
         let tags = actions::tags_of(&m);
+        let hw = if hardware && m.hardware_count() > 0 {
+            HW_ARMED
+        } else {
+            HW_OFF
+        };
         let probe = Probe {
             name: name.to_string(),
             rev,
@@ -201,9 +257,10 @@ impl Runs {
             ports: out_ports(d),
         };
         let every = ((publish.as_secs_f64() / m.dt).round() as u64).max(1);
-        let first = probe.event(&m, 0, 0.0, 0);
+        let first = probe.event(&m, 0, 0.0, 0, hw);
         let run = Arc::new(Run {
             stop: AtomicBool::new(false),
+            hw: AtomicU8::new(hw),
             reason: Mutex::new("stopped".into()),
             writes: Mutex::default(),
             latest: Mutex::new(Some(first.clone())),
@@ -279,6 +336,25 @@ impl Runs {
         Ok(refused)
     }
 
+    /// Write every output of the run's hardware its `safe` value and stop writing; returns once they are written (or after
+    /// `DISARM_WAIT`). The run goes on, reading. A run without hardware, or one already disarmed, is left as it is.
+    pub fn disarm(&self, name: &str) -> Result<(), RunError> {
+        let run = self.get(name)?;
+        run.ask_disarm();
+        let end = Instant::now() + DISARM_WAIT;
+        while run.hw.load(Ordering::Acquire) == HW_DISARM && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    /// Ask every armed run to disarm, without waiting: for a caller that must not block (a closing connection).
+    pub fn disarm_all(&self) {
+        for run in self.table.lock().unwrap().values() {
+            run.ask_disarm();
+        }
+    }
+
     /// End a run and wait for its final event, which carries `reason`.
     pub fn stop(&self, name: &str, reason: &str) -> Result<(), RunError> {
         let run = (self.table.lock().unwrap().remove(name)).ok_or(RunError::NotRunning)?;
@@ -307,6 +383,66 @@ impl Runs {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HwOutput {
+    pub port: String,
+    pub safe: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HwInput {
+    pub port: String,
+    pub value: f64,
+}
+
+/// What the arm walk-through shows of one hardware block.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HwDevice {
+    pub block: String,
+    pub endpoint: String,
+    /// The device answered a poll.
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub outputs: Vec<HwOutput>,
+    pub watchdog: bool,
+    /// What each input read in that poll (empty when it failed).
+    pub inputs: Vec<HwInput>,
+}
+
+/// Connect to each hardware device of `d` and poll it once. Nothing is written.
+pub fn hardware_check(d: &Diagram, dir: &Path) -> Result<Vec<HwDevice>, RunError> {
+    let m = actions::load(d, dir).map_err(RunError::Load)?;
+    let named = |want: HwDir, p: &hw::Point| p.dir == want;
+    Ok(m.hardware_specs()
+        .into_iter()
+        .map(|spec| {
+            let polled = hw::probe(&spec);
+            let values = polled.clone().unwrap_or_default();
+            HwDevice {
+                block: spec.name.clone(),
+                endpoint: spec.endpoint.clone(),
+                ok: polled.is_ok(),
+                error: polled.as_ref().err().cloned(),
+                outputs: (spec.points.iter().filter(|p| named(HwDir::Out, p)))
+                    .map(|p| HwOutput {
+                        port: p.name.clone(),
+                        safe: p.safe,
+                    })
+                    .collect(),
+                watchdog: spec.watchdog,
+                inputs: (spec.points.iter().filter(|p| named(HwDir::In, p)))
+                    .zip(values)
+                    .map(|(p, value)| HwInput {
+                        port: p.name.clone(),
+                        value,
+                    })
+                    .collect(),
+            }
+        })
+        .collect())
+}
+
 /// Step until stopped or until a published value is not finite; the reason the run ended. The deadline for step k
 /// is `t0 + k*dt`, as in `bennu::engine`.
 fn drive(
@@ -316,12 +452,23 @@ fn drive(
     every: u64,
     tx: &broadcast::Sender<RunEvent>,
 ) -> String {
+    if run.hw.load(Ordering::Acquire) != HW_OFF {
+        m.enable_hardware();
+    }
     let t0 = Instant::now();
     let at = |k: u64| t0 + Duration::from_secs_f64(k as f64 * p.dt);
     let (mut k, mut worst, mut overruns) = (0u64, 0.0f64, 0u64);
     loop {
         if run.stop.load(Ordering::Acquire) {
             return run.reason.lock().unwrap().clone();
+        }
+        let s = run.hw.load(Ordering::Acquire);
+        let now_state = hw_next(&mut m, s);
+        if now_state != s {
+            let ev = p.event(&m, k, worst, overruns, now_state);
+            *run.latest.lock().unwrap() = Some(ev.clone());
+            let _ = tx.send(ev);
+            run.hw.store(now_state, Ordering::Release);
         }
         let now = Instant::now();
         if now < at(k) {
@@ -336,7 +483,7 @@ fn drive(
         worst = worst.max((done - now).as_secs_f64() * 1e3);
         overruns += u64::from(done > at(k));
         if k % every == 0 {
-            let ev = p.event(&m, k, worst, overruns);
+            let ev = p.event(&m, k, worst, overruns, run.hw.load(Ordering::Acquire));
             worst = 0.0;
             if let Some((n, _)) = (ev.values.iter().chain(&ev.ports)).find(|(_, x)| !x.is_finite())
             {

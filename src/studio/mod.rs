@@ -92,18 +92,47 @@ pub fn run(args: StudioArgs) -> Result<(), String> {
     rt.block_on(async {
         if args.mcp_stdio {
             rescan(&st);
-            return mcp::serve_stdio(st).await;
+            let r = mcp::serve_stdio(st.clone()).await;
+            stop_runs(&st.runs);
+            return r;
         }
         let listener = tokio::net::TcpListener::bind(args.listen)
             .await
             .map_err(|e| format!("{}: {e}", args.listen))?;
         eprintln!("ferrofire studio on http://{}", args.listen);
         rescan(&st);
-        // no graceful shutdown: /api/events streams never end, so it would hang Ctrl-C; every edit is already on disk
-        axum::serve(listener, http::router_with(st.clone(), mcp::route(st)))
-            .await
-            .map_err(|e| e.to_string())
+        // no graceful shutdown of the server: /api/events streams never end, so it would hang; every edit is already on disk.
+        // A stop signal instead ends every run, so each device gets its `safe` values before the process exits.
+        let served = axum::serve(
+            listener,
+            http::router_with(st.clone(), mcp::route(st.clone())),
+        );
+        let r = tokio::select! {
+            r = served => r.map_err(|e| e.to_string()),
+            () = stop_signal() => Ok(()),
+        };
+        stop_runs(&st.runs);
+        r
     })
+}
+
+/// Resolves on SIGINT or SIGTERM.
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+}
+
+/// End every run and wait: dropping a run's model writes `safe` to its devices.
+pub(crate) fn stop_runs(runs: &Runs) {
+    for name in runs.list() {
+        let _ = runs.stop(&name, "studio stopped");
+    }
 }
 
 /// Poll the directory for edits made outside this process, once a second.

@@ -72,14 +72,15 @@ The bennu schema, unchanged:
 | `<sbo>` | a DNP3 output | 0 | commands for this tag are SELECT then OPERATE instead of DIRECT_OPERATE |
 | `<command-interface>` | the client | none | where `bennu-probe` and the SCEPTRE apps reach the client (ZMTP REP) |
 
-and three ferrofire-only keys:
+and these ferrofire-only keys:
 
 | Key | Where | Default | Meaning |
 |---|---|---|---|
 | `<mode>` | `<modbus-client>`, `<dnp3-client>`, `<iec60870-5-104-client>` | `bennu` | `bennu` or `fep`; anything else is a config error naming it |
-| `<scan-rate>` | `<modbus-connection>`, `<iec60870-5-104-connection>` | 1 | `fep` only: seconds between polls (104: between GIs; decimals allowed). In `bennu` mode a WARN, an error under `--strict`: stock has none |
+| `<scan-rate>` | `<modbus-connection>`, `<iec60870-5-104-connection>` | 1 | `fep` only: seconds between polls (104: between GIs; decimals allowed, 0.01 at least: a smaller one is a config error). Polls and writes run on the `<cycle-time>` tick, so a scan under the cycle-time is the cycle-time. In `bennu` mode a WARN, an error under `--strict`: stock has none |
 | `<status-tag>` | `<modbus-connection>`, `<dnp3-connection>`, `<iec60870-5-104-connection>` | none | `fep` only: a binary tag, true while that connection has a session and its last poll was answered (104: a STARTDT session whose last GI got its ACT_TERM) |
-| `<type>` | a Modbus register | `analog` | `fep` only: `binary` makes the tag binary: non-zero reads true, true writes 1 |
+| `<type>` | a Modbus register | `analog` | `fep` only: `binary` makes the tag binary: non-zero reads true, true writes 1. `f32`, `u32` or `i32` make a 32-bit point: two registers from `<address>`, one analog tag holding the number itself (no `<min-value>`/`<max-value>` scaling), one read of both and, for a holding register, one FC16 of both. A value the type cannot hold (NaN, infinity, past its range) is not sent: a WARN names the tag |
+| `<word-order>` | a 32-bit register | `big` | `fep` only: `big` has the high word first (LabJack's order), `little` the low word first; anything else is a config error naming it |
 | `<event-logging>` | `<modbus-client>` | none | a file for one line per request (stock's client keeps no log, so there is no default file) |
 
 **Tags.** Every point's `<tag>` is declared as a device-local tag of the point's kind, starting at 0 or false, so a client config needs no
@@ -104,7 +105,7 @@ left out with a WARN (an error under `--strict`). In `fep` mode `<min-value>` eq
 
 - **Modbus** polls each connection every `<scan-rate>`, inputs and outputs. Contiguous addresses of a table are one request, up to 125
   registers or 2,000 bits. A merged read the device refuses with exception 2 is read address by address from the next poll on. A register
-  is unscaled through its own range; a write is scaled and clamped to it.
+  is unscaled through its own range; a write is scaled and clamped to it. A 32-bit point is the number its two registers hold, read together with its neighbours as far as they are contiguous and never split, and written as one FC16.
 - **DNP3** scans as in `bennu` mode and, after each scan, reads the output status (groups 10 and 40, the analog outputs as float32,
   g40v3). An input value goes into the input's tag and an output status into the output's, and **only the status read feeds the
   outputs**: a class scan of stock v2026.11.03 carries them too (as g10v2 and an integer g40v1), and a second poll in one scan would use
@@ -184,6 +185,12 @@ A FEP that polls a Modbus RTU and re-serves its points over DNP3, with a status 
 
 A DNP3 master that operates binary output 0 sets `pump`; within a cycle or two the FEP sends FC5 to the RTU. The RTU's level arrives
 every half second and is served as analog input 0. When the level passes 900 the logic clears `pump`, and that goes down too.
+
+## A LabJack T4
+
+A T4 on Ethernet is a Modbus TCP server whose analog pins are float32 over two registers (AIN0 at 0, DAC0 at 1000, FIO4 as a 0/1 register at
+2004), so a 20 ms scan and `<type>f32</type>` bridge it with no Python in between. `examples/hil/soap-labjack-t4.xml` is the SOAP rig's Siren
+configuration as one field device, and [hil.md](hil.md) says how to swap it in and what delay it measured.
 
 ## Tests
 

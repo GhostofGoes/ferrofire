@@ -51,7 +51,7 @@ describe("blockLabel", () => {
   });
 });
 
-const ev = (o: Partial<RunEvent> = {}): RunEvent => ({ name: "a", rev: 1, t: 0, step_ms: 0.1, overruns: 0, values: {}, ports: {}, stopped: null, ...o });
+const ev = (o: Partial<RunEvent> = {}): RunEvent => ({ name: "a", rev: 1, t: 0, step_ms: 0.1, overruns: 0, values: {}, ports: {}, hardware: "off", stopped: null, ...o });
 
 describe("window", () => {
   it("window keeps 120 s", () => {

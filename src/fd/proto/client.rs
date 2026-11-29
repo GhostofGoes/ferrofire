@@ -37,14 +37,17 @@ pub struct Fep {
     pub status: Option<String>,
 }
 
-/// `<scan-rate>` of a connection: seconds, decimals allowed, 1 when absent.
+/// The shortest `<scan-rate>`: a LabJack answers a poll in a few milliseconds, and below this the cycle-time tick is the limit.
+pub const MIN_SCAN: Duration = Duration::from_millis(10);
+
+/// `<scan-rate>` of a connection: seconds, decimals allowed, 1 when absent, 0.01 at least.
 fn scan_rate(conn: Node) -> Result<Duration, ConfigError> {
     let secs = number::<f64>(conn, "scan-rate")?.unwrap_or(1.0);
     let scan = Duration::try_from_secs_f64(secs).ok();
-    scan.filter(|d| !d.is_zero()).ok_or_else(|| {
+    scan.filter(|d| *d >= MIN_SCAN).ok_or_else(|| {
         let said = text(conn, "scan-rate").unwrap_or_default();
         ConfigError(format!(
-            "<scan-rate> `{}` is not a time above 0 s",
+            "<scan-rate> `{}` is not a time of at least 0.01 s",
             show(&said)
         ))
     })
@@ -462,6 +465,14 @@ mod tests {
         );
         assert_eq!(tags.kind("up"), Some(Kind::Binary));
         assert_eq!(
+            keys("<scan-rate>0.01</scan-rate>", Mode::Fep, true)
+                .0
+                .unwrap()
+                .unwrap()
+                .scan,
+            MIN_SCAN
+        );
+        assert_eq!(
             keys("<scan-rate>0.25</scan-rate>", Mode::Fep, true)
                 .0
                 .unwrap()
@@ -469,7 +480,7 @@ mod tests {
                 .scan,
             s(0.25)
         );
-        for bad in ["0", "-1", "x", "nan", "inf", "1e400"] {
+        for bad in ["0", "-1", "x", "nan", "inf", "1e400", "0.005", "0.0099"] {
             let e = keys(&format!("<scan-rate>{bad}</scan-rate>"), Mode::Fep, false)
                 .0
                 .unwrap_err();

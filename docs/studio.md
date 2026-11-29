@@ -39,7 +39,7 @@ DELETE need `Content-Type: application/json`.
 
 | Method and path | Body | Returns |
 |---|---|---|
-| `GET /api/blocks` | | the block registry: type, `group` (`signal`, `control`, `power`, `frequency`, `water`), one-sentence `doc`, ports, params, and for `bus` a drawing hint `shape: "bar"` (absent on every other block) |
+| `GET /api/blocks` | | the block registry: type, `group` (`signal`, `control`, `power`, `frequency`, `water`, `hardware`), one-sentence `doc`, ports, params, and for `bus` a drawing hint `shape: "bar"` (absent on every other block) |
 | `GET /api/diagrams` | | `[{name, rev, blocks}]` |
 | `POST /api/diagrams` | `{name, diagram?}` | `{rev}` |
 | `GET /api/diagrams/{name}` | | `{diagram, rev, ports}`; `ports` maps each block id to its ports (variadic inputs expanded) as `{name, dir, kind, optional}` (`kind` is `Signal`, `Electrical` or `Fluid`) |
@@ -53,8 +53,10 @@ DELETE need `Content-Type: application/json`.
 | `POST /api/diagrams/{name}/bundle` | `{arch}` (`x86_64` or `aarch64`) | `{path, url}` |
 | `POST /api/import` | `{name, format, text}` (`py` or `m`) | `{rev, warnings}` |
 | `GET /api/bundles/{file}` | | the executable |
-| `POST /api/diagrams/{name}/run` | `{publish_ms?}` | `{tags}`: starts a live run (see below); 409 if it already runs or four are going, 422 `{error, issues}` if it does not load |
+| `POST /api/diagrams/{name}/run` | `{publish_ms?, hardware?}` | `{tags}`: starts a live run (see below; `hardware: true` drives the diagram's hardware blocks, see "Hardware mode"); 409 if it already runs or four are going, 422 `{error, issues}` if it does not load |
 | `POST /api/diagrams/{name}/run/writes` | `{writes: [{tag, value}]}` | `{refused: [{tag, reason}]}`; 404 if not running |
+| `POST /api/diagrams/{name}/run/disarm` | | `{}`: writes every hardware output its `safe` value and stops writing, the run goes on; 404 if not running |
+| `POST /api/diagrams/{name}/hardware/check` | | `{devices: [{block, endpoint, ok, error?, outputs: [{port, safe}], watchdog, inputs: [{port, value}]}]}`: connects to each hardware block's device and polls it once; writes nothing |
 | `GET /api/diagrams/{name}/run` | | the latest run event; 404 if not running |
 | `DELETE /api/diagrams/{name}/run` | | `{}`; 404 if not running |
 | `GET /api/runs` | | `[name]` of the diagrams that are running |
@@ -134,7 +136,7 @@ While a run goes, `/api/events` also sends `run` events, every `publish_ms` (def
 rounded to a whole number of steps). The data is a `RunEvent`: `name`, `rev` (the revision the run started from), `t`
 (simulated seconds), `step_ms` (the longest step since the last event), `overruns` (steps so far that finished after
 their deadline plus `dt`), `values` (every listed tag, binary as 0 or 1), `ports` (every block output port keyed
-`block.port`; an `input` block's port holds its tag's value), and `stopped`. The final event of a run has `stopped` set
+`block.port`; an `input` block's port holds its tag's value), `hardware` (`off`, `armed` or `disarmed`, see "Hardware mode") and `stopped`. The final event of a run has `stopped` set
 to `stopped`, `deleted` or `error: ...` (a panic, or a value that is not finite). `resync` is sent to a reader that
 fell behind, as for diagram events.
 
@@ -173,7 +175,8 @@ choice is kept in `localStorage` (`ff-theme`).
 
 The editor holds no block semantics: types, groups, ports, parameters, tags and issues all come from the API.
 `make web-e2e` drives it in Chrome against a studio in a container (build a diagram, an agent edit arriving, issues, dark
-mode, tripping a breaker live on `ieee9`, reattaching after a reload, a refused write).
+mode, tripping a breaker live on `ieee9`, reattaching after a reload, a refused write, arming Hardware mode against a fake
+LabJack T4 started inside the container, Disarm, and a reload disarming).
 
 ## Power ports and islands
 
@@ -250,6 +253,57 @@ turbine to the lower pool, a lock with two miter gates, two valves and a vessel,
 freezes the gates and valves. Inputs: `river.inflow`, `fill_valve.cmd`, `empty_valve.cmd`, `upper_gate.cmd`,
 `lower_gate.cmd`, `spillway.cmd`, `turbine.gate`, `vessel.go`, `br23.closed`. `make lock-and-dam-bench` runs one hour of
 it in a release build and checks the p99 step time stays under 1 ms (a manual gate, not part of `make check`).
+
+## Hardware blocks
+
+The `hardware` palette group lowers onto the model's `hardware:` key (docs/hil.md part 2): each block is one Modbus TCP
+device named by the block id, and each point is the symbol `id.point`. A point read from the device (`dir: in`) is an
+**output** port of the block, a point written to it (`dir: out`) an **input** port; every block also has output ports `ok`
+(1 while the device answers) and `age_ms` (time since the last answer). An input port nobody drives is optional: its point
+is left out of the device, so the device keeps whatever it holds. Nothing opens a socket in `simulate`, `check`, `explain`
+or an MCP run: the diagram only drives hardware when `ferrofire run` is started with it (or a studio run armed in Hardware
+mode), and until then every `in` port reads its `initial`. Two blocks on one endpoint and unit id are refused (compared as written, with case and `localhost` folded to 127.0.0.1; a
+host name and its IP address are not seen as one device), as are two points with one name in a block.
+
+| Block | Ports | Params (default) |
+|---|---|---|
+| `modbus_device` | out `ok`, `age_ms`, and one port per point | `endpoint` (required, `host:port`, `tcp://` allowed), `unit_id` (1), `period_ms` (20), `watchdog` (0; 1 rewrites every output at least every 250 ms), `points` (required) |
+| `labjack_t4` | out `ok`, `age_ms`, `ain0`..`ain3`; in `dac0`, `dac1`; `fio4`..`fio7` out by default, in when `fioN_dir: out` | `endpoint` (required), `unit_id` (1), `period_ms` (20), `fio4_dir`..`fio7_dir` (`in`) |
+| `arduino_modbus` | out `ok`, `age_ms`, `a0`..`a3` (volts), `d2`..`d5`; in `dac0` (volts), `d6`..`d9` | `endpoint` (required), `period_ms` (20); unit id 1, watchdog always on |
+
+A `points` entry is `{name, address, table, type, order, dir, initial, safe}`: `name` (a lowercase id, not `ok` or `age_ms`) and
+`address` are required; `table` is `coil`, `discrete`, `holding` (default) or `input`; `type` is `bit` (default on a coil or
+discrete input), `u16` (default otherwise), `i16`, `u32`, `i32` or `f32`; `order` is `big` (default, high word first) or
+`little`; `dir` is `in` (default) or `out`; `initial` is what an `in` point reads until the first answer, `safe` what an `out`
+point is set to on a clean stop and on Disarm, and only a wired `out` point is ever written, so an `out` point nothing drives keeps
+whatever the device holds and gets no `safe`. Both default to 0 and must fit the type (a `u16` takes 0 to 65535, an `f32` must be
+finite). Unit id 0 is accepted, but a device may not answer it. The presets fix the maps: the T4's AIN0..3 are float32 at 0,
+2, 4, 6, DAC0 and DAC1 float32 at 1000 and 1002, FIO4..7 uint16 at 2004..2007; the UNO Q's A0..A3 are float32 input registers
+at 0, 2, 4, 6, DAC0 a float32 holding register at 1000, D2..D5 discrete inputs at 2002..2005 and D6..D9 coils at 2006..2009.
+
+### Hardware mode
+
+Only a studio page that was walked through the arm steps drives hardware. `POST .../run` with `hardware: true` opens the
+diagram's devices and writes their outputs; the default is `false`, and no MCP tool takes the flag or arms (a run
+started with `run_start` never opens a socket to a device). A run of a diagram with no hardware block stays `off`
+whatever was asked.
+
+The editor shows a **Hardware mode** button for a diagram that has a hardware block, off on every page load and again
+whenever a run ends. Turning it on opens four steps: a warning; the devices (block, endpoint, the outputs and their `safe`
+values, watchdog); the result of `hardware/check` (what each device answered, or why it did not); a confirm, which stays
+disabled until the check has come back. Cancel leaves the mode off. With it on, Run live starts an armed run and a red
+**HARDWARE LIVE** banner with a **Disarm** button stays up. Disarm (`POST .../run/disarm`) writes every output its `safe`
+value, waits until they are written (30 s at most; a device that is down gets them when it is back) and stops writing, but
+the run keeps reading, and the banner becomes a "disarmed" note (`hardware: "disarmed"`). While a device is down the status is
+`"disarming"` instead (the banner says so) and turns `disarmed` once every device has them. The first attempt stalls the run's
+tick by up to the device timeout x (outputs + 2) per device. Stopping the run also writes the
+`safe` values. The page's live connection (`/api/events`) closing, a reload or a closed tab, disarms every armed run, whichever page armed it (a second tab closing disarms the first tab's run too; the banner then shows
+the truth). A run armed over the raw API with no event stream open is not protected by this: disarm it with `run/disarm`. SIGINT or SIGTERM to `ferrofire studio` stops every run first, so each device gets its `safe` values
+before the process exits; a SIGKILL or a crash cannot, and a device without a watchdog then keeps its last outputs. The
+`hardware/check` opens its own connection to each device, even while a run is armed on it; a device that allows one
+connection only may refuse the check or drop the run, so check before arming.
+
+**Example.** `models/hil-loopback.yaml` wires DAC0 to A2 and D6 to D2 on an `arduino_modbus` block (jumper the pins on the board). On the UNO Q, `arduino_modbus` `a0` and `a1` always read 0: those pins are the DAC outputs and are not sampled.
 
 ## MCP
 

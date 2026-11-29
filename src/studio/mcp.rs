@@ -314,7 +314,8 @@ impl StudioMcp {
         let ws = self.state.ws.clone();
         let tags = blocking(move || {
             let alive = || ws.lock().unwrap().get(&a.name).is_ok();
-            runs.start(&a.name, &d, rev, &dir, publish, alive)
+            // no tool arms hardware: a run started here never opens a device
+            runs.start(&a.name, &d, rev, &dir, publish, false, alive)
         })
         .await?
         .map_err(run_err)?;

@@ -16,7 +16,7 @@ export interface Diagram {
 export interface PortInfo { name: string; dir: "In" | "Out" | "Terminal"; kind: "Signal" | "Electrical" | "Fluid"; optional: boolean }
 export type Ports = Record<string, PortInfo[]>;
 export interface Issue { block: string | null; port: string | null; message: string }
-export interface ParamSpec { name: string; required: boolean; kind: "Num" | "Const" | "Text" | "Expr" | "List" }
+export interface ParamSpec { name: string; required: boolean; kind: "Num" | "Const" | "Text" | "Expr" | "List" | "Points" }
 export interface BlockType { name: string; group: string; doc: string; ports: PortInfo[]; params: ParamSpec[]; /** a drawing hint: `bar` for a bus */ shape?: "bar" }
 export type Layout = "one_line" | "layered" | "flow" | "geographic" | "subsystem" | "force";
 export interface ArrangeReq { layout: Layout; ids?: string[]; direction?: "lr" | "tb"; coords?: Record<string, [number, number]> }
@@ -51,8 +51,21 @@ export interface RunEvent {
   overruns: number;
   values: Record<string, number>;
   ports: Record<string, number>;
+  /** whether the run drives hardware: `armed` writes outputs, `disarming` waits for a device that is down, `disarmed` holds their safe values */
+  hardware: "off" | "armed" | "disarming" | "disarmed";
   stopped: string | null;
 }
+/** One hardware block as the read-only check found it (`POST /api/diagrams/{name}/hardware/check`). */
+export interface HwDevice {
+  block: string;
+  endpoint: string;
+  ok: boolean;
+  error?: string;
+  outputs: { port: string; safe: number }[];
+  watchdog: boolean;
+  inputs: { port: string; value: number }[];
+}
+export interface HwCheck { devices: HwDevice[] }
 
 export class ApiError extends Error {
   constructor(

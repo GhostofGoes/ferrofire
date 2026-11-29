@@ -8,6 +8,7 @@
 use crate::expr::{compile, Node};
 use crate::helics::HelicsDef;
 use crate::hint::did_you_mean;
+use crate::hw::{self, Device, DeviceSpec};
 use crate::power::{case, Islands, Power};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -183,6 +184,53 @@ struct OutDef {
     units: Option<String>,
 }
 
+/// A hardware device as the model YAML writes it: `points` keyed by name.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HwDef {
+    name: String,
+    endpoint: String,
+    #[serde(default = "unit_default")]
+    unit_id: u8,
+    #[serde(default = "period_default")]
+    period_ms: u64,
+    #[serde(default = "timeout_default")]
+    timeout_ms: u64,
+    #[serde(default)]
+    watchdog: bool,
+    points: Ordered<PointDef>,
+}
+fn unit_default() -> u8 {
+    1
+}
+fn period_default() -> u64 {
+    20
+}
+fn timeout_default() -> u64 {
+    200
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointDef {
+    /// Default `holding`.
+    table: Option<hw::Table>,
+    address: u16,
+    /// Default `bit` on a coil or discrete input, else `u16`.
+    #[serde(rename = "type")]
+    ty: Option<hw::Ty>,
+    /// Default `big`.
+    order: Option<hw::WordOrder>,
+    /// Default `in`: device to model.
+    dir: Option<hw::Dir>,
+    #[serde(default)]
+    initial: f64,
+    #[serde(default)]
+    safe: f64,
+    /// An `out` point's value, evaluated every step.
+    expr: Option<Src>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PowerDef {
@@ -246,6 +294,9 @@ struct Doc {
     #[serde(default)]
     outputs: Ordered<OutDef>,
     power: Option<PowerDef>,
+    /// Hardware devices the run exchanges values with (docs: README, `hardware:`); opened only by `Model::enable_hardware`.
+    #[serde(default)]
+    hardware: Vec<HwDef>,
     publish_order: Option<Vec<String>>,
     /// Join a HELICS federation (src/helics); checked against the model once it is compiled.
     helics: Option<HelicsDef>,
@@ -312,6 +363,17 @@ impl PowerRt {
     }
 }
 
+/// A hardware device at run time: the slots its points live in, and its I/O thread once hardware is enabled.
+struct Hw {
+    spec: DeviceSpec,
+    /// Slots of the `In` points, then `ok` and `age_ms`; slots of the `Out` points.
+    ins: Vec<usize>,
+    ok: usize,
+    age: usize,
+    outs: Vec<usize>,
+    dev: Option<Device>,
+}
+
 struct Body {
     x: usize,
     dir: usize,
@@ -346,6 +408,7 @@ pub struct Model {
     power_written: bool,
     /// (power tag, refusal reason) of each wire-driven tag and each slack unit's `mw` (version 2 only); see `write_refusal`.
     driven: Vec<(String, String)>,
+    hardware: Vec<Hw>,
 }
 
 /// Standoff when a body moving down is held at a closed barrier (keeps it in the zone it came from).
@@ -462,6 +525,9 @@ struct Decl {
     states: Vec<usize>,
     bodies: Vec<(usize, usize)>,
     outs: Vec<Option<usize>>,
+    hw: Vec<Hw>,
+    /// The expression of each device's `Out` points, in order.
+    hw_exprs: Vec<Vec<String>>,
 }
 
 fn declare(doc: &Doc, syms: &mut Syms) -> Result<Decl, String> {
@@ -475,13 +541,110 @@ fn declare(doc: &Doc, syms: &mut Syms) -> Result<Decl, String> {
         .collect::<Result<_, _>>()?;
     let bodies = declare_bodies(doc, syms)?;
     let outs = declare_outputs(doc, syms)?;
+    let (hw, hw_exprs) = declare_hardware(doc, syms, &mut init)?;
     Ok(Decl {
         init,
         inputs,
         states,
         bodies,
         outs,
+        hw,
+        hw_exprs,
     })
+}
+
+/// The point `name` of device `dev` as written, with the expression of an `out` point.
+fn hw_point(dev: &str, name: &str, p: &PointDef) -> Result<(hw::Point, Option<String>), String> {
+    let at = format!("hardware {dev}.{name}");
+    let table = p.table.unwrap_or(hw::Table::Holding);
+    let bits = matches!(table, hw::Table::Coil | hw::Table::Discrete);
+    let ty = p.ty.unwrap_or(if bits { hw::Ty::Bit } else { hw::Ty::U16 });
+    let dir = p.dir.unwrap_or(hw::Dir::In);
+    match (dir, &p.expr, table) {
+        _ if bits && ty != hw::Ty::Bit => {
+            return Err(format!("{at}: a coil or discrete input is a bit"))
+        }
+        (hw::Dir::In, Some(_), _) => return Err(format!("{at}: an `in` point has no expr")),
+        (hw::Dir::Out, None, _) => return Err(format!("{at}: an `out` point needs an expr")),
+        (hw::Dir::Out, _, hw::Table::Discrete | hw::Table::Input) => {
+            return Err(format!(
+                "{at}: a discrete input or input register cannot be written"
+            ))
+        }
+        _ => {}
+    }
+    let point = hw::Point {
+        name: name.to_string(),
+        table,
+        address: p.address,
+        ty,
+        order: p.order.unwrap_or(hw::WordOrder::Big),
+        dir,
+        initial: p.initial,
+        safe: p.safe,
+    };
+    Ok((point, p.expr.as_ref().map(Src::text)))
+}
+
+/// The device a `hardware:` entry describes, or what is wrong with it; the second part is each `Out` point's expression.
+fn hw_spec(d: &HwDef) -> Result<(DeviceSpec, Vec<String>), String> {
+    if d.endpoint.is_empty() || d.period_ms == 0 || d.timeout_ms == 0 {
+        return Err(format!(
+            "hardware {}: endpoint, period_ms and timeout_ms must be set (not empty, not 0)",
+            d.name
+        ));
+    }
+    let (mut points, mut exprs) = (vec![], vec![]);
+    for (name, p) in &d.points.0 {
+        let (point, expr) = hw_point(&d.name, name, p)?;
+        points.push(point);
+        exprs.extend(expr);
+    }
+    let spec = DeviceSpec {
+        name: d.name.clone(),
+        endpoint: d.endpoint.clone(),
+        unit_id: d.unit_id,
+        period_ms: d.period_ms,
+        timeout_ms: d.timeout_ms,
+        watchdog: d.watchdog,
+        points,
+    };
+    Ok((spec, exprs))
+}
+
+/// Slots for every device's points (`dev.point`), `dev.ok` and `dev.age_ms`; an `In` point starts at its `initial`.
+fn declare_hardware(
+    doc: &Doc,
+    syms: &mut Syms,
+    init: &mut Vec<(usize, f64)>,
+) -> Result<(Vec<Hw>, Vec<Vec<String>>), String> {
+    let (mut devs, mut all) = (vec![], vec![]);
+    for d in &doc.hardware {
+        let (spec, exprs) = hw_spec(d)?;
+        let name = &spec.name;
+        let ok = syms.add(&format!("{name}.ok"), "hardware symbol")?;
+        let age = syms.add(&format!("{name}.age_ms"), "hardware symbol")?;
+        let (mut ins, mut outs) = (vec![], vec![]);
+        for p in &spec.points {
+            let slot = syms.add(&format!("{name}.{}", p.name), "hardware point")?;
+            if p.dir == hw::Dir::In {
+                init.push((slot, p.initial));
+                ins.push(slot);
+            } else {
+                outs.push(slot);
+            }
+        }
+        devs.push(Hw {
+            spec,
+            ins,
+            ok,
+            age,
+            outs,
+            dev: None,
+        });
+        all.push(exprs);
+    }
+    Ok((devs, all))
 }
 
 fn declare_inputs(
@@ -698,12 +861,18 @@ fn compile_bodies(
 }
 
 /// Expression outputs, compiled and put in dependency order.
-fn compile_outputs(
-    doc: &Doc,
-    slots: &[Option<usize>],
-    syms: &Syms,
-) -> Result<Vec<(usize, Node)>, String> {
+fn compile_outputs(doc: &Doc, decl: &Decl, syms: &Syms) -> Result<Vec<(usize, Node)>, String> {
+    let slots = &decl.outs;
     let mut exprs: Vec<(usize, Node)> = vec![];
+    for (h, es) in decl.hw.iter().zip(&decl.hw_exprs) {
+        let names = h.spec.points.iter().filter(|p| p.dir == hw::Dir::Out);
+        for ((slot, e), p) in h.outs.iter().zip(es).zip(names) {
+            exprs.push((
+                *slot,
+                comp(syms, e, &format!("hardware {}.{}", h.spec.name, p.name))?,
+            ));
+        }
+    }
     for ((n, o), slot) in doc.outputs.0.iter().zip(slots) {
         if let (Some(e), Some(s)) = (&o.expr, slot) {
             exprs.push((*s, comp(syms, &e.text(), &format!("output {n}"))?));
@@ -847,7 +1016,7 @@ impl Model {
         let (odes, towards, bounds) = compile_states(doc, &decl.states, syms, &mut v)?;
         let resets = compile_resets(doc, syms)?;
         let bodies = compile_bodies(doc, &decl.bodies, syms, &mut v)?;
-        let eval_order = compile_outputs(doc, &decl.outs, syms)?;
+        let eval_order = compile_outputs(doc, &decl, syms)?;
         let power = build_runtime(power, doc, syms, &mut v)?;
         let published = build_published(doc, &decl.outs, syms, power.as_ref())?;
         let driven = refusals(doc, power.as_ref());
@@ -881,7 +1050,81 @@ impl Model {
             island_angles,
             power_written: false,
             driven,
+            hardware: decl.hw,
         })
+    }
+
+    /// Open every hardware device and start exchanging values with it (one I/O thread each; the tick never waits on one). Until
+    /// this is called a device's `In` points read their `initial`, `ok` reads 0 and nothing is opened: only `ferrofire run` and
+    /// an armed studio run call it.
+    pub fn enable_hardware(&mut self) {
+        for h in self.hardware.iter_mut().filter(|h| h.dev.is_none()) {
+            h.dev = Some(Device::spawn(h.spec.clone()));
+        }
+    }
+
+    /// The hardware devices the model declares, as the run would open them.
+    pub fn hardware_specs(&self) -> Vec<DeviceSpec> {
+        self.hardware.iter().map(|h| h.spec.clone()).collect()
+    }
+
+    /// How many hardware devices the model declares.
+    pub fn hardware_count(&self) -> usize {
+        self.hardware.len()
+    }
+
+    /// Write every output's `safe` value and close the devices.
+    pub fn stop_hardware(&mut self) {
+        for h in &mut self.hardware {
+            h.dev = None;
+        }
+    }
+
+    /// Write every output's `safe` value and stop writing; the devices stay open and keep being read.
+    /// Whether every device has them written; a device that is down gets them when it is back (see `hardware_disarmed`).
+    pub fn disarm_hardware(&mut self) -> bool {
+        // every device is asked, even after one that is down
+        (self.hardware.iter())
+            .filter_map(|h| h.dev.as_ref())
+            .map(Device::disarm)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .all(|ok| ok)
+    }
+
+    /// Whether every device has its safe values written, without asking or waiting.
+    pub fn hardware_disarmed(&self) -> bool {
+        (self.hardware.iter())
+            .filter_map(|h| h.dev.as_ref())
+            .all(Device::is_disarmed)
+    }
+
+    /// Take the devices' latest inputs, `ok` and `age_ms` into their slots and re-evaluate the outputs that read them.
+    fn hardware_in(&mut self) {
+        for (h, dev) in self
+            .hardware
+            .iter()
+            .filter_map(|h| Some((h, h.dev.as_ref()?)))
+        {
+            let r = dev.latest();
+            for (s, x) in h.ins.iter().zip(&r.values) {
+                self.v[*s] = *x;
+            }
+            self.v[h.ok] = bit(r.ok);
+            self.v[h.age] = r.age_ms;
+        }
+        if self.hardware.iter().any(|h| h.dev.is_some()) {
+            self.eval();
+        }
+    }
+
+    /// Hand each device the current value of its `Out` points.
+    fn hardware_out(&self) {
+        for h in &self.hardware {
+            if let Some(d) = &h.dev {
+                d.put(&h.outs.iter().map(|s| self.v[*s]).collect::<Vec<_>>());
+            }
+        }
     }
 
     /// Published tags in publish order with their wire type.
@@ -1042,6 +1285,7 @@ impl Model {
     /// One step of `dt`. The expression outputs are current on entry (every public method that moves a value ends
     /// with an `eval`), so the step only evaluates again where something moved.
     pub fn step(&mut self, dt: f64) {
+        self.hardware_in();
         if let Some(p) = self.power.as_mut() {
             p.dirty |= p.pw.advance(dt);
         }
@@ -1083,6 +1327,7 @@ impl Model {
         self.feed_island_angles();
         self.time += dt;
         self.eval();
+        self.hardware_out();
     }
 
     /// Each unit's angle state goes to the power case; the bus angles are published again only if one moved.

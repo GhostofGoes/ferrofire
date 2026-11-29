@@ -11,6 +11,7 @@ use super::super::client::{self as shared, Fep, Mode, Out};
 use super::super::Module;
 use super::codec::{self, Parse};
 use super::device::{Range, DEFAULT_RANGE};
+use crate::hw;
 use crate::model::{Kind, Value};
 use roxmltree::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,34 +115,56 @@ pub fn wrap(range: &Range, v: f64) -> u16 {
 }
 
 /// The read requests of one poll, as `(function, start, quantity)`: each table's addresses in order, contiguous ones merged up
-/// to 2,000 bits or 125 registers. An address in `split` (function, address) is read alone: a merged read there was refused.
+/// to 2,000 bits or 125 registers. An address in `split` (function, address) is read alone: a merged read there was refused. A
+/// 32-bit point takes two addresses; one that a refusal split is read as its own pair, never as two halves.
 pub fn plan_reads(points: &[Point], split: &BTreeSet<(u8, u16)>) -> Vec<(u8, u16, u16)> {
-    let addrs = points.iter().map(|p| (p.table.read_fc(), p.addr)).collect();
-    runs(addrs, (2000, 125), split)
+    let mut pairs = vec![];
+    let mut addrs = BTreeSet::new();
+    let mut firsts = BTreeSet::new();
+    for p in points {
+        let fc = p.table.read_fc();
+        match &p.wide {
+            Some(_) if split.contains(&(fc, p.addr)) || split.contains(&(fc, p.addr + 1)) => {
+                pairs.push((fc, p.addr, 2))
+            }
+            Some(_) => {
+                addrs.extend([(fc, p.addr), (fc, p.addr + 1)]);
+                firsts.insert((fc, p.addr));
+            }
+            None => {
+                addrs.insert((fc, p.addr));
+            }
+        }
+    }
+    let mut reads = runs(addrs, (2000, 125), split, &firsts);
+    reads.extend(pairs);
+    reads
 }
 
 /// The same for the writes of one cycle: `addrs` are (read function of the table, address), and a run is at most 1,968 coils or
 /// 123 registers. An address in `split` is written alone.
 pub fn plan_writes(addrs: BTreeSet<(u8, u16)>, split: &BTreeSet<(u8, u16)>) -> Vec<(u8, u16, u16)> {
-    runs(addrs, (1968, 123), split)
+    runs(addrs, (1968, 123), split, &BTreeSet::new())
 }
 
-/// Contiguous addresses of one table in runs of at most `limits` (bits, registers).
+/// Contiguous addresses of one table in runs of at most `limits` (bits, registers). An address in `firsts` opens a pair: the run
+/// has room for both words or the pair starts the next one.
 fn runs(
     addrs: BTreeSet<(u8, u16)>,
     limits: (u16, u16),
     split: &BTreeSet<(u8, u16)>,
+    firsts: &BTreeSet<(u8, u16)>,
 ) -> Vec<(u8, u16, u16)> {
     let mut out: Vec<(u8, u16, u16)> = vec![];
     for (fc, addr) in addrs {
         let limit = if fc <= 2 { limits.0 } else { limits.1 };
+        let room = if firsts.contains(&(fc, addr)) { 2 } else { 1 };
         match out.last_mut() {
             Some((f, start, qty))
                 if *f == fc
                     && u32::from(*start) + u32::from(*qty) == u32::from(addr)
-                    && *qty < limit
-                    && !split.contains(&(fc, addr))
-                    && !split.contains(&(fc, *start)) =>
+                    && *qty + room <= limit
+                    && ![addr, *start].iter().any(|a| split.contains(&(fc, *a))) =>
             {
                 *qty += 1
             }
@@ -164,6 +187,10 @@ pub fn polled(p: &Point, raw: u16) -> Value {
 /// it scales to (clamped to the range, as the server scales), anything else as it is. Reading a register back gives the
 /// same register: the scaling truncates, so a hair is added before it, or `unscale` followed by `scale` could lose a count.
 pub fn key(p: &Point, v: Value) -> Value {
+    if let (Some(h), Value::Analog(x)) = (&p.wide, v) {
+        // what the type holds: a float32 is rounded to one, an integer to a whole number; what it cannot hold stays as it is
+        return Value::Analog(hw::encode(h, x).map_or(x, |w| hw::decode(h, &w)));
+    }
     match (p.kind, v) {
         (Kind::Analog, Value::Analog(x)) if !x.is_nan() => {
             let slope = p.range.slope();
@@ -182,6 +209,37 @@ pub fn wire(p: &Point, v: Value) -> Option<(u8, u16)> {
         (Table::Holding, Value::Binary(on)) => Some((6, u16::from(on))),
         (Table::Holding, Value::Analog(raw)) if !raw.is_nan() => Some((6, raw as u16)),
         _ => None,
+    }
+}
+
+/// `wire` for any point: the function and the words that take `v` down to output point `p`. A 32-bit point is FC16 of two
+/// registers. `None`: nothing to send (NaN, or a value the type cannot hold).
+pub fn wire_words(p: &Point, v: Value) -> Option<(u8, Vec<u16>)> {
+    match (&p.wide, v) {
+        (Some(h), Value::Analog(x)) => hw::encode(h, x).map(|w| (16, w)),
+        (Some(_), _) => None,
+        (None, _) => wire(p, v).map(|(fc, raw)| (fc, vec![raw])),
+    }
+}
+
+/// What a read of `values` from `start` says of point `p`: the value for its tag and the same as the wire carries it. `None`: the
+/// read does not cover the point.
+fn decoded(p: &Point, start: u16, values: &[u16]) -> Option<(Value, Value)> {
+    let at = usize::from(p.addr.checked_sub(start)?);
+    match &p.wide {
+        Some(h) => {
+            let v = Value::Analog(hw::decode(h, values.get(at..at + h.ty.words())?));
+            Some((v, key(p, v)))
+        }
+        None => {
+            let raw = *values.get(at)?;
+            let v = polled(p, raw);
+            // on the wire an analog is its register
+            Some(match v {
+                Value::Analog(_) => (v, Value::Analog(f64::from(raw))),
+                Value::Binary(_) => (v, v),
+            })
+        }
     }
 }
 
@@ -207,6 +265,15 @@ impl Table {
     fn output(self) -> bool {
         matches!(self, Table::Coil | Table::Holding)
     }
+
+    fn hw(self) -> hw::Table {
+        match self {
+            Table::Coil => hw::Table::Coil,
+            Table::Discrete => hw::Table::Discrete,
+            Table::Holding => hw::Table::Holding,
+            Table::Input => hw::Table::Input,
+        }
+    }
 }
 
 /// One mapped point. Two tags may name the same address, so the map is by tag, not the server's address table.
@@ -218,6 +285,9 @@ pub struct Point {
     pub range: Range,
     /// The tag's kind: binary for a coil or discrete input, analog for a register.
     pub kind: Kind,
+    /// A 32-bit point (`fep` mode, `<type>` f32, u32 or i32): two registers from `addr`, the tag the number they hold. Its
+    /// `range` is not used.
+    pub wide: Option<hw::Point>,
 }
 
 pub struct Conn {
@@ -259,21 +329,78 @@ fn fep_kind(n: Node, tag: &str, range: &Range) -> Result<Kind, ConfigError> {
         None | Some("analog") => Ok(Kind::Analog),
         Some("binary") => Ok(Kind::Binary),
         Some(other) => Err(ConfigError(format!(
-            "<type> `{}` is not analog or binary",
+            "<type> `{}` is not analog or binary (or f32, u32, i32)",
             crate::hint::show(other)
         ))),
     }
 }
 
-/// The range and the tag kind of a point: a bit is binary; a register is analog over its range, unless `fep` mode says more.
-fn scaled(n: Node, table: Table, mode: Mode, tag: &str) -> Result<(Range, Kind), ConfigError> {
+/// `<word-order>` of a 32-bit point: `big` (the high word first, the default and LabJack's) or `little`.
+fn word_order(n: Node) -> Result<hw::WordOrder, ConfigError> {
+    match text(n, "word-order").as_deref() {
+        None | Some("big") => Ok(hw::WordOrder::Big),
+        Some("little") => Ok(hw::WordOrder::Little),
+        Some(other) => Err(ConfigError(format!(
+            "<word-order> `{}` is not big or little",
+            crate::hint::show(other)
+        ))),
+    }
+}
+
+/// `fep` only: a register whose `<type>` is f32, u32 or i32 is a 32-bit point over two registers; its tag is the number itself,
+/// not scaled over a range.
+fn wide(n: Node, table: Table, addr: u16, tag: &str) -> Result<Option<hw::Point>, ConfigError> {
+    let ty = match text(n, "type").as_deref() {
+        Some("f32") => hw::Ty::F32,
+        Some("u32") => hw::Ty::U32,
+        Some("i32") => hw::Ty::I32,
+        _ => return Ok(None),
+    };
+    let order = word_order(n)?;
+    if addr == u16::MAX {
+        return Err(ConfigError(format!(
+            "tag `{}`: a 32-bit point at address 65535 has no second register",
+            crate::hint::show(tag)
+        )));
+    }
+    let dir = if table.output() {
+        hw::Dir::Out
+    } else {
+        hw::Dir::In
+    };
+    Ok(Some(hw::Point {
+        name: tag.to_string(),
+        table: table.hw(),
+        address: addr,
+        ty,
+        order,
+        dir,
+        initial: 0.0,
+        safe: 0.0,
+    }))
+}
+
+/// The range, the tag kind and the 32-bit form of a point: a bit is binary; a register is analog over its range, unless `fep`
+/// mode says more.
+fn scaled(
+    n: Node,
+    table: Table,
+    addr: u16,
+    mode: Mode,
+    tag: &str,
+) -> Result<(Range, Kind, Option<hw::Point>), ConfigError> {
     if table.bits() {
-        return Ok((DEFAULT_RANGE, Kind::Binary));
+        return Ok((DEFAULT_RANGE, Kind::Binary, None));
+    }
+    if mode == Mode::Fep {
+        if let Some(w) = wide(n, table, addr, tag)? {
+            return Ok((DEFAULT_RANGE, Kind::Analog, Some(w)));
+        }
     }
     let range = super::range(n)?;
     match mode {
-        Mode::Bennu => Ok((range, Kind::Analog)),
-        Mode::Fep => Ok((range, fep_kind(n, tag, &range)?)),
+        Mode::Bennu => Ok((range, Kind::Analog, None)),
+        Mode::Fep => Ok((range, fep_kind(n, tag, &range)?, None)),
     }
 }
 
@@ -283,13 +410,14 @@ fn point(n: Node, table: Table, mode: Mode) -> Result<Point, ConfigError> {
     let addr = number::<u16>(n, "address")?;
     let addr = addr.ok_or_else(|| ConfigError(format!("<{name}> has no <address>")))?;
     let tag = require(n, "tag")?;
-    let (range, kind) = scaled(n, table, mode, &tag)?;
+    let (range, kind, wide) = scaled(n, table, addr, mode, &tag)?;
     Ok(Point {
         tag,
         table,
         addr,
         range,
         kind,
+        wide,
     })
 }
 
@@ -731,7 +859,7 @@ impl Session {
 
     /// Send `v` down to output point `p` and tell its echo state how it went. `false`: the connection failed.
     async fn send(&mut self, p: &Point, v: Value) -> bool {
-        let Some((fc, raw)) = wire(p, v) else {
+        let Some((fc, words)) = wire_words(p, v) else {
             tracing::warn!(
                 "modbus-client: tag `{}` is {v:?}, which a register cannot hold: not sent",
                 p.tag
@@ -739,11 +867,11 @@ impl Session {
             self.settle(p, Some(v));
             return true;
         };
-        match self
-            .live
-            .ask_pdu(self.i, &write_req(fc, p.addr, raw), true)
-            .await
-        {
+        let req = match p.wide {
+            Some(_) => write_multi_req(fc, p.addr, &words),
+            None => write_req(fc, p.addr, words[0]).to_vec(),
+        };
+        match self.live.ask_pdu(self.i, &req, true).await {
             Ok(_) => self.settle(p, Some(v)),
             // a refused write is not repeated: the next poll shows what the device holds
             Err(Fail::Exception(code)) => {
@@ -814,7 +942,7 @@ impl Session {
                 }
             }
             // a merged read over a hole: read each address alone from the next poll on
-            Err(Fail::Exception(2)) if qty > 1 => {
+            Err(Fail::Exception(2)) if qty > 1 && !self.split.contains(&(fc, start)) => {
                 self.split.extend((0..qty).map(|k| (fc, start + k)));
             }
             Err(Fail::Exception(code)) => {
@@ -831,11 +959,13 @@ impl Session {
     /// for a lone one. A second change to one address goes after the runs. `false`: the connection failed, and the ones not
     /// sent are due again.
     async fn send_all(&mut self, local: Vec<(Point, Value)>) -> bool {
-        let mut todo = vec![];
+        let (mut todo, mut wide) = (vec![], vec![]);
         for (p, v) in local {
-            match wire(&p, v) {
-                Some((_, raw)) => todo.push((p, v, raw)),
-                None => {
+            match (&p.wide, wire(&p, v)) {
+                // a 32-bit point is one FC16 of its two registers, never merged with its neighbours
+                (Some(_), _) => wide.push((p, v)),
+                (None, Some((_, raw))) => todo.push((p, v, raw)),
+                (None, None) => {
                     self.send(&p, v).await; // says why nothing goes
                 }
             }
@@ -846,20 +976,29 @@ impl Session {
             let ok = self.send_run(&run).await;
             sent.extend(run.points.iter().map(|(p, _)| p.tag.clone()).filter(|_| ok));
             if !ok {
-                return self.abandon(&todo, &sent);
+                return self.abandon(&todo, &wide, &sent);
             }
         }
-        for (p, v) in again {
+        for (p, v) in again.into_iter().chain(wide.iter().cloned()) {
             if !self.send(&p, v).await {
-                return self.abandon(&todo, &sent);
+                return self.abandon(&todo, &wide, &sent);
             }
         }
         true
     }
 
     /// The connection failed: every change not sent is due again. Always `false`.
-    fn abandon(&mut self, todo: &[(Point, Value, u16)], sent: &BTreeSet<String>) -> bool {
-        for (p, ..) in todo.iter().filter(|(p, ..)| !sent.contains(&p.tag)) {
+    fn abandon(
+        &mut self,
+        todo: &[(Point, Value, u16)],
+        wide: &[(Point, Value)],
+        sent: &BTreeSet<String>,
+    ) -> bool {
+        let points = todo
+            .iter()
+            .map(|(p, ..)| p)
+            .chain(wide.iter().map(|(p, _)| p));
+        for p in points.filter(|p| !sent.contains(&p.tag)) {
             self.settle(p, None);
         }
         false
@@ -905,22 +1044,12 @@ impl Session {
         let store = &self.live.store;
         let mut local = vec![];
         for p in self.points.iter().filter(|p| p.table.read_fc() == fc) {
-            let item = p
-                .addr
-                .checked_sub(start)
-                .and_then(|k| values.get(usize::from(k)));
-            let Some(&raw) = item else {
+            let Some((v, on_wire)) = decoded(p, start, values) else {
                 continue;
             };
-            let v = polled(p, raw);
             let Some(out) = self.outs.get_mut(&p.tag) else {
                 shared::input_polled(store, &p.tag, v);
                 continue;
-            };
-            // on the wire an analog is its register
-            let on_wire = match v {
-                Value::Analog(_) => Value::Analog(f64::from(raw)),
-                Value::Binary(_) => v,
             };
             let due = out.polled(store, &p.tag, v, on_wire, |x| key(p, x));
             local.extend(due.map(|l| (p.clone(), l)));
@@ -1265,6 +1394,7 @@ mod tests {
                 max: 100.0,
             },
             kind: Kind::Analog,
+            wide: None,
         }
     }
 
@@ -1291,6 +1421,11 @@ mod tests {
             plan_reads(&holding(&many), &none),
             [(3, 0, 125), (3, 125, 5)]
         );
+        // a 32-bit point is never cut between its words: 63 contiguous floats are 126 registers, so the 63rd starts a read
+        let floats: Vec<Point> = (0..63)
+            .map(|i| wide_pt(Table::Holding, i * 2, hw::Ty::F32, hw::WordOrder::Big))
+            .collect();
+        assert_eq!(plan_reads(&floats, &none), [(3, 0, 124), (3, 124, 2)]);
         let coils: Vec<Point> = (0..2001).map(|a| pt(Table::Coil, a)).collect();
         assert_eq!(plan_reads(&coils, &none), [(1, 0, 2000), (1, 2000, 1)]);
         // each table has its own requests, and the last address does not overflow
@@ -1429,6 +1564,196 @@ mod tests {
                 .kind,
             Kind::Analog
         );
+    }
+
+    /// A `fep` connection of `regs` (point elements) with a 20 ms scan.
+    fn fep_with(regs: &str) -> String {
+        format!("<mode>fep</mode><modbus-connection><endpoint>tcp://127.0.0.1:1</endpoint><scan-rate>0.02</scan-rate>{regs}</modbus-connection>")
+    }
+
+    fn wide_pt(table: Table, addr: u16, ty: hw::Ty, order: hw::WordOrder) -> Point {
+        Point {
+            kind: Kind::Analog,
+            wide: Some(hw::Point {
+                name: format!("t{addr}"),
+                table: table.hw(),
+                address: addr,
+                ty,
+                order,
+                dir: if table.output() {
+                    hw::Dir::Out
+                } else {
+                    hw::Dir::In
+                },
+                initial: 0.0,
+                safe: 0.0,
+            }),
+            ..pt(table, addr)
+        }
+    }
+
+    #[test]
+    fn a_32_bit_type_and_word_order_make_a_wide_point_in_fep_mode() {
+        let (c, tags) = parse(
+            &fep_with(
+                "<input-register><address>0</address><type>f32</type><tag>a</tag></input-register>
+                 <holding-register><address>1000</address><type>i32</type><word-order>little</word-order><tag>b</tag></holding-register>
+                 <holding-register><address>8</address><type>u32</type><word-order>big</word-order><tag>c</tag></holding-register>
+                 <holding-register><address>20</address><type>binary</type><tag>d</tag></holding-register>
+                 <coil><address>3</address><type>f32</type><tag>e</tag></coil>",
+            ),
+            &Opts::default(),
+        )
+        .unwrap();
+        let at = |t: &str| c.conns[0].points.iter().find(|p| p.tag == t).unwrap();
+        let w = |t: &str| at(t).wide.clone();
+        let (a, b, cc) = (w("a").unwrap(), w("b").unwrap(), w("c").unwrap());
+        assert_eq!(
+            (a.ty, a.order, a.address, a.table, a.dir, a.name.as_str()),
+            (
+                hw::Ty::F32,
+                hw::WordOrder::Big,
+                0,
+                hw::Table::Input,
+                hw::Dir::In,
+                "a"
+            )
+        );
+        assert_eq!(
+            (b.ty, b.order, b.table, b.dir),
+            (
+                hw::Ty::I32,
+                hw::WordOrder::Little,
+                hw::Table::Holding,
+                hw::Dir::Out
+            )
+        );
+        assert_eq!((cc.ty, cc.order), (hw::Ty::U32, hw::WordOrder::Big));
+        assert_eq!(tags.kind("a"), Some(Kind::Analog));
+        assert_eq!(at("b").kind, Kind::Analog);
+        assert!(w("d").is_none(), "binary on a register is a 16-bit point");
+        assert!(w("e").is_none(), "a coil has no 32-bit form");
+        assert_eq!(tags.kind("e"), Some(Kind::Binary));
+        // no min/max needed or checked on a wide point
+        let flat = fep_with("<holding-register><address>1</address><type>f32</type><min-value>5</min-value><max-value>5</max-value><tag>a</tag></holding-register>");
+        assert!(parse(&flat, &Opts::default()).is_ok());
+        // refused: another order, no second register
+        let e = parse(
+            &fep_with("<holding-register><address>1</address><type>f32</type><word-order>middle</word-order><tag>a</tag></holding-register>"),
+            &Opts::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            e.0.contains("<word-order> `middle` is not big or little"),
+            "{e}"
+        );
+        let e = parse(
+            &fep_with("<holding-register><address>65535</address><type>f32</type><tag>a</tag></holding-register>"),
+            &Opts::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(e.0.contains("65535") && e.0.contains("`a`"), "{e}");
+        // bennu mode (stock) never looks at either key
+        let stock = "<modbus-connection><endpoint>tcp://127.0.0.1:1</endpoint><holding-register><address>65535</address><type>f32</type><word-order>middle</word-order><tag>a</tag></holding-register></modbus-connection>";
+        let (c, _) = parse(stock, &Opts::default()).unwrap();
+        assert!(c.conns[0].points[0].wide.is_none());
+    }
+
+    #[test]
+    fn a_32_bit_point_reads_two_registers_and_is_never_read_in_halves() {
+        let none = BTreeSet::new();
+        let f = |t, a| wide_pt(t, a, hw::Ty::F32, hw::WordOrder::Big);
+        // four floats in a row are one read of eight registers; a narrow point beside them joins the run
+        let four: Vec<Point> = (0..4).map(|i| f(Table::Input, 2 * i)).collect();
+        assert_eq!(plan_reads(&four, &none), [(4, 0, 8)]);
+        let mixed = [
+            f(Table::Input, 0),
+            pt(Table::Input, 2),
+            f(Table::Holding, 1000),
+        ];
+        assert_eq!(plan_reads(&mixed, &none), [(3, 1000, 2), (4, 0, 3)]);
+        // a refusal split these addresses: the float is still asked as a pair, the narrow points one by one
+        let split: BTreeSet<_> = [(4, 0), (4, 1), (4, 2)].into();
+        assert_eq!(
+            plan_reads(&mixed, &split),
+            [(3, 1000, 2), (4, 2, 1), (4, 0, 2)]
+        );
+        let split: BTreeSet<_> = [(4, 3)].into();
+        let two = [f(Table::Input, 2)];
+        assert_eq!(
+            plan_reads(&two, &split),
+            [(4, 2, 2)],
+            "the second word alone is in `split`"
+        );
+    }
+
+    #[test]
+    fn a_32_bit_value_is_decoded_from_its_registers_and_goes_down_as_one_fc16() {
+        let p = wide_pt(Table::Holding, 1000, hw::Ty::F32, hw::WordOrder::Big);
+        // the read covers address 998..=1002: the point is at offset 2
+        assert_eq!(
+            decoded(&p, 998, &[9, 9, 0x40A0, 0, 9]),
+            Some((Value::Analog(5.0), Value::Analog(5.0)))
+        );
+        assert_eq!(
+            decoded(&p, 1000, &[0x40A0]),
+            None,
+            "half a float is not a value"
+        );
+        assert_eq!(
+            decoded(&p, 1001, &[0x40A0, 0]),
+            None,
+            "a read after the point"
+        );
+        assert_eq!(
+            decoded(&p, 1000, &[0x40A0, 0, 1]).unwrap().0,
+            Value::Analog(5.0)
+        );
+        // the wire form is the float32 the device holds
+        assert_eq!(
+            key(&p, Value::Analog(3.3)),
+            Value::Analog(f64::from(3.3f32))
+        );
+        assert!(matches!(key(&p, Value::Analog(f64::NAN)), Value::Analog(x) if x.is_nan()));
+        assert_eq!(
+            wire_words(&p, Value::Analog(5.0)),
+            Some((16, vec![0x40A0, 0]))
+        );
+        assert_eq!(wire_words(&p, Value::Analog(f64::NAN)), None);
+        assert_eq!(wire_words(&p, Value::Analog(1e39)), None);
+        assert_eq!(wire_words(&p, Value::Binary(true)), None);
+        assert_eq!(
+            key(&p, Value::Analog(1e39)),
+            Value::Analog(1e39),
+            "unholdable stays as asked"
+        );
+        let l = wide_pt(Table::Holding, 5, hw::Ty::U32, hw::WordOrder::Little);
+        assert_eq!(
+            wire_words(&l, Value::Analog(65536.0)),
+            Some((16, vec![0, 1]))
+        );
+        assert_eq!(decoded(&l, 5, &[0, 1]).unwrap().0, Value::Analog(65536.0));
+        // a 16-bit point is as before
+        let n = pt(Table::Holding, 3);
+        assert_eq!(
+            wire_words(&n, Value::Analog(100.0)),
+            wire(&n, Value::Analog(100.0)).map(|(f, r)| (f, vec![r]))
+        );
+        assert_eq!(
+            decoded(&n, 2, &[7, 65535]),
+            Some((polled(&n, 65535), Value::Analog(65535.0)))
+        );
+        let coil = Point {
+            kind: Kind::Binary,
+            ..pt(Table::Coil, 0)
+        };
+        assert_eq!(
+            decoded(&coil, 0, &[1]),
+            Some((Value::Binary(true), Value::Binary(true)))
+        );
+        assert_eq!(decoded(&coil, 1, &[1]), None);
     }
 
     /// Final review, finding 4: the register a value goes down as is also what the echo rule compares, and reading a

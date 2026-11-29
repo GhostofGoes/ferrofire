@@ -4,6 +4,7 @@
 pub mod clients;
 #[cfg(feature = "elastic")]
 pub mod es;
+pub mod fake_labjack;
 pub mod modbus;
 pub mod ports;
 pub mod scpi;

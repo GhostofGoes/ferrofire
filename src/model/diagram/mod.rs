@@ -8,10 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 
 mod fluid;
 mod freq;
+mod hw;
 pub mod import;
 pub mod layout;
 mod power;
 mod signal;
+
+pub use hw::PointParam;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +51,8 @@ pub enum Param {
     Num(f64),
     Text(String),
     List(Vec<f64>),
+    /// A `modbus_device`'s points.
+    Points(Vec<PointParam>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,7 +124,7 @@ pub struct Port {
 
 /// What a parameter holds. `Num`: a number or an expression over the top-level `params`; `Const`: a literal
 /// number; `Text`: a string; `Expr`: a string compiled as an expression over `params` and the block's inputs;
-/// `List`: a list of numbers.
+/// `List`: a list of numbers; `Points`: a list of a hardware device's points.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub enum ParamKind {
     Num,
@@ -127,6 +132,7 @@ pub enum ParamKind {
     Text,
     Expr,
     List,
+    Points,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -139,7 +145,7 @@ pub struct ParamSpec {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct BlockType {
     pub name: &'static str,
-    /// Where the palette files it: `signal`, `control`, `power`, `frequency` or `water`.
+    /// Where the palette files it: `signal`, `control`, `power`, `frequency`, `water` or `hardware`.
     pub group: &'static str,
     /// One sentence on what the block does.
     pub doc: &'static str,
@@ -231,7 +237,7 @@ const fn block(
     }
 }
 
-static REGISTRY: [BlockType; 39] = [
+static REGISTRY: [BlockType; 42] = [
     BlockType {
         name: "constant",
         group: "signal",
@@ -656,6 +662,76 @@ static REGISTRY: [BlockType; 39] = [
             opt_const("dir0"),
         ],
     ),
+    block(
+        "modbus_device",
+        "hardware",
+        "A Modbus TCP device the run exchanges values with: one port per point, plus ok and age_ms. Driven only when hardware is enabled.",
+        &[out("ok"), out("age_ms")],
+        &[
+            spec("endpoint", true, ParamKind::Text),
+            opt_const("unit_id"),
+            opt_const("period_ms"),
+            opt_const("watchdog"),
+            spec("points", true, ParamKind::Points),
+        ],
+    ),
+    block(
+        "labjack_t4",
+        "hardware",
+        "A LabJack T4 over Modbus TCP: AIN0 to AIN3 in, DAC0 and DAC1 out, FIO4 to FIO7 each in or out (fioN_dir, default in).",
+        &T4_PORTS,
+        &[
+            spec("endpoint", true, ParamKind::Text),
+            opt_const("unit_id"),
+            opt_const("period_ms"),
+            spec("fio4_dir", false, ParamKind::Text),
+            spec("fio5_dir", false, ParamKind::Text),
+            spec("fio6_dir", false, ParamKind::Text),
+            spec("fio7_dir", false, ParamKind::Text),
+        ],
+    ),
+    block(
+        "arduino_modbus",
+        "hardware",
+        "An Arduino UNO Q running the ferrofire Modbus app: A0 to A3 volts and D2 to D5 in, DAC0 volts and D6 to D9 out; it zeroes its outputs after 1 s without a write.",
+        &UNO_PORTS,
+        &[
+            spec("endpoint", true, ParamKind::Text),
+            opt_const("period_ms"),
+        ],
+    ),
+];
+
+const T4_PORTS: [Port; 12] = [
+    out("ok"),
+    out("age_ms"),
+    out("ain0"),
+    out("ain1"),
+    out("ain2"),
+    out("ain3"),
+    opt_in("dac0"),
+    opt_in("dac1"),
+    out("fio4"),
+    out("fio5"),
+    out("fio6"),
+    out("fio7"),
+];
+const UNO_PORTS: [Port; 15] = [
+    out("ok"),
+    out("age_ms"),
+    out("a0"),
+    out("a1"),
+    out("a2"),
+    out("a3"),
+    out("d2"),
+    out("d3"),
+    out("d4"),
+    out("d5"),
+    opt_in("dac0"),
+    opt_in("d6"),
+    opt_in("d7"),
+    opt_in("d8"),
+    opt_in("d9"),
 ];
 
 const LINE_PORTS: [Port; 8] = [
@@ -712,6 +788,7 @@ fn ports_of(b: &Block, t: &BlockType) -> Vec<(String, Port)> {
                 v.extend((1..=signal::arity(b)).map(|i| (format!("in{i}"), *p)))
             }
             "open1" => v.extend((1..=fluid::arity(b)).map(|i| (format!("open{i}"), *p))),
+            _ if hw::is_hw(t.name) => return hw::ports(b),
             n => v.push((n.to_string(), *p)),
         }
     }
@@ -752,6 +829,7 @@ fn expects(k: ParamKind) -> &'static str {
         ParamKind::Num => "a number or an expression",
         ParamKind::Const => "a number",
         ParamKind::List => "a list of numbers",
+        ParamKind::Points => "a list of points",
         ParamKind::Text | ParamKind::Expr => "text",
     }
 }
@@ -763,12 +841,18 @@ fn check_param(b: &Block, s: &ParamSpec, p: &Param, names: &[String]) -> Result<
     match (s.kind, p) {
         (ParamKind::Num | ParamKind::Const, Param::Num(_))
         | (ParamKind::List, Param::List(_))
+        | (ParamKind::Points, Param::Points(_))
         | (ParamKind::Text, Param::Text(_)) => Ok(()),
         (ParamKind::Num, Param::Text(t)) => expr(t, names),
         (ParamKind::Expr, Param::Text(t)) => {
             let ins = (1..=signal::arity(b)).map(|i| format!("in{i}"));
             expr(t, &names.iter().cloned().chain(ins).collect::<Vec<_>>())
         }
+        // `points: []` parses as an empty number list (the untagged `List` comes first)
+        (ParamKind::Points, Param::List(l)) if l.is_empty() => Err(format!(
+            "block {}: param `{}` must not be empty",
+            b.id, s.name
+        )),
         (k, _) => Err(format!(
             "block {}: param `{}` must be {}",
             b.id,
@@ -809,6 +893,7 @@ fn check_kind(b: &Block) -> Result<(), String> {
         t if power::is_power(t) => power::check(b),
         t if freq::is_freq(t) => freq::check(b),
         t if fluid::is_fluid(t) => fluid::check(b),
+        t if hw::is_hw(t) => hw::check(b),
         _ => signal::check(b),
     }
 }
@@ -952,6 +1037,7 @@ fn empty_doc(d: &Diagram) -> Doc {
         power: None,
         publish_order: None,
         helics: None,
+        hardware: vec![],
         resets: vec![],
         seeds: vec![],
         island_angles: vec![],
@@ -972,14 +1058,13 @@ fn inputs(b: &Block, drv: &HashMap<String, (String, String)>) -> Result<Vec<Stri
 fn check_blocks(d: &Diagram) -> Result<(), String> {
     check_ids(d)?;
     let names: Vec<String> = d.params.iter().map(|p| p.0.clone()).collect();
-    d.blocks
-        .iter()
-        .try_for_each(|b| check_params(b, find_type(b)?, &names))
+    (d.blocks.iter()).try_for_each(|b| check_params(b, find_type(b)?, &names))?;
+    hw::check_all(d)
 }
 
 /// Blocks `signal::lower` handles: every one that no other module lowers.
 fn is_signal(ty: &str) -> bool {
-    !(power::is_power(ty) || freq::is_freq(ty) || fluid::is_fluid(ty))
+    !(power::is_power(ty) || freq::is_freq(ty) || fluid::is_fluid(ty) || hw::is_hw(ty))
 }
 
 pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
@@ -992,10 +1077,16 @@ pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
     let outs = (d.blocks.iter().filter(|b| b.ty == "output")).filter_map(|b| text(b, "tag"));
     let mut order = publish_order(d, outs.map(String::from).collect())?;
     order.extend(power::lower(d, &drv, &mut doc)?);
-    freq::lower(d, &drv, &mut doc)?;
-    fluid::lower(d, &drv, &mut doc)?;
+    lower_devices(d, &drv, &mut doc)?;
     doc.publish_order = Some(order);
     Ok(doc)
+}
+
+/// The blocks that carry no power-flow state: frequency, water and hardware.
+fn lower_devices(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
+    freq::lower(d, drv, doc)?;
+    fluid::lower(d, drv, doc)?;
+    hw::lower(d, drv, doc)
 }
 
 /// `publish` (each entry must be an Output block's tag) or, absent, every Output tag in block order.
