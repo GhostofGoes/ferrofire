@@ -894,6 +894,49 @@ fn flow_gives_each_water_block_room_for_its_signals_and_keeps_the_grid_apart() {
 }
 
 #[test]
+fn flow_lock_and_dam_is_a_wide_river_not_a_tall_column() {
+    let y = std::fs::read_to_string("models/lock-and-dam.yaml").unwrap();
+    let d = unplaced(parse(&y).unwrap());
+    let at = run(&d, Layout::Flow);
+    assert!(at["upper_pool"][0] < at["chamber"][0] && at["chamber"][0] < at["lower_pool"][0]);
+    let ty = |id: &str| d.blocks.iter().find(|b| b.id == id).unwrap().ty.clone();
+    let water = |id: &str| {
+        registry()
+            .iter()
+            .any(|t| t.name == ty(id) && t.group == "water")
+    };
+    let tag = |id: &str| matches!(ty(id).as_str(), "input" | "output");
+    // the plant: the water blocks and the tags wired to them, each tag close to the block it is wired to
+    let mut plant: Vec<&str> = d
+        .blocks
+        .iter()
+        .map(|b| b.id.as_str())
+        .filter(|i| water(i))
+        .collect();
+    for w in &d.wires {
+        let (f, t) = (
+            w.from.split('.').next().unwrap(),
+            w.to.split('.').next().unwrap(),
+        );
+        if (tag(f) && water(t)) || (tag(t) && water(f)) {
+            let (a, b) = (at[f], at[t]);
+            let dist = (a[0] - b[0]).hypot(a[1] - b[1]);
+            assert!(dist <= 400.0, "{f} -> {t} are {dist} apart");
+            plant.push(if tag(f) { f } else { t });
+        }
+    }
+    assert_eq!(plant.len(), 11 + 20);
+    let (mut w, mut h) = (0.0f64, 0.0f64);
+    for id in plant {
+        let b = d.blocks.iter().find(|b| b.id == id).unwrap();
+        let (p, s) = (at[id], size(&d, b));
+        w = w.max(p[0] + s[0]);
+        h = h.max(p[1] + s[1]);
+    }
+    assert!(w > h, "plant is {w} wide, {h} tall");
+}
+
+#[test]
 fn flow_tb_runs_downward_and_ignores_unresolved_wires() {
     let mut d = diag(
         &[
@@ -1168,6 +1211,37 @@ fn ten_thousand_blocks_under_two_seconds() {
         println!("{l:?}: {s:.3} s");
         assert!(s < 2.0, "{l:?} took {s} s");
     }
+}
+
+#[test]
+#[ignore]
+fn ten_thousand_fluid_blocks_flow_under_two_seconds() {
+    // a cascade of pools, each pair joined by three parallel weirs: every stage exercises the staircase chaining
+    let mut blocks: Vec<(String, &str)> = vec![];
+    let mut wires = vec![];
+    for i in 0..2500 {
+        blocks.push((format!("t{i}"), "tank"));
+        if i > 0 {
+            for k in 0..3 {
+                blocks.push((format!("w{i}_{k}"), "weir"));
+                wires.push((format!("w{i}_{k}.a"), format!("t{}.w", i - 1)));
+                wires.push((format!("w{i}_{k}.b"), format!("t{i}.w")));
+            }
+        }
+    }
+    let bs: Vec<(&str, &str)> = blocks.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    let ws: Vec<(&str, &str)> = wires
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let d = diag(&bs, &ws);
+    assert!(d.blocks.len() > 9_000);
+    let t = std::time::Instant::now();
+    let at = arrange(&d, &req(Layout::Flow)).unwrap();
+    let s = t.elapsed().as_secs_f64();
+    println!("Flow: {s:.3} s");
+    assert_eq!(at.len(), d.blocks.len());
+    assert!(s < 2.0, "Flow took {s} s");
 }
 
 #[test]
