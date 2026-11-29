@@ -19,3 +19,6 @@ target-mut/
 
 # Buildroot RTU image output
 image/out/
+studio/web/node_modules/
+studio/web/test-results/
+studio/web/playwright-report/

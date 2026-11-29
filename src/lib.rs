@@ -4,6 +4,7 @@
 #![deny(unsafe_code)] // allowed only in `sys`, `simulink::ipc` and `helics::ffi`
 
 pub mod bennu;
+pub mod bundle;
 pub mod datagram;
 pub mod diff;
 pub mod doctor;
@@ -24,6 +25,8 @@ pub mod pull;
 pub mod pypower;
 pub mod scpi;
 pub mod simulink;
+#[cfg(feature = "studio")]
+pub mod studio;
 pub mod sys;
 pub mod top;
 pub mod trace;

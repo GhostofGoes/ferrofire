@@ -231,7 +231,7 @@ fn check_rejects_bad_invocations() {
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("/nonexistent.yaml"));
     let bad = std::env::temp_dir().join(format!("ff-bad-{}.yaml", std::process::id()));
-    std::fs::write(&bad, "version: 2\ndt: 0.1\n").unwrap();
+    std::fs::write(&bad, "version: 3\ndt: 0.1\n").unwrap();
     let o = ff(&["check", bad.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("unsupported version"));

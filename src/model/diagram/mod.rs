@@ -1,0 +1,991 @@
+//! Version 2 model files: a block diagram (blocks, ports, wires) that is validated here and lowered onto the v1
+//! `Doc`, so the unchanged `Model::compile` runs it. Errors name blocks by id and ports as `block.port`.
+
+use super::{comp, Doc, Ordered, Syms};
+use crate::hint::did_you_mean;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+mod fluid;
+mod freq;
+pub mod import;
+pub mod layout;
+mod power;
+mod signal;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagram {
+    pub version: u32,
+    pub dt: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substeps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "ordered")]
+    pub params: Vec<(String, f64)>,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+    #[serde(default)]
+    pub wires: Vec<Wire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Block {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Param>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Param {
+    Num(f64),
+    Text(String),
+    List(Vec<f64>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wire {
+    pub from: String,
+    pub to: String,
+}
+
+/// A mapping that keeps file order, as `Vec<(String, f64)>`.
+mod ordered {
+    use super::Ordered;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[(String, f64)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(v.iter().map(|(k, x)| (k, x)))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, f64)>, D::Error> {
+        Ok(Ordered::<f64>::deserialize(d)?.0)
+    }
+}
+
+pub fn parse(yaml: &str) -> Result<Diagram, String> {
+    let d: Diagram = serde_saphyr::from_str(yaml).map_err(|e| format!("model: {e}"))?;
+    match d.version {
+        2 => Ok(d),
+        v => Err(format!("model: unsupported version {v}")),
+    }
+}
+
+pub fn to_yaml(d: &Diagram) -> String {
+    serde_saphyr::to_string(d).expect("a diagram always serializes")
+}
+
+/// The `version` of a model file, read without the v1 schema (which refuses unknown fields).
+pub(super) fn sniff_version(yaml: &str) -> Result<u32, String> {
+    #[derive(Deserialize)]
+    struct V {
+        version: u32,
+    }
+    serde_saphyr::from_str::<V>(yaml)
+        .map(|v| v.version)
+        .map_err(|e| format!("model: {e}"))
+}
+
+// ---- block registry ------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub enum Dir {
+    In,
+    Out,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub enum PortKind {
+    Signal,
+    Electrical,
+    Fluid,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Port {
+    pub name: &'static str,
+    pub dir: Dir,
+    pub kind: PortKind,
+    /// An input that may be left unwired (an integrator's `reset`).
+    pub optional: bool,
+}
+
+/// What a parameter holds. `Num`: a number or an expression over the top-level `params`; `Const`: a literal
+/// number; `Text`: a string; `Expr`: a string compiled as an expression over `params` and the block's inputs;
+/// `List`: a list of numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub enum ParamKind {
+    Num,
+    Const,
+    Text,
+    Expr,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ParamSpec {
+    pub name: &'static str,
+    pub required: bool,
+    pub kind: ParamKind,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BlockType {
+    pub name: &'static str,
+    /// Where the palette files it: `signal`, `control`, `power`, `frequency` or `water`.
+    pub group: &'static str,
+    /// One sentence on what the block does.
+    pub doc: &'static str,
+    /// Variadic blocks (`sum`, `product`, `expression`) list `in1` here and get `in1..inN` per block.
+    pub ports: &'static [Port],
+    pub params: &'static [ParamSpec],
+    /// A drawing hint for the editor: `bar` draws the block as a bar (a bus) instead of a box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<&'static str>,
+}
+
+const fn port(name: &'static str, dir: Dir) -> Port {
+    Port {
+        name,
+        dir,
+        kind: PortKind::Signal,
+        optional: false,
+    }
+}
+const fn spec(name: &'static str, required: bool, kind: ParamKind) -> ParamSpec {
+    ParamSpec {
+        name,
+        required,
+        kind,
+    }
+}
+
+const fn terminal(kind: PortKind, name: &'static str) -> Port {
+    Port {
+        kind,
+        ..port(name, Dir::Terminal)
+    }
+}
+const fn term(name: &'static str) -> Port {
+    terminal(PortKind::Electrical, name)
+}
+const fn fluid(name: &'static str) -> Port {
+    terminal(PortKind::Fluid, name)
+}
+const fn out(name: &'static str) -> Port {
+    port(name, Dir::Out)
+}
+const fn opt_in(name: &'static str) -> Port {
+    Port {
+        optional: true,
+        ..port(name, Dir::In)
+    }
+}
+const T: Port = term("t");
+const fn req_const(name: &'static str) -> ParamSpec {
+    spec(name, true, ParamKind::Const)
+}
+const fn opt_const(name: &'static str) -> ParamSpec {
+    spec(name, false, ParamKind::Const)
+}
+
+const IN: Port = port("in", Dir::In);
+const IN1: Port = port("in1", Dir::In);
+const IN2: Port = port("in2", Dir::In);
+const RESET: Port = Port {
+    optional: true,
+    ..port("reset", Dir::In)
+};
+const OUT: Port = port("out", Dir::Out);
+const TAG: ParamSpec = spec("tag", true, ParamKind::Text);
+const KIND: ParamSpec = spec("kind", false, ParamKind::Text);
+const N: ParamSpec = spec("n", true, ParamKind::Const);
+
+const fn req_num(name: &'static str) -> ParamSpec {
+    spec(name, true, ParamKind::Num)
+}
+const fn opt_num(name: &'static str) -> ParamSpec {
+    spec(name, false, ParamKind::Num)
+}
+const fn block(
+    name: &'static str,
+    group: &'static str,
+    doc: &'static str,
+    ports: &'static [Port],
+    params: &'static [ParamSpec],
+) -> BlockType {
+    BlockType {
+        name,
+        group,
+        doc,
+        ports,
+        params,
+        shape: None,
+    }
+}
+
+static REGISTRY: [BlockType; 39] = [
+    BlockType {
+        name: "constant",
+        group: "signal",
+        doc: "A fixed value, a number or an expression over the diagram parameters.",
+        ports: &[OUT],
+        params: &[spec("value", true, ParamKind::Num)],
+        shape: None,
+    },
+    BlockType {
+        name: "input",
+        group: "signal",
+        doc: "A tag the outside world can write, with an optional default and limits.",
+        ports: &[OUT],
+        params: &[
+            TAG,
+            KIND,
+            spec("default", false, ParamKind::Const),
+            spec("min", false, ParamKind::Const),
+            spec("max", false, ParamKind::Const),
+        ],
+        shape: None,
+    },
+    BlockType {
+        name: "output",
+        group: "signal",
+        doc: "Publishes its input as a tag that can be read.",
+        ports: &[IN],
+        params: &[TAG, KIND],
+        shape: None,
+    },
+    BlockType {
+        name: "gain",
+        group: "signal",
+        doc: "Multiplies its input by a constant.",
+        ports: &[IN, OUT],
+        params: &[spec("gain", true, ParamKind::Num)],
+        shape: None,
+    },
+    BlockType {
+        name: "sum",
+        group: "signal",
+        doc: "Adds or subtracts any number of inputs, one sign per input.",
+        ports: &[IN1, OUT],
+        params: &[spec("signs", true, ParamKind::Text)],
+        shape: None,
+    },
+    BlockType {
+        name: "product",
+        group: "signal",
+        doc: "Multiplies any number of inputs together.",
+        ports: &[IN1, OUT],
+        params: &[N],
+        shape: None,
+    },
+    BlockType {
+        name: "expression",
+        group: "signal",
+        doc: "Computes an expression over its inputs and the diagram parameters.",
+        ports: &[IN1, OUT],
+        params: &[spec("expr", true, ParamKind::Expr), N],
+        shape: None,
+    },
+    block(
+        "saturation",
+        "signal",
+        "Clamps its input between a minimum and a maximum.",
+        &[IN, OUT],
+        &[req_num("min"), req_num("max")],
+    ),
+    block(
+        "deadband",
+        "signal",
+        "Outputs zero while the input is within a band around zero.",
+        &[IN, OUT],
+        &[req_num("width")],
+    ),
+    block(
+        "rate_limiter",
+        "signal",
+        "Limits how fast its output may rise and fall.",
+        &[IN, OUT],
+        &[req_num("rise"), req_num("fall")],
+    ),
+    block(
+        "integrator",
+        "control",
+        "Integrates its input over time, with optional limits and a reset.",
+        &[IN, RESET, OUT],
+        &[
+            req_num("k"),
+            opt_num("init"),
+            spec("min", false, ParamKind::Const),
+            spec("max", false, ParamKind::Const),
+            opt_num("reset_value"),
+        ],
+    ),
+    block(
+        "lag",
+        "control",
+        "A first-order lag with a gain and a time constant.",
+        &[IN, OUT],
+        &[req_num("k"), req_num("t")],
+    ),
+    block(
+        "lead_lag",
+        "control",
+        "A lead-lag filter with two time constants.",
+        &[IN, OUT],
+        &[req_num("t1"), req_num("t2")],
+    ),
+    block(
+        "pid",
+        "control",
+        "A PID controller with a filtered derivative and output limits.",
+        &[IN, OUT],
+        &[
+            req_num("kp"),
+            req_num("ki"),
+            req_num("kd"),
+            req_num("tf"),
+            req_num("min"),
+            req_num("max"),
+        ],
+    ),
+    block(
+        "switch",
+        "signal",
+        "Passes the first input when the condition is true, otherwise the second.",
+        &[port("cond", Dir::In), IN1, IN2, OUT],
+        &[],
+    ),
+    block(
+        "compare",
+        "signal",
+        "Compares two inputs and outputs true or false.",
+        &[IN1, IN2, OUT],
+        &[spec("op", true, ParamKind::Text)],
+    ),
+    block(
+        "and",
+        "signal",
+        "True when every input is true.",
+        &[IN1, OUT],
+        &[N],
+    ),
+    block(
+        "or",
+        "signal",
+        "True when any input is true.",
+        &[IN1, OUT],
+        &[N],
+    ),
+    block(
+        "not",
+        "signal",
+        "Inverts a true or false input.",
+        &[IN, OUT],
+        &[],
+    ),
+    block(
+        "lookup1d",
+        "signal",
+        "Interpolates a table of x and y points at the input.",
+        &[IN, OUT],
+        &[
+            spec("x", true, ParamKind::List),
+            spec("y", true, ParamKind::List),
+        ],
+    ),
+    block(
+        "unit_delay",
+        "signal",
+        "Delays its input by one step.",
+        &[IN, OUT],
+        &[opt_num("init")],
+    ),
+    block(
+        "zoh",
+        "signal",
+        "Holds its input, sampling it once per period.",
+        &[IN, OUT],
+        &[req_num("period"), opt_num("init")],
+    ),
+    BlockType {
+        shape: Some("bar"),
+        ..block(
+            "bus",
+            "power",
+            "A bus of the power network, with a voltage and an angle.",
+            &[T, out("voltage"), out("angle")],
+            &[
+                req_const("number"),
+                spec("type", true, ParamKind::Text),
+                opt_const("base_kv"),
+                opt_const("vm"),
+                opt_const("va"),
+                opt_const("vmax"),
+                opt_const("vmin"),
+            ],
+        )
+    },
+    block(
+        "line",
+        "power",
+        "A transmission line between two buses.",
+        &LINE_PORTS,
+        &LINE_PARAMS,
+    ),
+    block(
+        "transformer",
+        "power",
+        "A transformer between two buses, with an optional tap and phase shift.",
+        &LINE_PORTS,
+        &XFMR_PARAMS,
+    ),
+    block(
+        "breaker",
+        "power",
+        "Opens or closes a line or transformer from a true or false signal.",
+        &[opt_in("closed"), out("closed")],
+        &[spec("on", true, ParamKind::Text)],
+    ),
+    block(
+        "generator",
+        "power",
+        "A generator on a bus, with an output set point and its power.",
+        &[T, opt_in("p_set"), out("p"), out("q"), out("online")],
+        &[
+            opt_const("pg"),
+            opt_const("qg"),
+            opt_const("vg"),
+            opt_const("pmin"),
+            opt_const("pmax"),
+            opt_const("qmin"),
+            opt_const("qmax"),
+            opt_const("h_s"),
+        ],
+    ),
+    block(
+        "load",
+        "power",
+        "A load on a bus, with real and reactive power.",
+        &[T, opt_in("p"), opt_in("q"), out("p"), out("q")],
+        &[opt_const("p_mw"), opt_const("q_mvar")],
+    ),
+    block(
+        "system_frequency",
+        "frequency",
+        "The system frequency, driven by the generation and load imbalance.",
+        &[out("dw"), out("hz"), out("df_hz"), out("h")],
+        &[opt_const("f0"), opt_const("base_mva"), opt_const("d")],
+    ),
+    block(
+        "governor",
+        "frequency",
+        "A generator governor that responds to a frequency deviation.",
+        &[
+            port("dw", Dir::In),
+            port("p_set", Dir::In),
+            opt_in("agc"),
+            out("pm"),
+        ],
+        &[
+            opt_num("r"),
+            opt_num("tg"),
+            req_num("rating_mw"),
+            req_const("p_min"),
+            req_const("p_max"),
+            opt_num("participation"),
+        ],
+    ),
+    block(
+        "agc",
+        "frequency",
+        "Automatic generation control that corrects the frequency deviation over time.",
+        &[port("df_hz", Dir::In), out("z")],
+        &[
+            opt_num("ki"),
+            req_num("bias_mw_per_hz"),
+            req_const("limit_mw"),
+        ],
+    ),
+    block(
+        "tank",
+        "water",
+        "A water tank or pool whose level rises with the flows into it and falls with the flows out.",
+        &[
+            fluid("w"),
+            opt_in("inflow"),
+            out("level"),
+            out("head"),
+            out("full"),
+        ],
+        &[
+            req_const("area"),
+            req_const("depth"),
+            req_const("init"),
+            opt_const("elev"),
+        ],
+    ),
+    block(
+        "reservoir",
+        "water",
+        "A water body of fixed head that never changes, however much flows in or out.",
+        &[fluid("w"), opt_in("head"), out("head")],
+        &[opt_const("head")],
+    ),
+    block(
+        "valve",
+        "water",
+        "A motorised valve between two tanks; it strokes toward its command while powered.",
+        &[
+            fluid("a"),
+            fluid("b"),
+            port("cmd", Dir::In),
+            opt_in("powered"),
+            out("position"),
+            out("flow"),
+        ],
+        &[req_const("cv"), opt_const("stroke_s"), opt_const("init")],
+    ),
+    block(
+        "spillway_gate",
+        "water",
+        "A motorised gate in a dam that lets water pass downstream, one way, in proportion to its opening.",
+        &[
+            fluid("a"),
+            fluid("b"),
+            port("cmd", Dir::In),
+            opt_in("powered"),
+            out("opening"),
+            out("flow"),
+        ],
+        &[
+            req_const("width"),
+            req_const("max_open"),
+            req_const("crest"),
+            opt_const("cd"),
+            opt_const("stroke_s"),
+            opt_const("init"),
+        ],
+    ),
+    block(
+        "weir",
+        "water",
+        "A fixed crest that overflows downstream whenever the water behind it stands above the crest.",
+        &[
+            fluid("a"),
+            fluid("b"),
+            out("flow"),
+            out("overtopping"),
+        ],
+        &[req_const("length"), req_const("crest"), opt_const("cw")],
+    ),
+    block(
+        "turbine",
+        "water",
+        "A hydro turbine passing water downstream under a gate command and turning the head into power.",
+        &[
+            fluid("a"),
+            fluid("b"),
+            port("gate", Dir::In),
+            out("flow"),
+            out("p_mw"),
+            out("head"),
+        ],
+        &[req_const("q_max"), req_const("h_rated"), opt_const("eta")],
+    ),
+    block(
+        "miter_gate",
+        "water",
+        "A lock gate that opens or closes on a binary command, and refuses to open against a large head difference.",
+        &[
+            fluid("a"),
+            fluid("b"),
+            port("cmd", Dir::In),
+            opt_in("powered"),
+            out("position"),
+            out("open"),
+            out("closed"),
+            out("blocked"),
+            out("flow"),
+        ],
+        &[
+            req_const("cv_open"),
+            opt_const("stroke_s"),
+            opt_const("max_head"),
+            opt_const("init"),
+        ],
+    ),
+    block(
+        "vessel",
+        "water",
+        "A vessel that runs back and forth along a waterway, held at each barrier until its gate is open.",
+        &[
+            port("open1", Dir::In),
+            opt_in("go"),
+            out("x"),
+            out("dir"),
+        ],
+        &[
+            req_const("n"),
+            spec("at", true, ParamKind::List),
+            req_const("length"),
+            req_const("speed"),
+            opt_const("x0"),
+            opt_const("dir0"),
+        ],
+    ),
+];
+
+const LINE_PORTS: [Port; 5] = [
+    term("a"),
+    term("b"),
+    out("p_from"),
+    out("q_from"),
+    out("active"),
+];
+const LINE_PARAMS: [ParamSpec; 4] = [
+    req_const("r"),
+    req_const("x"),
+    opt_const("b"),
+    opt_const("rate"),
+];
+const XFMR_PARAMS: [ParamSpec; 5] = [
+    req_const("r"),
+    req_const("x"),
+    opt_const("tap"),
+    opt_const("shift"),
+    opt_const("rate"),
+];
+
+pub fn registry() -> &'static [BlockType] {
+    &REGISTRY
+}
+
+// ---- validation ------------------------------------------------------------------------------------------------
+
+pub fn is_id(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|c| c.is_ascii_lowercase())
+        && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn find_type(b: &Block) -> Result<&'static BlockType, String> {
+    let reg = registry();
+    (reg.iter().find(|t| t.name == b.ty)).ok_or_else(|| {
+        let hint = did_you_mean(&b.ty, reg.iter().map(|t| t.name));
+        format!("block {}: unknown type `{}`{hint}", b.id, b.ty)
+    })
+}
+
+/// The ports a block has: the registry's, with `in1` of a variadic block expanded to `in1..inN` and a vessel's
+/// `open1` to `open1..openN`.
+fn ports_of(b: &Block, t: &BlockType) -> Vec<(String, Port)> {
+    let mut v = vec![];
+    for p in t.ports {
+        match p.name {
+            "in1" if signal::variadic(t.name) => {
+                v.extend((1..=signal::arity(b)).map(|i| (format!("in{i}"), *p)))
+            }
+            "open1" => v.extend((1..=fluid::arity(b)).map(|i| (format!("open{i}"), *p))),
+            n => v.push((n.to_string(), *p)),
+        }
+    }
+    v
+}
+
+/// The ports of block `b` (variadic inputs expanded), or why its type is unknown.
+pub fn block_ports(b: &Block) -> Result<Vec<(String, Port)>, String> {
+    Ok(ports_of(b, find_type(b)?))
+}
+
+fn check_ids(d: &Diagram) -> Result<(), String> {
+    let mut seen = vec![];
+    for b in &d.blocks {
+        if !is_id(&b.id) {
+            return Err(format!("block `{}`: id must match [a-z][a-z0-9_]*", b.id));
+        }
+        if seen.contains(&b.id.as_str()) {
+            return Err(format!("block {}: duplicate id", b.id));
+        }
+        seen.push(&b.id);
+    }
+    Ok(())
+}
+
+/// Compile `src` as an expression over `names` (their values are never used).
+fn check_expr(src: &str, names: &[String]) -> Result<(), String> {
+    let mut syms = Syms::default();
+    for n in names {
+        // a repeated name is a top-level param shadowed by an input name: the first slot is as good as any
+        syms.add(n, "").ok();
+    }
+    comp(&syms, src, "expression").map(drop)
+}
+
+fn expects(k: ParamKind) -> &'static str {
+    match k {
+        ParamKind::Num => "a number or an expression",
+        ParamKind::Const => "a number",
+        ParamKind::List => "a list of numbers",
+        ParamKind::Text | ParamKind::Expr => "text",
+    }
+}
+
+fn check_param(b: &Block, s: &ParamSpec, p: &Param, names: &[String]) -> Result<(), String> {
+    let expr = |t: &str, names: &[String]| {
+        check_expr(t, names).map_err(|e| format!("block {}: param `{}`: {e}", b.id, s.name))
+    };
+    match (s.kind, p) {
+        (ParamKind::Num | ParamKind::Const, Param::Num(_))
+        | (ParamKind::List, Param::List(_))
+        | (ParamKind::Text, Param::Text(_)) => Ok(()),
+        (ParamKind::Num, Param::Text(t)) => expr(t, names),
+        (ParamKind::Expr, Param::Text(t)) => {
+            let ins = (1..=signal::arity(b)).map(|i| format!("in{i}"));
+            expr(t, &names.iter().cloned().chain(ins).collect::<Vec<_>>())
+        }
+        (k, _) => Err(format!(
+            "block {}: param `{}` must be {}",
+            b.id,
+            s.name,
+            expects(k)
+        )),
+    }
+}
+
+fn check_params(b: &Block, t: &BlockType, names: &[String]) -> Result<(), String> {
+    let known = t.params.iter().map(|s| s.name);
+    if let Some(k) = b
+        .params
+        .keys()
+        .find(|k| !known.clone().any(|n| n == k.as_str()))
+    {
+        let hint = did_you_mean(k, known);
+        return Err(format!("block {}: unknown param `{k}`{hint}", b.id));
+    }
+    for s in t.params {
+        match b.params.get(s.name) {
+            Some(p) => check_param(b, s, p, names)?,
+            None if s.required => {
+                return Err(format!(
+                    "block {}: missing required param `{}`",
+                    b.id, s.name
+                ))
+            }
+            None => {}
+        }
+    }
+    check_kind(b)
+}
+
+/// The checks of the module that lowers `b`.
+fn check_kind(b: &Block) -> Result<(), String> {
+    match b.ty.as_str() {
+        t if power::is_power(t) => power::check(b),
+        t if freq::is_freq(t) => freq::check(b),
+        t if fluid::is_fluid(t) => fluid::check(b),
+        _ => signal::check(b),
+    }
+}
+
+/// A wire end `block.port` resolved to the block's port.
+/// `source`: the wire's `from` end, which prefers an output port when a block has an input of the same name.
+fn end<'a>(
+    d: &'a Diagram,
+    w: &Wire,
+    s: &str,
+    source: bool,
+) -> Result<(&'a Block, String, Port), String> {
+    let err = |m: String| Err(format!("wire {} -> {}: {m}", w.from, w.to));
+    let Some((id, pn)) = s.split_once('.') else {
+        return err(format!("`{s}` is not block.port"));
+    };
+    let Some(b) = d.blocks.iter().find(|b| b.id == id) else {
+        return err(format!("no block `{id}`"));
+    };
+    let ports = ports_of(b, find_type(b)?);
+    let named = |n: &String| n == pn;
+    let fits = |p: &Port| p.dir == Dir::Terminal || (p.dir == Dir::Out) == source;
+    let hit = ports.iter().find(|(n, p)| named(n) && fits(p));
+    match hit.or_else(|| ports.iter().find(|(n, _)| named(n))) {
+        Some((n, p)) => Ok((b, n.clone(), *p)),
+        None => err(format!("block {id} has no port `{pn}`")),
+    }
+}
+
+/// Why a wire with a terminal at an end is refused, or `None` for two terminals of one kind.
+pub(crate) fn terminal_clash(from: Port, to: Port) -> Option<String> {
+    let name = |k| match k {
+        PortKind::Fluid => "a fluid",
+        _ => "an electrical",
+    };
+    match (from.dir, to.dir) {
+        (Dir::Terminal, Dir::Terminal) if from.kind == to.kind => None,
+        (Dir::Terminal, Dir::Terminal) => {
+            Some("a fluid terminal cannot be wired to an electrical terminal".into())
+        }
+        _ => {
+            let t = if from.dir == Dir::Terminal { from } else { to };
+            Some(format!(
+                "{} terminal cannot be wired to a signal port",
+                name(t.kind)
+            ))
+        }
+    }
+}
+
+/// A signal wire checked: the input port it drives and (the output port's wire name, its v1 symbol); `None` for an
+/// electrical wire, which `power` checks.
+type Driver = (String, (String, String));
+fn check_wire(d: &Diagram, w: &Wire) -> Result<Option<Driver>, String> {
+    let err = |m: String| Err(format!("wire {} -> {}: {m}", w.from, w.to));
+    let (fb, fname, from) = end(d, w, &w.from, true)?;
+    let (_, _, to) = end(d, w, &w.to, false)?;
+    match (from.dir, to.dir) {
+        (Dir::Terminal, _) | (_, Dir::Terminal) => match terminal_clash(from, to) {
+            Some(m) => err(m),
+            None => Ok(None),
+        },
+        (Dir::Out, Dir::In) => Ok(Some((w.to.clone(), (w.from.clone(), out_sym(fb, &fname))))),
+        (Dir::Out, _) => err(format!("{} is not an input port", w.to)),
+        _ => err(format!("{} is not an output port", w.from)),
+    }
+}
+
+/// Input port `block.port` -> its driver; every signal input must have exactly one wire.
+fn drivers(d: &Diagram) -> Result<Drivers, String> {
+    let mut drv = HashMap::new();
+    for w in &d.wires {
+        let Some((to, from)) = check_wire(d, w)? else {
+            continue;
+        };
+        if let Some((old, _)) = drv.insert(to, from) {
+            return Err(format!(
+                "wire {} -> {}: input {} is already driven by {old}",
+                w.from, w.to, w.to
+            ));
+        }
+    }
+    for b in &d.blocks {
+        let wired = |n: &String| drv.contains_key(&format!("{}.{n}", b.id));
+        let loose = (ports_of(b, find_type(b)?).into_iter())
+            .find(|(n, p)| p.dir == Dir::In && !p.optional && !wired(n));
+        if let Some((n, _)) = loose {
+            return Err(format!("block {}: input `{n}` is not connected", b.id));
+        }
+    }
+    Ok(drv)
+}
+
+/// Input port `block.port` -> (output wire name, v1 symbol).
+type Drivers = HashMap<String, (String, String)>;
+
+// ---- lowering --------------------------------------------------------------------------------------------------
+
+/// A parameter as expression text (a number is parenthesised so a minus sign binds).
+fn num_text(b: &Block, k: &str) -> String {
+    match b.params.get(k) {
+        Some(Param::Num(x)) => format!("({x:?})"),
+        Some(Param::Text(s)) => format!("({s})"),
+        _ => unreachable!("validated: `{k}` is a required number or expression"),
+    }
+}
+fn text<'a>(b: &'a Block, k: &str) -> Option<&'a str> {
+    match b.params.get(k) {
+        Some(Param::Text(s)) => Some(s),
+        _ => None,
+    }
+}
+fn num(b: &Block, k: &str) -> Option<f64> {
+    match b.params.get(k) {
+        Some(Param::Num(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+/// The v1 symbol of output port `port` of block `b`: an Input block is its tag, anything else `id.port`.
+fn out_sym(b: &Block, port: &str) -> String {
+    match (b.ty.as_str(), text(b, "tag")) {
+        ("input", Some(tag)) => tag.to_string(),
+        _ => format!("{}.{port}", b.id),
+    }
+}
+
+/// The lowered doc with no blocks yet: header, params.
+fn empty_doc(d: &Diagram) -> Doc {
+    Doc {
+        version: 1,
+        dt: d.dt,
+        substeps: d.substeps.unwrap_or(1),
+        publish_rate: None,
+        publish_slices: vec![],
+        params: Ordered(d.params.clone()),
+        inputs: Ordered::default(),
+        states: Ordered::default(),
+        bodies: Ordered::default(),
+        outputs: Ordered::default(),
+        power: None,
+        publish_order: None,
+        helics: None,
+        resets: vec![],
+        seeds: vec![],
+        driven: vec![],
+    }
+}
+
+/// The symbols wired to the input ports of `b`, in port order (an unwired optional port is skipped).
+fn inputs(b: &Block, drv: &HashMap<String, (String, String)>) -> Result<Vec<String>, String> {
+    let ports = ports_of(b, find_type(b)?);
+    let wired = (ports.iter()).filter(|(_, p)| p.dir == Dir::In);
+    Ok(wired
+        .filter_map(|(n, _)| drv.get(&format!("{}.{n}", b.id)).map(|d| d.1.clone()))
+        .collect())
+}
+
+/// Every block id, type and parameter checked.
+fn check_blocks(d: &Diagram) -> Result<(), String> {
+    check_ids(d)?;
+    let names: Vec<String> = d.params.iter().map(|p| p.0.clone()).collect();
+    d.blocks
+        .iter()
+        .try_for_each(|b| check_params(b, find_type(b)?, &names))
+}
+
+/// Blocks `signal::lower` handles: every one that no other module lowers.
+fn is_signal(ty: &str) -> bool {
+    !(power::is_power(ty) || freq::is_freq(ty) || fluid::is_fluid(ty))
+}
+
+pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
+    check_blocks(d)?;
+    let drv = drivers(d)?;
+    let mut doc = empty_doc(d);
+    for b in d.blocks.iter().filter(|b| is_signal(&b.ty)) {
+        signal::lower(b, &inputs(b, &drv)?, &mut doc);
+    }
+    let outs = (d.blocks.iter().filter(|b| b.ty == "output")).filter_map(|b| text(b, "tag"));
+    let mut order = publish_order(d, outs.map(String::from).collect())?;
+    order.extend(power::lower(d, &drv, &mut doc)?);
+    freq::lower(d, &drv, &mut doc)?;
+    fluid::lower(d, &drv, &mut doc)?;
+    doc.publish_order = Some(order);
+    Ok(doc)
+}
+
+/// `publish` (each entry must be an Output block's tag) or, absent, every Output tag in block order.
+fn publish_order(d: &Diagram, tags: Vec<String>) -> Result<Vec<String>, String> {
+    let Some(p) = &d.publish else { return Ok(tags) };
+    match p.iter().find(|t| !tags.contains(t)) {
+        Some(bad) => Err(format!(
+            "publish: `{bad}` is not the tag of an output block"
+        )),
+        None => Ok(p.clone()),
+    }
+}

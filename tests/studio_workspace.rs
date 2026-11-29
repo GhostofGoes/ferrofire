@@ -1,0 +1,538 @@
+use ferrofire::model::diagram::{parse, Param};
+use ferrofire::studio::workspace::{EventKind, Op, Workspace, WsError};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+fn dir(t: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ff-studio-{}-{t}", std::process::id()));
+    fs::remove_dir_all(&d).ok();
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn add(id: &str, ty: &str, params: &[(&str, Param)]) -> Op {
+    Op::AddBlock {
+        id: id.into(),
+        ty: ty.into(),
+        params: params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+        at: None,
+    }
+}
+
+fn wire(a: &str, b: &str) -> Op {
+    Op::Connect {
+        from: a.into(),
+        to: b.into(),
+    }
+}
+
+fn ws_with_a(t: &str) -> Workspace {
+    let mut ws = Workspace::open(&dir(t)).unwrap();
+    ws.create("a", None).unwrap();
+    ws
+}
+
+fn const_out() -> Vec<Op> {
+    vec![
+        add("c", "constant", &[("value", Param::Num(1.0))]),
+        add("o", "output", &[]),
+        wire("c.out", "o.in"),
+    ]
+}
+
+/// Rewrite `a.yaml` by hand with an mtime that differs from anything the workspace wrote.
+fn hand_write(ws: &Workspace, text: &str) {
+    let p = ws.dir().join("a.yaml");
+    fs::write(&p, text).unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(100))
+        .unwrap();
+}
+
+#[test]
+fn create_edit_autosaves() {
+    let mut ws = ws_with_a("autosave");
+    assert_eq!(ws.edit("a", None, &const_out()).unwrap().rev, 2);
+    let ops = [add("k", "constant", &[("value", Param::Num(2.0))])];
+    assert_eq!(ws.edit("a", None, &ops).unwrap().rev, 3);
+    let (d, rev) = ws.get("a").unwrap();
+    assert_eq!((rev, d.blocks.len(), d.wires.len()), (3, 3, 1));
+    let on_disk = parse(&fs::read_to_string(ws.dir().join("a.yaml")).unwrap()).unwrap();
+    assert_eq!(on_disk, d);
+    assert!(!ws.dir().join("a.yaml.tmp").exists());
+    let s = ws.list();
+    assert_eq!((s[0].name.as_str(), s[0].rev, s[0].blocks), ("a", 3, 3));
+}
+
+#[test]
+fn create_twice_and_missing() {
+    let mut ws = ws_with_a("create");
+    assert_eq!(ws.create("a", None), Err(WsError::Exists("a".into())));
+    assert_eq!(ws.get("zz"), Err(WsError::NotFound("zz".into())));
+    assert!(ws.edit("zz", None, &[]).is_err());
+    let mut d = ws.get("a").unwrap().0;
+    d.version = 1;
+    assert!(matches!(ws.create("b", Some(d)), Err(WsError::Invalid(_))));
+    ws.delete("a").unwrap();
+    assert!(!ws.dir().join("a.yaml").exists());
+    assert_eq!(ws.get("a"), Err(WsError::NotFound("a".into())));
+}
+
+#[test]
+fn edit_is_atomic() {
+    let mut ws = ws_with_a("atomic");
+    let before = fs::read_to_string(ws.dir().join("a.yaml")).unwrap();
+    let mut rx = ws.subscribe();
+    let ops = [add("ok", "output", &[]), wire("ok.in", "nobody.in")];
+    assert!(matches!(ws.edit("a", None, &ops), Err(WsError::Invalid(_))));
+    assert_eq!(ws.get("a").unwrap().1, 1);
+    assert!(ws.get("a").unwrap().0.blocks.is_empty());
+    assert_eq!(fs::read_to_string(ws.dir().join("a.yaml")).unwrap(), before);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn remove_block_drops_its_wires() {
+    let mut ws = ws_with_a("remove");
+    ws.edit("a", None, &const_out()).unwrap();
+    ws.edit("a", None, &[Op::RemoveBlock { id: "c".into() }])
+        .unwrap();
+    let d = ws.get("a").unwrap().0;
+    assert_eq!(d.blocks.len(), 1);
+    assert!(d.wires.is_empty());
+    assert!(ws
+        .edit("a", None, &[Op::RemoveBlock { id: "c".into() }])
+        .is_err());
+}
+
+#[test]
+fn set_params_null_removes() {
+    let mut ws = ws_with_a("params");
+    ws.edit("a", None, &const_out()).unwrap();
+    let set: Vec<Op> = serde_json::from_str(
+        r#"[{"op":"set_params","id":"c","params":{"value":3.5,"extra":"x"}}]"#,
+    )
+    .unwrap();
+    ws.edit("a", None, &set).unwrap();
+    assert_eq!(ws.get("a").unwrap().0.blocks[0].params.len(), 2);
+    let unset: Vec<Op> =
+        serde_json::from_str(r#"[{"op":"set_params","id":"c","params":{"extra":null}}]"#).unwrap();
+    ws.edit("a", None, &unset).unwrap();
+    let p = &ws.get("a").unwrap().0.blocks[0].params;
+    assert_eq!(p.get("value"), Some(&Param::Num(3.5)));
+    assert_eq!(p.len(), 1);
+}
+
+#[test]
+fn ops_deserialize_from_json() {
+    let j = r#"[{"op":"add_block","id":"g","type":"gain","params":{"k":2},"at":[1,2]},
+        {"op":"move","id":"g","at":[3,4]},
+        {"op":"set_model","dt":0.1,"substeps":2,"params":[["x",1.5]],"publish":["g"]},
+        {"op":"disconnect","from":"a.out","to":"b.in"}]"#;
+    let ops: Vec<Op> = serde_json::from_str(j).unwrap();
+    assert_eq!(ops.len(), 4);
+    let mut ws = ws_with_a("json");
+    ws.edit("a", None, &ops[..3]).unwrap();
+    let d = ws.get("a").unwrap().0;
+    assert_eq!(d.blocks[0].at, Some([3.0, 4.0]));
+    assert_eq!(
+        (d.dt, d.substeps, d.params, d.publish),
+        (
+            0.1,
+            Some(2),
+            vec![("x".to_string(), 1.5)],
+            Some(vec!["g".to_string()])
+        )
+    );
+}
+
+#[test]
+fn structure_is_checked() {
+    let mut ws = ws_with_a("structure");
+    ws.edit("a", None, &const_out()).unwrap();
+    let rev = ws.get("a").unwrap().1;
+    let no = |ws: &mut Workspace, ops: &[Op]| {
+        assert!(
+            matches!(ws.edit("a", None, ops), Err(WsError::Invalid(_))),
+            "{ops:?}"
+        )
+    };
+    no(&mut ws, &[add("c", "constant", &[])]); // duplicate id
+    no(&mut ws, &[add("Bad", "constant", &[])]); // id pattern
+    no(&mut ws, &[add("z", "nonesuch", &[])]); // unknown type
+    no(
+        &mut ws,
+        &[Op::AddBlock {
+            id: "z".into(),
+            ty: "constant".into(),
+            params: BTreeMap::new(),
+            at: Some([f64::NAN, 0.0]),
+        }],
+    );
+    no(
+        &mut ws,
+        &[
+            add("p", "output", &[]),
+            wire("c.out", "p.in"),
+            wire("c.out", "o.in"),
+        ],
+    ); // o.in already driven
+    no(&mut ws, &[wire("o.in", "c.out")]); // wrong direction
+    no(&mut ws, &[wire("c.out", "o.nope")]); // no such port
+    no(&mut ws, &[wire("c", "o.in")]); // not block.port
+    no(
+        &mut ws,
+        &[Op::Disconnect {
+            from: "c.out".into(),
+            to: "nobody.in".into(),
+        }],
+    );
+    no(
+        &mut ws,
+        &[Op::Move {
+            id: "c".into(),
+            at: [f64::INFINITY, 0.0],
+        }],
+    );
+    no(
+        &mut ws,
+        &[Op::Move {
+            id: "nobody".into(),
+            at: [0.0, 0.0],
+        }],
+    );
+    no(
+        &mut ws,
+        &[Op::SetParams {
+            id: "nobody".into(),
+            params: BTreeMap::new(),
+        }],
+    );
+    for dt in [0.0, -1.0, f64::NAN] {
+        no(
+            &mut ws,
+            &[Op::SetModel {
+                dt: Some(dt),
+                substeps: None,
+                params: None,
+                publish: None,
+            }],
+        );
+    }
+    assert_eq!(ws.get("a").unwrap().1, rev);
+    // fan-out from one output is fine, and a disconnect then a reconnect works
+    ws.edit("a", None, &[add("p", "output", &[]), wire("c.out", "p.in")])
+        .unwrap();
+    ws.edit(
+        "a",
+        None,
+        &[
+            Op::Disconnect {
+                from: "c.out".into(),
+                to: "o.in".into(),
+            },
+            wire("c.out", "o.in"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ws.get("a").unwrap().0.wires.len(), 2);
+}
+
+#[test]
+fn terminals_wire_to_terminals_only() {
+    let mut ws = ws_with_a("terminals");
+    let ops = [
+        add("b1", "bus", &[]),
+        add("l1", "line", &[]),
+        add("l2", "line", &[]),
+        add("c", "constant", &[]),
+    ];
+    ws.edit("a", None, &ops).unwrap();
+    // many wires on one terminal
+    ws.edit("a", None, &[wire("l1.a", "b1.t"), wire("l2.a", "b1.t")])
+        .unwrap();
+    let no = |ws: &mut Workspace, ops: &[Op]| {
+        assert!(
+            matches!(ws.edit("a", None, ops), Err(WsError::Invalid(_))),
+            "{ops:?}"
+        )
+    };
+    no(&mut ws, &[wire("l1.a", "b1.t")]); // the same wire twice
+    no(&mut ws, &[wire("c.out", "b1.t")]); // signal to terminal
+    no(&mut ws, &[wire("l1.p_from", "b1.t")]);
+    no(&mut ws, &[wire("l1.b", "c.nope")]);
+    assert_eq!(ws.get("a").unwrap().0.wires.len(), 2);
+}
+
+#[test]
+fn stale_base_rev_conflicts() {
+    let mut ws = ws_with_a("stale");
+    ws.edit("a", Some(1), &const_out()).unwrap();
+    assert_eq!(
+        ws.edit("a", Some(1), &[add("x", "output", &[])]),
+        Err(WsError::Conflict { current: 2 })
+    );
+    let d = ws.get("a").unwrap().0;
+    assert_eq!(
+        ws.replace("a", Some(1), d.clone()),
+        Err(WsError::Conflict { current: 2 })
+    );
+    assert_eq!(ws.replace("a", Some(2), d).unwrap(), 3);
+    // without base_rev the later edit wins
+    assert_eq!(
+        ws.edit("a", None, &[add("x", "output", &[])]).unwrap().rev,
+        4
+    );
+}
+
+#[test]
+fn events_in_order() {
+    let mut ws = Workspace::open(&dir("events")).unwrap();
+    let mut rx = ws.subscribe();
+    ws.create("a", None).unwrap();
+    ws.edit("a", None, &const_out()[..1]).unwrap();
+    ws.edit("a", None, &const_out()[1..2]).unwrap();
+    ws.delete("a").unwrap();
+    let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let got: Vec<_> = evs
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.rev,
+                e.kind,
+                e.diagram.as_ref().map(|d| d.blocks.len()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a", 1, EventKind::Changed, Some(0)),
+            ("a", 2, EventKind::Changed, Some(1)),
+            ("a", 3, EventKind::Changed, Some(2)),
+            ("a", 3, EventKind::Deleted, None)
+        ]
+    );
+}
+
+#[test]
+fn rescan_picks_up_disk_edits() {
+    let mut ws = ws_with_a("rescan");
+    assert!(ws.rescan().is_empty(), "our own write is not a disk edit");
+    let mut rx = ws.subscribe();
+    hand_write(
+        &ws,
+        "version: 2\ndt: 0.1\nblocks:\n  - id: k\n    type: output\n",
+    );
+    assert_eq!(ws.rescan(), ["a"]);
+    assert!(ws.rescan().is_empty());
+    let (d, rev) = ws.get("a").unwrap();
+    assert_eq!((rev, d.dt, d.blocks.len()), (2, 0.1, 1));
+    let e = rx.try_recv().unwrap();
+    assert_eq!(
+        (e.rev, e.kind, e.diagram.unwrap().dt),
+        (2, EventKind::Changed, 0.1)
+    );
+    // a new file appears, then goes away
+    fs::write(ws.dir().join("b.yaml"), "version: 2\ndt: 0.2\n").unwrap();
+    assert_eq!(ws.rescan(), ["b"]);
+    assert_eq!(ws.get("b").unwrap().1, 1);
+    fs::remove_file(ws.dir().join("b.yaml")).unwrap();
+    assert_eq!(ws.rescan(), ["b"]);
+    assert_eq!(ws.get("b"), Err(WsError::NotFound("b".into())));
+    assert_eq!(rx.try_recv().unwrap().name, "b");
+    assert_eq!(rx.try_recv().unwrap().kind, EventKind::Deleted);
+}
+
+#[test]
+fn broken_file_on_disk_is_not_overwritten() {
+    let mut ws = ws_with_a("broken");
+    let mut rx = ws.subscribe();
+    hand_write(&ws, "blocks: [");
+    assert!(ws.rescan().is_empty());
+    let e = rx.try_recv().unwrap();
+    assert_eq!((e.kind, e.rev), (EventKind::Error, 1));
+    assert!(e.error.unwrap().contains("a.yaml"));
+    assert_eq!(ws.get("a").unwrap().1, 1);
+    assert_eq!(
+        fs::read_to_string(ws.dir().join("a.yaml")).unwrap(),
+        "blocks: ["
+    );
+    // one error per bad write, not one per poll
+    assert!(ws.rescan().is_empty());
+    assert!(rx.try_recv().is_err());
+    // a version 2 file with an unknown field also keeps the good diagram
+    let p = ws.dir().join("a.yaml");
+    fs::write(&p, "version: 2\ndt: 0.1\nbogus: 1\n").unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(200))
+        .unwrap();
+    ws.rescan();
+    assert_eq!(rx.try_recv().unwrap().kind, EventKind::Error);
+    assert_eq!(ws.get("a").unwrap().0.dt, 0.05);
+}
+
+#[test]
+fn bad_names_refused() {
+    let mut ws = Workspace::open(&dir("names")).unwrap();
+    for n in [
+        "../x",
+        "a/b",
+        "A",
+        "",
+        &"a".repeat(65),
+        "-a",
+        "x.yaml",
+        "/etc/x",
+    ] {
+        assert_eq!(ws.create(n, None), Err(WsError::BadName(n.into())), "{n:?}");
+        assert_eq!(ws.get(n), Err(WsError::BadName(n.into())));
+        assert_eq!(ws.delete(n), Err(WsError::BadName(n.into())));
+        assert_eq!(ws.edit(n, None, &[]), Err(WsError::BadName(n.into())));
+    }
+    for n in ["a", "0a", "a_b-c", &"a".repeat(64)] {
+        ws.create(n, None).unwrap();
+    }
+    assert!(WsError::BadName("x".into()).to_string().contains("`x`"));
+    assert!(WsError::Conflict { current: 7 }.to_string().contains('7'));
+}
+
+#[test]
+fn v1_files_ignored() {
+    let d = dir("v1");
+    fs::copy("models/waterway.yaml", d.join("waterway.yaml")).unwrap();
+    fs::write(d.join("v2.yaml"), "version: 2\ndt: 0.05\n").unwrap();
+    fs::write(d.join("note.txt"), "x").unwrap();
+    fs::write(d.join("Bad Name.yaml"), "version: 2\ndt: 0.05\n").unwrap();
+    let mut ws = Workspace::open(&d).unwrap();
+    let names: Vec<_> = ws.list().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["v2"]);
+    assert!(ws.rescan().is_empty());
+    assert_eq!(
+        ws.create("waterway", None),
+        Err(WsError::Exists("waterway".into()))
+    );
+}
+
+#[test]
+fn revisions_never_go_back_across_delete_and_recreate() {
+    let mut ws = ws_with_a("highwater");
+    ws.edit("a", None, &const_out()).unwrap();
+    ws.delete("a").unwrap();
+    assert_eq!(ws.create("a", None).unwrap(), 3);
+    // a file that vanishes behind our back and returns
+    fs::remove_file(ws.dir().join("a.yaml")).unwrap();
+    assert_eq!(ws.rescan(), ["a"]);
+    fs::write(ws.dir().join("a.yaml"), "version: 2\ndt: 0.2\n").unwrap();
+    assert_eq!(ws.rescan(), ["a"]);
+    assert_eq!(ws.get("a").unwrap().1, 4);
+    assert_eq!(
+        ws.edit("a", Some(1), &const_out()),
+        Err(WsError::Conflict { current: 4 })
+    );
+}
+
+#[test]
+fn unreadable_directory_deletes_nothing() {
+    let mut ws = ws_with_a("vanished");
+    let mut rx = ws.subscribe();
+    let d = ws.dir().to_path_buf();
+    let moved = d.with_extension("away");
+    fs::rename(&d, &moved).unwrap();
+    assert!(ws.rescan().is_empty());
+    assert_eq!(ws.get("a").unwrap().1, 1);
+    assert!(rx.try_recv().is_err());
+    fs::rename(&moved, &d).unwrap();
+    assert!(ws.rescan().is_empty());
+    assert_eq!(ws.get("a").unwrap().1, 1);
+}
+
+#[test]
+fn autosave_temp_names_are_unique_and_cleaned_up() {
+    let mut ws = ws_with_a("tmpname");
+    // a stale temp of another process never blocks or leaks into a save
+    fs::write(ws.dir().join(".a.yaml.1.0.tmp"), "junk").unwrap();
+    ws.edit("a", None, &const_out()).unwrap();
+    let mut left: Vec<_> = fs::read_dir(ws.dir())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".a.yaml.1.0.tmp", "a.yaml"]);
+    // a failed save leaves no temp file and keeps the last good diagram
+    fs::remove_file(ws.dir().join(".a.yaml.1.0.tmp")).unwrap();
+    fs::remove_file(ws.dir().join("a.yaml")).unwrap();
+    fs::create_dir(ws.dir().join("a.yaml")).unwrap(); // rename onto a directory fails
+    let more = [add("k", "constant", &[("value", Param::Num(2.0))])];
+    assert!(matches!(ws.edit("a", None, &more), Err(WsError::Io(_))));
+    assert_eq!(ws.get("a").unwrap().1, 2);
+    let names: Vec<_> = fs::read_dir(ws.dir()).unwrap().collect();
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn fluid_terminal_names_its_kind() {
+    let mut ws = ws_with_a("fluid_clash");
+    let ops = [
+        add(
+            "t",
+            "tank",
+            &[("area", Param::Num(1.0)), ("depth", Param::Num(1.0))],
+        ),
+        add("v", "valve", &[("cv", Param::Num(1.0))]),
+    ];
+    ws.edit("a", None, &ops).unwrap();
+    let e = format!(
+        "{:?}",
+        ws.edit("a", None, &[wire("t.w", "v.cmd")]).unwrap_err()
+    );
+    assert!(
+        e.contains("a fluid terminal cannot be wired to a signal port"),
+        "{e}"
+    );
+}
+
+fn arrange_op(layout: &str, direction: &str) -> Op {
+    serde_json::from_value(
+        serde_json::json!({"op": "arrange", "layout": layout, "direction": direction}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_arranges_in_one_edit_report_first_from_and_last_to() {
+    let mut ws = ws_with_a("arrange2");
+    ws.edit("a", None, &const_out()).unwrap();
+    let e = ws
+        .edit(
+            "a",
+            None,
+            &[arrange_op("layered", "lr"), arrange_op("layered", "tb")],
+        )
+        .unwrap();
+    let moved = e.moved.unwrap();
+    let o = moved.iter().find(|m| m.id == "o").unwrap();
+    assert_eq!((o.from, o.to), (None, [0.0, 120.0]));
+    assert_eq!(moved.iter().filter(|m| m.id == "o").count(), 1);
+    // a block the second arrange puts back where it started is not reported
+    let e = ws
+        .edit(
+            "a",
+            None,
+            &[arrange_op("layered", "lr"), arrange_op("layered", "tb")],
+        )
+        .unwrap();
+    assert_eq!(e.moved.unwrap(), vec![]);
+}

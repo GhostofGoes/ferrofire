@@ -1,0 +1,1453 @@
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use clap::Parser;
+use ferrofire::model::diagram::parse;
+use ferrofire::studio::actions::Bases;
+use ferrofire::studio::http::{router, router_with, AppState, Config};
+use ferrofire::studio::workspace::Workspace;
+use ferrofire::studio::{run, state, StudioArgs};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_stream::StreamExt;
+use tower::ServiceExt;
+
+const LAG: &str = "version: 2\ndt: 0.05\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\n  - {id: l, type: lag, params: {k: 1, t: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: c.out, to: l.in}\n  - {from: l.out, to: o.in}\n";
+const PASS: &str = "version: 2\ndt: 0.05\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: o.in}\n";
+const LOOSE: &str = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+
+#[derive(Parser)]
+struct W {
+    #[command(flatten)]
+    a: StudioArgs,
+}
+
+fn args(v: &[&str]) -> StudioArgs {
+    W::parse_from(std::iter::once("studio").chain(v.iter().copied())).a
+}
+
+fn dir(t: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ff-http-{}-{t}", std::process::id()));
+    std::fs::remove_dir_all(&d).ok();
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn dj(y: &str) -> Value {
+    serde_json::to_value(parse(y).unwrap()).unwrap()
+}
+
+fn host_bases() -> Bases {
+    let b = PathBuf::from(env!("CARGO_BIN_EXE_ferrofire"));
+    if cfg!(target_arch = "x86_64") {
+        Bases {
+            x86_64: Some(b),
+            aarch64: None,
+        }
+    } else {
+        Bases {
+            x86_64: None,
+            aarch64: Some(b),
+        }
+    }
+}
+
+fn host_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    }
+}
+
+fn state_in(d: &std::path::Path, token: Option<&str>, hosts: &[&str], bases: Bases) -> AppState {
+    AppState {
+        ws: Arc::new(Mutex::new(Workspace::open(d).unwrap())),
+        runs: Arc::new(ferrofire::studio::run::Runs::new(
+            tokio::sync::broadcast::channel(256).0,
+        )),
+        cfg: Arc::new(Config {
+            dir: d.to_path_buf(),
+            token: token.map(String::from),
+            hosts: hosts.iter().map(|s| s.to_string()).collect(),
+            bases,
+        }),
+    }
+}
+
+fn app(t: &str) -> (Router, AppState, PathBuf) {
+    let d = dir(t);
+    let st = state_in(&d, None, &[], host_bases());
+    (router(st.clone()), st, d)
+}
+
+async fn raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+    hdrs: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut r = Request::builder().method(method).uri(uri);
+    let has = |n: &str| hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    if !has("host") {
+        r = r.header("host", "127.0.0.1:7654");
+    }
+    if !has("content-type") && method != "GET" {
+        r = r.header("content-type", "application/json");
+    }
+    for (k, v) in hdrs {
+        r = r.header(*k, *v);
+    }
+    let resp = app
+        .clone()
+        .oneshot(r.body(Body::from(body.unwrap_or("").to_string())).unwrap())
+        .await
+        .unwrap();
+    let (p, b) = resp.into_parts();
+    // an event stream never ends: report the head only
+    let sse = p
+        .headers
+        .get("content-type")
+        .is_some_and(|c| c.as_bytes().starts_with(b"text/event-stream"));
+    let body = if sse {
+        vec![]
+    } else {
+        to_bytes(b, usize::MAX).await.unwrap().to_vec()
+    };
+    (p.status, p.headers, body)
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let (s, _, b) = raw(
+        app,
+        method,
+        uri,
+        body.map(|v| v.to_string()).as_deref(),
+        &[],
+    )
+    .await;
+    (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+async fn make(app: &Router, name: &str, y: &str) -> u64 {
+    let (s, v) = call(
+        app,
+        "POST",
+        "/api/diagrams",
+        Some(json!({"name": name, "diagram": dj(y)})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["rev"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn crud_round_trip() {
+    let (app, _, d) = app("crud");
+    let (s, v) = call(&app, "GET", "/api/diagrams", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!([])));
+    let (s, v) = call(&app, "POST", "/api/diagrams", Some(json!({"name": "a"}))).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 1})));
+    assert!(d.join("a.yaml").exists());
+    let (_, v) = call(&app, "GET", "/api/diagrams", None).await;
+    assert_eq!(v, json!([{"name": "a", "rev": 1, "blocks": 0}]));
+    let (s, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        (v["rev"].clone(), v["diagram"]["version"].clone()),
+        (json!(1), json!(2))
+    );
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/diagrams/a",
+        Some(json!({"diagram": dj(LAG)})),
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 2})));
+    let (_, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(v["diagram"]["blocks"].as_array().unwrap().len(), 3);
+    let (s, v) = call(&app, "DELETE", "/api/diagrams/a", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({})));
+    assert!(!d.join("a.yaml").exists());
+    for m in ["GET", "DELETE"] {
+        let (s, v) = call(&app, m, "/api/diagrams/a", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("no diagram"));
+    }
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/api/diagrams/a",
+        Some(json!({"diagram": dj(LAG)})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": []})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn blocks_and_root() {
+    let (app, _, _) = app("blocks");
+    let (s, v) = call(&app, "GET", "/api/blocks", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v.as_array().unwrap().iter().any(|b| b["name"] == "gain"));
+    for b in v.as_array().unwrap() {
+        // the drawing hint is on the bus and nowhere else, and absent (not null) elsewhere
+        assert_eq!(
+            b.get("shape").and_then(|v| v.as_str()),
+            (b["name"] == "bus").then_some("bar"),
+            "{b}"
+        );
+    }
+    let (s, h, b) = raw(&app, "GET", "/", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert!(String::from_utf8(b).unwrap().contains("ferrofire studio"));
+    // an unknown path is the editor's client-side route when it is embedded, else a 404
+    let (s, _) = call(&app, "GET", "/nope", None).await;
+    let want = if ferrofire::studio::assets::present() {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    assert_eq!(s, want);
+    let (s, _) = call(&app, "GET", "/api/nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn static_editor_is_served() {
+    let d = dir("static");
+    let app = router(state_in(&d, Some("t"), &[], host_bases()));
+    let csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+    let (s, h, b) = raw(&app, "GET", "/", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert_eq!(h["content-security-policy"], csp);
+    assert_eq!(h["cache-control"], "no-cache");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    let html = String::from_utf8(b).unwrap();
+    if ferrofire::studio::assets::present() {
+        assert!(html.contains("id=\"root\""));
+        let (s, _, b) = raw(&app, "GET", "/some/route", None, &[]).await;
+        assert_eq!((s, b), (StatusCode::OK, html.into_bytes()));
+        let js = ferrofire::studio::assets::ASSETS
+            .iter()
+            .find(|(p, _)| p.starts_with("assets/") && p.ends_with(".js"))
+            .unwrap();
+        let (s, h, b) = raw(&app, "GET", &format!("/{}", js.0), None, &[]).await;
+        assert_eq!((s, b.as_slice()), (StatusCode::OK, js.1));
+        assert_eq!(h["cache-control"], "max-age=31536000, immutable");
+        assert_eq!(h["content-security-policy"], csp);
+    } else {
+        assert!(html.contains("no editor"));
+        let (s, _, _) = raw(&app, "GET", "/some/route", None, &[]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+    for p in ["/assets/missing.js", "/assets/x/y.js", "/favicon.ico"] {
+        let (s, _, _) = raw(&app, "GET", p, None, &[]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{p}");
+    }
+    // static files need no token, the API does, and Host is still checked
+    let (s, _, _) = raw(&app, "GET", "/api/diagrams", None, &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = raw(&app, "GET", "/", None, &[("host", "evil.example")]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = raw(&app, "GET", "/", None, &[("origin", "http://evil.example")]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // only GET is static: a POST elsewhere still needs the token
+    let (s, _, _) = raw(&app, "POST", "/", Some("{}"), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn errors_are_json_with_the_right_status() {
+    let (app, _, _) = app("errs");
+    make(&app, "a", LAG).await;
+    let (s, v) = call(&app, "POST", "/api/diagrams", Some(json!({"name": "a"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["error"].as_str().unwrap().contains("already exists"));
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some(json!({"name": "Bad Name"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("bad diagram name"));
+    for body in ["{", "[]", "{\"nom\": \"x\"}"] {
+        let (s, _, b) = raw(&app, "POST", "/api/diagrams", Some(body), &[]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(serde_json::from_slice::<Value>(&b).unwrap()["error"].is_string());
+    }
+    let bad_op = json!({"ops": [{"op": "remove_block", "id": "zzz"}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/ops", Some(bad_op)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // nothing was applied
+    let (_, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(v["rev"], 1);
+}
+
+#[tokio::test]
+async fn ops_and_conflict() {
+    let (app, _, _) = app("ops");
+    make(&app, "a", LAG).await;
+    let add =
+        |id: &str| json!({"op": "add_block", "id": id, "type": "constant", "params": {"value": 2}});
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [add("x")], "base_rev": 1})),
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 2})));
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [add("y")], "base_rev": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["current"], 2);
+    assert!(v["error"].as_str().unwrap().contains("stale"));
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/diagrams/a",
+        Some(json!({"diagram": dj(LAG), "base_rev": 1})),
+    )
+    .await;
+    assert_eq!((s, v["current"].clone()), (StatusCode::CONFLICT, json!(2)));
+    // without base_rev the later edit wins
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [add("y")]})),
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 3})));
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/diagrams/a",
+        Some(json!({"diagram": dj(LAG), "base_rev": 3})),
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 4})));
+}
+
+#[tokio::test]
+async fn validate_endpoint() {
+    let (app, _, _) = app("validate");
+    make(&app, "ok", LAG).await;
+    make(&app, "loose", LOOSE).await;
+    let (s, v) = call(&app, "POST", "/api/diagrams/ok/validate", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"issues": []})));
+    let (s, v) = call(&app, "POST", "/api/diagrams/loose/validate", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["issues"][0]["block"], "g");
+    let (s, _) = call(&app, "POST", "/api/diagrams/none/validate", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn simulate_endpoint_returns_trace() {
+    let (app, _, _) = app("sim");
+    make(&app, "a", LAG).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/simulate",
+        Some(json!({"seconds": 1.0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["t"].as_array().unwrap().len(), 21);
+    let o = v["series"]["o"].as_array().unwrap();
+    assert!(o[20].as_f64().unwrap() > 0.5, "{o:?}");
+    // writes and tag selection travel through
+    make(&app, "p", PASS).await;
+    let req = json!({"seconds": 0.5, "tags": ["o"], "writes": [{"t": 0.0, "tag": "i", "value": 3.0}, {"t": 0.1, "tag": "i", "value": 99.0}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/p/simulate", Some(req)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["series"]["o"].as_array().unwrap().last().unwrap(), 3.0);
+    assert_eq!(v["refused"].as_array().unwrap().len(), 1);
+    // a request the engine calls bad is a 400 with a message
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/simulate",
+        Some(json!({"seconds": -1.0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].is_string());
+    let (s, _) = call(&app, "POST", "/api/diagrams/a/simulate", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/diagrams/none/simulate",
+        Some(json!({"seconds": 1.0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn simulate_bad_diagram_is_422_with_issues() {
+    let (app, _, _) = app("sim422");
+    make(&app, "loose", LOOSE).await;
+    let t = std::time::Instant::now();
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/loose/simulate",
+        Some(json!({"seconds": 1e9})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["issues"][0]["block"], "g");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn explain_endpoint() {
+    let (app, _, _) = app("explain");
+    make(&app, "a", LAG).await;
+    let (s, v) = call(&app, "GET", "/api/diagrams/a/explain?tag=o", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["text"].as_str().unwrap().contains('o'));
+    for q in ["?tag=nope", ""] {
+        let (s, v) = call(&app, "GET", &format!("/api/diagrams/a/explain{q}"), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+        assert!(v["error"].is_string());
+    }
+    let (s, _) = call(&app, "GET", "/api/diagrams/none/explain?tag=o", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bundle_then_download() {
+    let (app, _, d) = app("bundle");
+    make(&app, "my-a", LAG).await;
+    let arch = host_arch();
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/my-a/bundle",
+        Some(json!({"arch": arch})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let file = format!("my-a-{arch}");
+    assert_eq!(v["url"], format!("/api/bundles/{file}"));
+    assert_eq!(v["path"], format!("bundles/{file}"));
+    let (s, h, b) = raw(&app, "GET", &format!("/api/bundles/{file}"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-type"], "application/octet-stream");
+    assert_eq!(b, std::fs::read(d.join("bundles").join(&file)).unwrap());
+    assert!(b.len() > 1000);
+}
+
+#[tokio::test]
+async fn bundle_errors() {
+    let (app, _, _) = app("bundle-err");
+    make(&app, "a", LAG).await;
+    let other = if host_arch() == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/bundle",
+        Some(json!({"arch": other})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("--base-"), "{v}");
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/bundle",
+        Some(json!({"arch": "riscv"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("arch"));
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/diagrams/none/bundle",
+        Some(json!({"arch": host_arch()})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for f in ["a-x86_64", "a-aarch64"] {
+        let (s, _) = call(&app, "GET", &format!("/api/bundles/{f}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{f}");
+    }
+    for f in [
+        "a",
+        "a-riscv",
+        "-x86_64",
+        "A-x86_64",
+        "a.yaml",
+        "a-x86_64.tmp",
+    ] {
+        let (s, _) = call(&app, "GET", &format!("/api/bundles/{f}"), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{f}");
+    }
+}
+
+#[tokio::test]
+async fn import_endpoint() {
+    let (app, _, d) = app("import");
+    let text = std::fs::read_to_string("target/golden/case9.py").unwrap();
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/import",
+        Some(json!({"name": "c9", "format": "py", "text": text})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rev"], 1);
+    assert!(v["warnings"].is_array());
+    assert!(d.join("c9.yaml").exists());
+    let (_, v) = call(&app, "GET", "/api/diagrams/c9", None).await;
+    assert!(!v["diagram"]["blocks"].as_array().unwrap().is_empty());
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/import",
+        Some(json!({"name": "c9", "format": "py", "text": text})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let m = "function mpc = c\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n 1 3 0 0 0 0 1 1 0 345 1 1.1 0.9;\n];\nmpc.gen = [\n 1 0 0 300 -300 1 100 1 250 10 0 0 0 0 0 0 0 0 0 0 0;\n];\nmpc.branch = [\n];\n";
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/import",
+        Some(json!({"name": "m1", "format": "m", "text": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/import",
+        Some(json!({"name": "bad", "format": "py", "text": "nonsense"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].is_string());
+    assert!(!d.join("bad.yaml").exists());
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/import",
+        Some(json!({"name": "x", "format": "csv", "text": "z"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+fn listing(d: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = walk(d, d);
+    v.sort();
+    v
+}
+
+fn walk(root: &std::path::Path, p: &std::path::Path) -> Vec<String> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        let q = e.path();
+        out.push(q.strip_prefix(root).unwrap().display().to_string());
+        if q.is_dir() {
+            out.extend(walk(root, &q));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn names_cannot_escape_dir() {
+    let root = dir("escape");
+    let inner = root.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let st = state_in(&inner, None, &[], host_bases());
+    let app = router(st);
+    make(&app, "ok", LAG).await;
+    let before = listing(&root);
+    let text = std::fs::read_to_string("target/golden/case9.py").unwrap();
+    for n in ["../x", "a/b", "/etc/x", "x.yaml", "", "..", "a\\b", "A"] {
+        let (s, _) = call(&app, "POST", "/api/diagrams", Some(json!({"name": n}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "create {n:?}");
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/api/import",
+            Some(json!({"name": n, "format": "py", "text": text})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "import {n:?}");
+    }
+    for n in ["..%2Fx", "a%2Fb", "%2Fetc%2Fx", "x.yaml", "..%2Fok"] {
+        let (s, _) = call(
+            &app,
+            "POST",
+            &format!("/api/diagrams/{n}/bundle"),
+            Some(json!({"arch": host_arch()})),
+        )
+        .await;
+        assert!(
+            s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+            "bundle {n}: {s}"
+        );
+        let (s, _) = call(&app, "GET", &format!("/api/diagrams/{n}"), None).await;
+        assert!(
+            s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+            "get {n}: {s}"
+        );
+    }
+    std::fs::write(root.join("secret-x86_64"), "s").unwrap();
+    std::fs::create_dir_all(inner.join("bundles")).unwrap();
+    for n in [
+        "..%2Fx",
+        "..%2F..%2Fsecret-x86_64",
+        "..%2Fsecret-x86_64",
+        "%2Fetc%2Fpasswd",
+    ] {
+        let (s, _, b) = raw(&app, "GET", &format!("/api/bundles/{n}"), None, &[]).await;
+        assert!(
+            s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+            "download {n}: {s}"
+        );
+        assert!(!b.starts_with(b"s"));
+    }
+    let after = listing(&root);
+    let mut want = before.clone();
+    want.push("secret-x86_64".into());
+    want.push("inner/bundles".into());
+    want.sort();
+    assert_eq!(after, want);
+}
+
+#[tokio::test]
+async fn foreign_host_or_origin_refused() {
+    let (app, _, _) = app("host");
+    let get = |h: &'static [(&'static str, &'static str)]| {
+        let app = app.clone();
+        async move { raw(&app, "GET", "/api/diagrams", None, h).await.0 }
+    };
+    for h in [
+        "127.0.0.1",
+        "127.0.0.1:7654",
+        "localhost",
+        "localhost:1",
+        "[::1]",
+        "[::1]:7654",
+    ] {
+        let (s, _, _) = raw(&app, "GET", "/api/diagrams", None, &[("host", h)]).await;
+        assert_eq!(s, StatusCode::OK, "{h}");
+    }
+    for h in [
+        "evil.example",
+        "evil.example:7654",
+        "127.0.0.1.evil.example",
+        "localhost.evil.example:7654",
+        "[::2]:7654",
+        "10.0.0.1:7654",
+        "",
+    ] {
+        let (s, _, b) = raw(&app, "GET", "/api/diagrams", None, &[("host", h)]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{h:?}");
+        assert!(String::from_utf8(b).unwrap().contains("host"));
+    }
+    // no Host header at all
+    let r = Request::builder()
+        .uri("/api/diagrams")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(r).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(&[("origin", "http://127.0.0.1:7654")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&[("origin", "http://evil.example")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(&[("origin", "http://localhost:7654")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(get(&[("origin", "null")]).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(&[("origin", "http://127.0.0.1:7654.evil.example")]).await,
+        StatusCode::FORBIDDEN
+    );
+    let (s, _, b) = raw(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some("{\"name\":\"x\"}"),
+        &[("origin", "http://evil.example")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8(b).unwrap().contains("origin"));
+    assert_eq!(
+        get(&[("host", "localhost:9"), ("origin", "https://localhost:9")]).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn configured_hosts_are_accepted() {
+    let d = dir("hosts");
+    let named = router(state_in(&d, Some("t"), &["192.168.1.5:7654"], host_bases()));
+    let auth = [("authorization", "Bearer t")];
+    let ask = |app: &Router, h: &'static str| {
+        let app = app.clone();
+        async move {
+            let hs = [("host", h), ("authorization", "Bearer t")];
+            raw(&app, "GET", "/api/diagrams", None, &hs).await.0
+        }
+    };
+    assert_eq!(ask(&named, "192.168.1.5:7654").await, StatusCode::OK);
+    assert_eq!(ask(&named, "192.168.1.6:7654").await, StatusCode::FORBIDDEN);
+    assert_eq!(ask(&named, "192.168.1.5").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        raw(&named, "GET", "/api/diagrams", None, &auth).await.0,
+        StatusCode::OK
+    );
+    let wild = router(state_in(&d, Some("t"), &["*"], host_bases()));
+    assert_eq!(ask(&wild, "anything.example:1").await, StatusCode::OK);
+    // the origin must still match the host it was sent to
+    let hs = [
+        ("host", "anything.example:1"),
+        ("origin", "http://other.example:1"),
+        ("authorization", "Bearer t"),
+    ];
+    assert_eq!(
+        raw(&wild, "GET", "/api/diagrams", None, &hs).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn token_required_when_configured() {
+    let d = dir("token");
+    let st = state_in(&d, Some("s3cret"), &[], host_bases());
+    let app = router(st);
+    let g = |uri: &'static str, h: &'static [(&'static str, &'static str)]| {
+        let app = app.clone();
+        async move { raw(&app, "GET", uri, None, h).await }
+    };
+    let (s, _, b) = g("/api/diagrams", &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8(b).unwrap().contains("token"));
+    assert_eq!(
+        g("/api/diagrams", &[("authorization", "Bearer s3cret")])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        g("/api/diagrams", &[("authorization", "Bearer wrong")])
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        g("/api/diagrams", &[("authorization", "s3cret")]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        g("/api/diagrams", &[("authorization", "Basic s3cret")])
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    // the query token is for EventSource only
+    assert_eq!(
+        g("/api/diagrams?token=s3cret", &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // the editor page holds no data: no token
+    assert_eq!(g("/?token=s3cret", &[]).await.0, StatusCode::OK);
+    assert_eq!(g("/", &[]).await.0, StatusCode::OK);
+    assert_eq!(
+        g("/api/events?token=wrong", &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(g("/api/events", &[]).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        g("/api/events?x=1&token=s3cret", &[]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(g("/api/events?token=s3cret", &[]).await.0, StatusCode::OK);
+    assert_eq!(
+        g("/api/events", &[("authorization", "Bearer s3cret")])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // a bad token on a write is refused before the body is read
+    let (s, _, _) = raw(&app, "POST", "/api/diagrams", Some("{\"name\":\"x\"}"), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(!d.join("x.yaml").exists());
+    let (s, _, _) = raw(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some("{\"name\":\"x\"}"),
+        &[("authorization", "Bearer s3cret")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn json_content_type_required() {
+    let (app, _, d) = app("ctype");
+    for m in ["POST", "PUT", "DELETE"] {
+        let uri = if m == "POST" {
+            "/api/diagrams"
+        } else {
+            "/api/diagrams/a"
+        };
+        let (s, _, b) = raw(
+            &app,
+            m,
+            uri,
+            Some("{\"name\":\"a\"}"),
+            &[("content-type", "text/plain")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{m}");
+        assert!(String::from_utf8(b).unwrap().contains("application/json"));
+    }
+    let r = Request::builder()
+        .method("POST")
+        .uri("/api/diagrams")
+        .header("host", "localhost")
+        .body(Body::from("{\"name\":\"a\"}"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(r).await.unwrap().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert!(!d.join("a.yaml").exists());
+    let (s, _, _) = raw(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some("{\"name\":\"a\"}"),
+        &[("content-type", "application/json; charset=utf-8")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = raw(
+        &app,
+        "POST",
+        "/api/diagrams",
+        Some("{\"name\":\"b\"}"),
+        &[("content-type", "application/jsonx")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // reads need no content type
+    assert_eq!(
+        raw(&app, "GET", "/api/diagrams", None, &[]).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn extra_routes_get_the_same_checks() {
+    let d = dir("extra");
+    let st = state_in(&d, Some("t"), &[], host_bases());
+    let extra = Router::new().route("/mcp", axum::routing::post(|| async { "hi" }));
+    let app = router_with(st, extra);
+    let (s, _, _) = raw(&app, "POST", "/mcp", Some("{}"), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, b) = raw(
+        &app,
+        "POST",
+        "/mcp",
+        Some("{}"),
+        &[("authorization", "Bearer t")],
+    )
+    .await;
+    assert_eq!((s, b), (StatusCode::OK, b"hi".to_vec()));
+    let (s, _, _) = raw(
+        &app,
+        "POST",
+        "/mcp",
+        Some("{}"),
+        &[("authorization", "Bearer t"), ("host", "evil.example")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = raw(
+        &app,
+        "GET",
+        "/api/diagrams",
+        None,
+        &[("authorization", "Bearer t")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+async fn next_frame(
+    body: &mut (impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+) -> String {
+    loop {
+        let f = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("event within 2s")
+            .unwrap()
+            .unwrap();
+        let s = String::from_utf8(f.to_vec()).unwrap();
+        if !s.trim_start().starts_with(':') && !s.trim().is_empty() {
+            return s;
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_stream_sees_edit() {
+    let (app, st, d) = app("events");
+    make(&app, "a", LAG).await;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let mut body = resp.into_body().into_data_stream();
+    let op = json!({"ops": [{"op": "add_block", "id": "x", "type": "constant", "params": {"value": 2}}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/ops", Some(op)).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"rev": 2})));
+    let f = next_frame(&mut body).await;
+    assert!(f.contains("event: change\n"), "{f}");
+    let data: Value =
+        serde_json::from_str(f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+    assert_eq!(
+        (
+            data["name"].clone(),
+            data["rev"].clone(),
+            data["kind"].clone()
+        ),
+        (json!("a"), json!(2), json!("changed"))
+    );
+    assert_eq!(data["diagram"]["blocks"].as_array().unwrap().len(), 4);
+    // a file broken by hand: an error event, the diagram stays
+    std::fs::write(d.join("a.yaml"), "version: 2\nblocks: [").unwrap();
+    st.ws.lock().unwrap().rescan();
+    let f = next_frame(&mut body).await;
+    assert!(f.contains("event: error\n"), "{f}");
+    let (s, _) = call(&app, "DELETE", "/api/diagrams/a", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let f = next_frame(&mut body).await;
+    assert!(f.contains("event: deleted\n"), "{f}");
+}
+
+#[tokio::test]
+async fn lagging_subscriber_is_told_to_resync() {
+    let (app, st, _) = app("lag");
+    make(&app, "a", LAG).await;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = resp.into_body().into_data_stream();
+    let mv = |x: f64| ferrofire::studio::workspace::Op::Move {
+        id: "c".into(),
+        at: [x, 0.0],
+    };
+    for i in 0..400 {
+        st.ws
+            .lock()
+            .unwrap()
+            .edit("a", None, &[mv(i as f64)])
+            .unwrap();
+    }
+    let f = next_frame(&mut body).await;
+    assert!(f.contains("event: resync\n"), "{f}");
+}
+
+#[test]
+fn public_listen_needs_token() {
+    let a = args(&[
+        "--listen",
+        "0.0.0.0:0",
+        "--dir",
+        dir("public").to_str().unwrap(),
+    ]);
+    let e = run(a.clone()).unwrap_err();
+    assert!(e.contains("--token"), "{e}");
+    assert!(state(&a).is_err());
+    let mut with = a.clone();
+    with.token = Some("t".into());
+    let st = state(&with).unwrap();
+    assert_eq!(st.cfg.hosts, vec!["*".to_string()]);
+    assert_eq!(st.cfg.token.as_deref(), Some("t"));
+    let mut named = with.clone();
+    named.listen = "192.168.1.5:7654".parse().unwrap();
+    assert_eq!(
+        state(&named).unwrap().cfg.hosts,
+        vec!["192.168.1.5:7654".to_string()]
+    );
+    named.token = None;
+    assert!(state(&named).err().unwrap().contains("--token"));
+    // an empty token would let an empty bearer in
+    named.token = Some(String::new());
+    assert_eq!(state(&named).err().unwrap(), "--token must not be empty");
+    // loopback needs none
+    let lo = args(&["--dir", dir("lo").to_str().unwrap()]);
+    let st = state(&lo).unwrap();
+    assert_eq!(st.cfg.hosts, vec!["127.0.0.1:7654".to_string()]);
+    assert!(st.cfg.token.is_none());
+    let mut v6 = lo.clone();
+    v6.listen = "[::1]:7654".parse().unwrap();
+    assert!(state(&v6).is_ok());
+}
+
+#[test]
+fn args_defaults_and_flags() {
+    let a = args(&[]);
+    assert_eq!(a.dir, PathBuf::from("."));
+    assert_eq!(a.listen, "127.0.0.1:7654".parse().unwrap());
+    assert!(
+        a.token.is_none() && a.base_x86_64.is_none() && a.base_aarch64.is_none() && !a.mcp_stdio
+    );
+    let a = args(&[
+        "--token",
+        "t",
+        "--base-x86-64",
+        "/x",
+        "--base-aarch64",
+        "/y",
+        "--mcp-stdio",
+    ]);
+    assert_eq!((a.token.as_deref(), a.mcp_stdio), (Some("t"), true));
+    assert_eq!(
+        (a.base_x86_64, a.base_aarch64),
+        (Some("/x".into()), Some("/y".into()))
+    );
+    // explicit bases are kept; the empty slot takes the running executable
+    let mut a = args(&[
+        "--base-x86-64",
+        "/x",
+        "--base-aarch64",
+        "/y",
+        "--dir",
+        dir("bases").to_str().unwrap(),
+    ]);
+    let b = &state(&a).unwrap().cfg.bases;
+    assert_eq!(
+        (b.x86_64.clone(), b.aarch64.clone()),
+        (Some("/x".into()), Some("/y".into()))
+    );
+    a.base_x86_64 = None;
+    a.base_aarch64 = None;
+    let b = &state(&a).unwrap().cfg.bases;
+    assert!(if cfg!(target_arch = "x86_64") {
+        b.x86_64.is_some()
+    } else {
+        b.aarch64.is_some()
+    });
+}
+
+#[test]
+fn run_serves_and_polls_the_disk() {
+    use std::io::{Read, Write};
+    let d = dir("run");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen = format!("127.0.0.1:{port}");
+    let a = args(&["--listen", &listen, "--dir", d.to_str().unwrap()]);
+    std::thread::spawn(move || run(a));
+    let fetch = |path: &str| -> Option<String> {
+        let mut s = std::net::TcpStream::connect(&listen).ok()?;
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: {listen}\r\nConnection: close\r\n\r\n"
+        )
+        .ok()?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).ok()?;
+        Some(out)
+    };
+    let until = |path: &str, want: &str| {
+        for _ in 0..100 {
+            if fetch(path).is_some_and(|r| r.contains(want)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    assert!(until("/api/diagrams", "200 OK"));
+    std::fs::write(d.join("hand.yaml"), LAG).unwrap();
+    assert!(
+        until("/api/diagrams", "\"hand\""),
+        "the poll never loaded hand.yaml"
+    );
+}
+
+#[tokio::test]
+async fn diagram_reply_and_events_carry_ports() {
+    let (app, st, _d) = app("ports");
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: s, type: sum, params: {signs: '++'}}\n";
+    make(&app, "a", y).await;
+    let (s, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let names: Vec<&str> = v["ports"]["s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["in1", "in2", "out"]);
+    let mut rx = st.ws.lock().unwrap().subscribe();
+    let op = json!({"ops": [{"op": "set_params", "id": "s", "params": {"signs": "+++"}}]});
+    call(&app, "POST", "/api/diagrams/a/ops", Some(op)).await;
+    let ev = rx.recv().await.unwrap();
+    let ev = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev["ports"]["s"].as_array().unwrap().len(), 4);
+    st.ws.lock().unwrap().delete("a").unwrap();
+    let ev = serde_json::to_value(rx.recv().await.unwrap()).unwrap();
+    assert!(ev["ports"].is_null(), "{ev}");
+}
+
+#[tokio::test]
+async fn tags_route_answers_and_422s_a_broken_diagram() {
+    let (app, _st, _d) = app("tags");
+    make(&app, "a", PASS).await;
+    let (s, v) = call(&app, "GET", "/api/diagrams/a/tags", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"tags": [{"tag": "o", "kind": "analog", "writable": false, "min": null, "max": null, "refused": null},
+            {"tag": "i", "kind": "analog", "writable": true, "min": 0.0, "max": 10.0, "refused": null}]})
+    );
+    make(&app, "b", LOOSE).await;
+    let (s, v) = call(&app, "GET", "/api/diagrams/b/tags", None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["issues"][0]["block"], "g");
+    let (s, _) = call(&app, "GET", "/api/diagrams/nope/tags", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn run_routes_round_trip() {
+    let (app, _, _) = app("live-routes");
+    make(&app, "a", PASS).await;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut stream = resp.into_body().into_data_stream();
+    for (m, u) in [
+        ("GET", "/api/diagrams/a/run"),
+        ("DELETE", "/api/diagrams/a/run"),
+    ] {
+        let (s, v) = call(&app, m, u, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    }
+    let w = json!({"writes": []});
+    let (s, _) = call(&app, "POST", "/api/diagrams/a/run/writes", Some(w)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "GET", "/api/runs", None).await.1, json!([]));
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/run",
+        Some(json!({"publish_ms": 50})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tags"][1]["tag"], "i");
+    assert_eq!(v["tags"][1]["max"], 10.0);
+    assert_eq!(call(&app, "GET", "/api/runs", None).await.1, json!(["a"]));
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let w = json!({"writes": [{"tag": "i", "value": 6}, {"tag": "i", "value": -1}, {"tag": "zz", "value": 1}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/run/writes", Some(w)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = v["refused"].as_array().unwrap();
+    assert_eq!(r.len(), 2, "{v}");
+    assert_eq!(
+        (r[0]["tag"].clone(), r[1]["tag"].clone()),
+        (json!("i"), json!("zz"))
+    );
+    assert!(r[0]["reason"].as_str().unwrap().contains("below its min"));
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/run/writes",
+        Some(json!({"nope": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // the run stream: `event: run`, with the values
+    let mut seen = None;
+    for _ in 0..40 {
+        let f = next_frame(&mut stream).await;
+        if f.contains("event: run\n") {
+            let data: Value =
+                serde_json::from_str(f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap())
+                    .unwrap();
+            if data["values"]["o"] == 6.0 {
+                seen = Some(data);
+                break;
+            }
+        }
+    }
+    let ev = seen.expect("a run event with the written value");
+    assert_eq!(
+        (ev["name"].clone(), ev["rev"].clone()),
+        (json!("a"), json!(1))
+    );
+    assert!(ev["stopped"].is_null());
+    let (s, v) = call(&app, "GET", "/api/diagrams/a/run", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["values"]["o"], 6.0);
+    assert_eq!(v["ports"]["i.out"], 6.0);
+    let (s, v) = call(&app, "DELETE", "/api/diagrams/a/run", None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({})));
+    let mut last = None;
+    for _ in 0..40 {
+        let f = next_frame(&mut stream).await;
+        if f.contains("event: run\n") && f.contains("\"stopped\":\"stopped\"") {
+            last = Some(f);
+            break;
+        }
+    }
+    assert!(last.is_some(), "the final event reaches the stream");
+    for (m, u) in [
+        ("GET", "/api/diagrams/a/run"),
+        ("DELETE", "/api/diagrams/a/run"),
+        ("POST", "/api/diagrams/a/run/writes"),
+    ] {
+        let body = (m == "POST").then(|| json!({"writes": []}));
+        assert_eq!(
+            call(&app, m, u, body).await.0,
+            StatusCode::NOT_FOUND,
+            "{m} {u}"
+        );
+    }
+    assert_eq!(call(&app, "GET", "/api/runs", None).await.1, json!([]));
+}
+
+#[tokio::test]
+async fn run_start_errors() {
+    let (app, _, _) = app("live-errors");
+    let (s, _) = call(&app, "POST", "/api/diagrams/nope/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&app, "POST", "/api/diagrams/Bad_Name/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    make(&app, "loose", LOOSE).await;
+    let (s, v) = call(&app, "POST", "/api/diagrams/loose/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["issues"][0]["block"], "g");
+    assert!(v["error"].as_str().unwrap().len() > 3);
+    for n in ["a", "b", "c", "d", "e"] {
+        make(&app, n, PASS).await;
+    }
+    for n in ["a", "b", "c", "d"] {
+        let (s, v) = call(
+            &app,
+            "POST",
+            &format!("/api/diagrams/{n}/run"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (s, v) = call(&app, "POST", "/api/diagrams/e/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("stop one"));
+    // a run is stopped by deleting its diagram
+    let (s, _) = call(&app, "DELETE", "/api/diagrams/a", None).await;
+    assert_eq!(s, StatusCode::OK);
+    for n in ["b", "c", "d"] {
+        call(&app, "DELETE", &format!("/api/diagrams/{n}/run"), None).await;
+    }
+}
+
+const ARR: &str = "version: 2\ndt: 0.05\nblocks:\n  - {id: c, type: constant, params: {value: 1}, at: [500, 500]}\n  - {id: l, type: lag, params: {k: 1, t: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: c.out, to: l.in}\n  - {from: l.out, to: o.in}\n";
+
+#[tokio::test]
+async fn arrange_op_moves_and_reports() {
+    let (app, _, _) = app("arrange");
+    make(&app, "a", ARR).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [{"op": "arrange", "layout": "layered"}], "base_rev": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"rev": 2, "moved": [
+            {"id": "c", "from": [500.0, 500.0], "to": [0.0, 0.0]},
+            {"id": "l", "from": null, "to": [240.0, 0.0]},
+            {"id": "o", "from": null, "to": [480.0, 0.0]},
+        ]})
+    );
+    let (_, g) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(g["rev"], 2);
+    let at: Vec<&Value> = g["diagram"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| &b["at"])
+        .collect();
+    assert_eq!(
+        at,
+        [
+            &json!([0.0, 0.0]),
+            &json!([240.0, 0.0]),
+            &json!([480.0, 0.0])
+        ]
+    );
+    // an edit without an arrange has no `moved`; arranging again moves nothing but still reports a list
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": []})),
+    )
+    .await;
+    assert_eq!(v, json!({"rev": 3}));
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [{"op": "arrange", "layout": "layered", "direction": "tb"}]})),
+    )
+    .await;
+    assert_eq!(v["rev"], 4);
+    assert_eq!(v["moved"].as_array().unwrap().len(), 2); // `c` stays at the origin
+}
+
+#[tokio::test]
+async fn arrange_errors_are_422() {
+    let (app, _, _) = app("arrange-err");
+    make(&app, "a", ARR).await;
+    let try_op = |op: Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/diagrams/a/ops",
+                Some(json!({"ops": [op]})),
+            )
+            .await
+        }
+    };
+    for (op, want) in [
+        (
+            json!({"op": "arrange", "layout": "layered", "ids": ["zz"]}),
+            "unknown block `zz` in ids",
+        ),
+        (
+            json!({"op": "arrange", "layout": "layered", "coords": {"c": [1, 2]}}),
+            "coords only apply to the geographic layout",
+        ),
+        (
+            json!({"op": "arrange", "layout": "spiral"}),
+            "unknown layout `spiral`",
+        ),
+    ] {
+        let (s, v) = try_op(op).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(want), "{v}");
+    }
+    // a bad field is still a malformed body
+    let (s, _) = try_op(json!({"op": "arrange", "layout": "layered", "direction": "up"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // nothing was written
+    let (_, g) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(g["rev"], 1);
+}
+
+#[tokio::test]
+async fn arrange_with_stale_rev_is_409() {
+    let (app, _, _) = app("arrange-stale");
+    make(&app, "a", ARR).await;
+    call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": []})),
+    )
+    .await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/a/ops",
+        Some(json!({"ops": [{"op": "arrange", "layout": "layered"}], "base_rev": 1})),
+    )
+    .await;
+    assert_eq!((s, v["current"].clone()), (StatusCode::CONFLICT, json!(2)));
+}

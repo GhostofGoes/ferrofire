@@ -905,3 +905,43 @@ fn a_full_8112_tag_cycle_through_the_real_publisher_loses_no_datagram() {
     let got = std::iter::from_fn(|| rx.recv(&mut buf).ok()).count();
     assert_eq!((p.dropped(), got), (0, want));
 }
+
+#[test]
+fn rep_write_to_driven_tag_errors() {
+    let m = Model::load(
+        "version: 2\ndt: 0.1\nblocks:
+  - {id: b1, type: bus, params: {number: 1, type: slack}}
+  - {id: b2, type: bus, params: {number: 2, type: pq}}
+  - {id: l12, type: line, params: {r: 0.01, x: 0.05}}
+  - {id: br, type: breaker, params: {on: l12}}
+  - {id: g1, type: generator, params: {vg: 1.0}}
+  - {id: ld, type: load, params: {p_mw: 0.4, q_mvar: 0.2}}
+  - {id: c, type: constant, params: {value: 1}}
+wires:
+  - {from: b1.t, to: l12.a}
+  - {from: l12.b, to: b2.t}
+  - {from: g1.t, to: b1.t}
+  - {from: ld.t, to: b2.t}
+  - {from: c.out, to: br.closed}
+",
+    )
+    .unwrap();
+    let meta = Meta::of(&m);
+    let sh = Mutex::new(Shared::default());
+    let h = |s: &str| String::from_utf8(handle(s.as_bytes(), &meta, &sh)).unwrap();
+    assert_eq!(
+        h("WRITE=branch-1_1-2.active:0\0"),
+        "ERR=Tag 'branch-1_1-2.active' is read-only: `branch-1_1-2.active` is driven by wire c.out -> br.closed\0"
+    );
+    assert!(sh.lock().unwrap().queue.is_empty());
+}
+
+#[test]
+fn v1_drive_unchanged() {
+    let m = Model::load(include_str!("../models/pump-station.yaml")).unwrap();
+    assert!(m.write_refusal("load-1_bus-3.mw").is_none());
+    let before = m.writable("load-1_bus-3.mw");
+    let meta = Meta::of(&m);
+    assert_eq!(meta.writable.contains("load-1_bus-3.mw"), before);
+    assert!(before, "v1 drive tags stay writable, as before");
+}

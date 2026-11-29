@@ -159,6 +159,8 @@ pub struct Meta {
     pub writable: HashSet<String>,
     /// Type and limits of each writable tag.
     pub specs: HashMap<String, WriteSpec>,
+    /// Why a write to a tag is refused (wire-driven tags of a version 2 model).
+    refused: HashMap<String, String>,
     /// Limits the runtime "bad request" warnings to one per `WARN_EVERY`.
     pub warn: RateLimit,
 }
@@ -176,6 +178,9 @@ impl Meta {
             .filter(|t| m.writable(t))
             .filter_map(|t| Some((t.clone(), m.write_spec(t)?)))
             .collect();
+        let refused = (tags.iter())
+            .filter_map(|t| Some((t.clone(), m.write_refusal(t)?)))
+            .collect();
         let query = format!(
             "ACK={}",
             tags.iter().map(|t| format!("{t},")).collect::<String>()
@@ -185,6 +190,7 @@ impl Meta {
             query,
             writable,
             specs,
+            refused,
             warn: RateLimit::new(WARN_EVERY),
         }
     }
@@ -284,7 +290,10 @@ fn reply(req: &[u8], meta: &Meta, sh: &Mutex<Shared>) -> String {
 /// The ERR for a WRITE to a tag that is unknown or read-only, with a suggestion; the warning is rate limited.
 fn refuse(meta: &Meta, tag: &str) -> String {
     let hint = did_you_mean(tag, meta.writable.iter().map(String::as_str));
-    let msg = format!("Tag '{}' is unknown or read-only{hint}", show(tag));
+    let msg = match meta.refused.get(tag) {
+        Some(why) => format!("Tag '{}' is read-only: {why}", show(tag)),
+        None => format!("Tag '{}' is unknown or read-only{hint}", show(tag)),
+    };
     if meta.warn.allow(Instant::now()) {
         tracing::warn!("rejected WRITE: {msg}");
     }

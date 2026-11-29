@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ferrofire studio mockup</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f1f5f9,#060b16);--ink:light-dark(#1e293b,#e2e8f0);--panel:light-dark(#fff,#0f172a);--border:light-dark(#e2e8f0,#1e293b);--border2:light-dark(#cbd5e1,#334155);--canvas:light-dark(#f8fafc,#0a1222);--dot:light-dark(#cbd5e1,#1c2a40);--sub:light-dark(#64748b,#94a3b8);--chip:light-dark(#f8fafc,#162033);--tag:light-dark(#f1f5f9,#1e293b);--wire:light-dark(#334155,#94a3b8);--dead:light-dark(#cbd5e1,#334155);--grid:light-dark(#e2e8f0,#1e293b);--errbg:light-dark(#fef2f2,#3b0d0d);--errbd:light-dark(#fca5a5,#b91c1c);--errtx:light-dark(#b91c1c,#fecaca);--log:light-dark(#334155,#cbd5e1);--node:light-dark(#fff,#131d31)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+#cv,.plot svg{fill:var(--ink)}
+*{box-sizing:border-box}body{margin:0;font:13px/1.35 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg);width:1600px;height:1000px;overflow:auto}
+.views a{color:#cbd5e1;text-decoration:none;padding:5px 10px;border-radius:6px;border:1px solid #334155;font-weight:600}.views a.on{background:#334155;color:#fff}
+header{height:50px;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;gap:14px;padding:0 16px}
+header>*{white-space:nowrap;flex-shrink:0}header{gap:10px!important}
+header .logo{font-weight:700;font-size:16px;letter-spacing:.2px}header .logo b{color:#f59e0b}
+.sel{background:#1e293b;border:1px solid #334155;border-radius:6px;padding:5px 10px;color:#e2e8f0}
+.pill{border-radius:99px;padding:3px 10px;font-weight:600;font-size:12px}
+.ok{background:#064e3b;color:#6ee7b7}.live{background:#7f1d1d;color:#fecaca}
+.btn{background:#1e293b;border:1px solid #475569;border-radius:6px;padding:6px 12px;color:#e2e8f0;font-weight:600}
+.btn.pri{background:#2563eb;border-color:#2563eb}.btn.red{background:#dc2626;border-color:#dc2626}
+.mock{margin-left:auto;background:#fde047;color:#422006;font-weight:800;padding:4px 10px;border-radius:4px;font-size:12px}
+main{display:flex;height:950px}
+aside.pal{width:210px;background:var(--panel);border-right:1px solid var(--border);padding:12px;overflow:hidden}
+.search{border:1px solid var(--border2);border-radius:6px;padding:6px 8px;color:#94a3b8;margin-bottom:10px}
+.grp{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--sub);margin:12px 0 6px}
+.chip{display:inline-block;border:1px solid var(--border);border-left:4px solid var(--c);border-radius:5px;padding:3px 7px;margin:0 4px 5px 0;font-size:12px;background:var(--chip)}
+.center{flex:1;display:flex;flex-direction:column;min-width:0}
+.canvas{flex:1;min-height:0;overflow:hidden;position:relative;background:var(--canvas);background-image:radial-gradient(var(--dot) 1px,transparent 1px);background-size:20px 20px}
+svg text{font-family:inherit}
+aside.insp{width:340px;background:var(--panel);border-left:1px solid var(--border);padding:14px;overflow:hidden}
+h3{margin:0 0 2px;font-size:15px}h4{margin:16px 0 6px;font-size:11px;text-transform:uppercase;color:var(--sub)}
+.sub{color:var(--sub);font-size:12px}
+table{width:100%;border-collapse:collapse}td{padding:4px 0;border-bottom:1px solid var(--border)}td:last-child{text-align:right}
+.in{display:inline-block;border:1px solid var(--border2);background:var(--canvas);border-radius:4px;padding:2px 6px;min-width:70px;text-align:right;font-family:ui-monospace,Menlo,monospace;font-size:12px}
+.tag{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;background:var(--tag);border-radius:3px;padding:1px 4px;display:inline-block;margin:2px 0}
+.toast{position:absolute;right:14px;bottom:14px;width:390px;background:#0f172a;color:#e2e8f0;border-radius:8px;padding:10px 12px;box-shadow:0 6px 20px #0003;font-size:12px}
+.toast b{color:#a5b4fc}.mini{position:absolute;left:14px;bottom:14px;background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:12px;color:var(--sub)}
+.bottom{height:320px;background:var(--panel);border-top:1px solid var(--border);display:flex}
+.plot{flex:1;padding:10px 14px}.plot .t{font-weight:700;margin-bottom:2px}
+.row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)}
+.sw{width:34px;height:18px;border-radius:9px;background:#16a34a;position:relative}.sw:after{content:"";position:absolute;right:2px;top:2px;width:14px;height:14px;border-radius:50%;background:#fff}
+.sw.off{background:#dc2626}.sw.off:after{left:2px;right:auto}
+.slider{width:120px;height:4px;background:var(--border2);border-radius:2px;position:relative}.slider i{position:absolute;top:-5px;width:14px;height:14px;border-radius:50%;background:#2563eb}
+.log{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--log)}
+</style></head><body>
+<header>
+ <div class="logo"><b>ferro</b>fire studio</div>
+ <div class="sel">ieee9.yaml ▾</div><span class="sub" style="color:#94a3b8">rev 42 · saved</span>
+ <span id="status"></span>
+ <div style="display:flex;gap:8px;margin-left:24px" id="actions"></div>
+ <div class="views" style="margin-left:auto;display:flex;gap:6px"><a href="#editor" id="v-ed">Editor</a><a href="#live" id="v-live">Live run</a><a href="#" id="theme" title="Dark / light">◐</a></div><div class="mock" style="margin-left:12px">MOCKUP · editor not built yet (plan 3)</div>
+</header>
+<main>
+ <aside class="pal">
+  <div class="search">Search blocks…</div>
+  <div class="grp">Power</div>
+  <span class="chip" style="--c:#0d9488">Bus</span><span class="chip" style="--c:#0d9488">Line</span><span class="chip" style="--c:#0d9488">Transformer</span><span class="chip" style="--c:#0d9488">Breaker</span><span class="chip" style="--c:#0d9488">Generator</span><span class="chip" style="--c:#0d9488">Load</span>
+  <div class="grp">Frequency</div>
+  <span class="chip" style="--c:#d97706">System frequency</span><span class="chip" style="--c:#d97706">Governor</span><span class="chip" style="--c:#d97706">AGC</span>
+  <div class="grp">Control</div>
+  <span class="chip" style="--c:#4f46e5">Saturation</span><span class="chip" style="--c:#4f46e5">Deadband</span><span class="chip" style="--c:#4f46e5">Rate limiter</span><span class="chip" style="--c:#4f46e5">Integrator</span><span class="chip" style="--c:#4f46e5">First-order lag</span><span class="chip" style="--c:#4f46e5">Lead-lag</span><span class="chip" style="--c:#4f46e5">PID</span><span class="chip" style="--c:#4f46e5">Switch</span><span class="chip" style="--c:#4f46e5">Compare</span><span class="chip" style="--c:#4f46e5">And / Or / Not</span><span class="chip" style="--c:#4f46e5">Lookup 1-D</span><span class="chip" style="--c:#4f46e5">Unit delay</span>
+  <div class="grp">Signal</div>
+  <span class="chip" style="--c:#64748b">Constant</span><span class="chip" style="--c:#64748b">Input (RTU)</span><span class="chip" style="--c:#64748b">Output</span><span class="chip" style="--c:#64748b">Gain</span><span class="chip" style="--c:#64748b">Sum</span><span class="chip" style="--c:#64748b">Product</span><span class="chip" style="--c:#64748b">Expression</span>
+  <div class="grp">Import</div>
+  <div class="chip" style="--c:#0f172a;display:block">MATPOWER / PYPOWER case…</div>
+  <div class="sub" style="margin-top:14px">Block types, ports and parameters all come from the studio API: <span class="tag">GET /api/block-types</span></div>
+ </aside>
+ <div class="center">
+  <div class="canvas"><svg id="cv" style="position:absolute;inset:0" width="100%" height="100%" viewBox="0 0 1060 690" preserveAspectRatio="xMidYMin meet"></svg><div id="over"></div></div>
+  <div class="bottom" id="bottom" style="display:none"></div>
+ </div>
+ <aside class="insp" id="insp"></aside>
+</main>
+<script>
+const CSV=`t,hz,g1,g2,g3,v5,v7,v9
+0.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+0.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+1.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+1.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+2.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+2.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+3.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+3.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+4.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+4.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+5.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+5.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+6.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+6.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+7.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+7.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+8.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+8.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+9.0,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+9.5,60.00000,71.95,163.00,85.00,0.9755,0.9856,0.9576
+10.0,59.91670,155.93,163.00,0.00,0.9773,0.9824,0.9622
+10.5,59.57879,141.61,177.56,0.00,0.9770,0.9816,0.9610
+11.0,59.44416,119.23,200.56,0.00,0.9755,0.9795,0.9582
+11.5,59.46760,105.55,214.79,0.00,0.9740,0.9777,0.9558
+12.0,59.55018,102.28,218.21,0.00,0.9736,0.9771,0.9551
+12.5,59.62340,104.78,215.60,0.00,0.9739,0.9775,0.9556
+13.0,59.66525,108.35,211.87,0.00,0.9743,0.9781,0.9563
+13.5,59.68281,110.62,209.50,0.00,0.9746,0.9784,0.9567
+14.0,59.69075,111.35,208.74,0.00,0.9747,0.9785,0.9569
+14.5,59.69919,111.22,208.88,0.00,0.9747,0.9785,0.9568
+15.0,59.71132,110.93,209.18,0.00,0.9746,0.9785,0.9568
+15.5,59.72609,110.82,209.29,0.00,0.9746,0.9784,0.9568
+16.0,59.74136,110.93,209.18,0.00,0.9746,0.9785,0.9568
+16.5,59.75569,111.16,208.94,0.00,0.9747,0.9785,0.9568
+17.0,59.76867,111.40,208.70,0.00,0.9747,0.9785,0.9569
+17.5,59.78051,111.59,208.49,0.00,0.9747,0.9786,0.9569
+18.0,59.79155,111.75,208.33,0.00,0.9747,0.9786,0.9569
+18.5,59.80206,111.88,208.19,0.00,0.9748,0.9786,0.9570
+19.0,59.81213,112.01,208.06,0.00,0.9748,0.9786,0.9570
+19.5,59.82175,112.13,207.94,0.00,0.9748,0.9786,0.9570
+20.0,59.83090,112.24,207.81,0.00,0.9748,0.9786,0.9570
+20.5,59.83958,112.36,207.70,0.00,0.9748,0.9787,0.9570
+21.0,59.84780,112.47,207.58,0.00,0.9748,0.9787,0.9571
+21.5,59.85559,112.57,207.47,0.00,0.9748,0.9787,0.9571
+22.0,59.86298,112.67,207.37,0.00,0.9748,0.9787,0.9571
+22.5,59.86999,112.76,207.28,0.00,0.9749,0.9787,0.9571
+23.0,59.87665,112.85,207.19,0.00,0.9749,0.9787,0.9571
+23.5,59.88296,112.93,207.10,0.00,0.9749,0.9787,0.9571
+24.0,59.88895,113.01,207.02,0.00,0.9749,0.9787,0.9572
+24.5,59.89464,113.08,206.94,0.00,0.9749,0.9788,0.9572
+25.0,59.90003,113.15,206.87,0.00,0.9749,0.9788,0.9572
+25.5,59.90515,113.22,206.80,0.00,0.9749,0.9788,0.9572
+26.0,59.91000,113.28,206.73,0.00,0.9749,0.9788,0.9572
+26.5,59.91461,113.34,206.67,0.00,0.9749,0.9788,0.9572
+27.0,59.91898,113.40,206.61,0.00,0.9749,0.9788,0.9572
+27.5,59.92313,113.45,206.55,0.00,0.9749,0.9788,0.9572
+28.0,59.92706,113.51,206.50,0.00,0.9749,0.9788,0.9572
+28.5,59.93080,113.56,206.45,0.00,0.9749,0.9788,0.9572
+29.0,59.93434,113.60,206.40,0.00,0.9749,0.9788,0.9573
+29.5,59.93770,113.65,206.36,0.00,0.9749,0.9788,0.9573
+30.0,59.94089,113.69,206.31,0.00,0.9750,0.9788,0.9573
+30.5,59.94391,113.73,206.27,0.00,0.9750,0.9788,0.9573
+31.0,59.94678,113.77,206.23,0.00,0.9750,0.9789,0.9573
+31.5,59.94951,113.80,206.20,0.00,0.9750,0.9789,0.9573
+32.0,59.95209,113.83,206.16,0.00,0.9750,0.9789,0.9573
+32.5,59.95455,113.87,206.13,0.00,0.9750,0.9789,0.9573
+33.0,59.95687,113.90,206.10,0.00,0.9750,0.9789,0.9573
+33.5,59.95908,113.93,206.07,0.00,0.9750,0.9789,0.9573
+34.0,59.96117,113.95,206.04,0.00,0.9750,0.9789,0.9573
+34.5,59.96316,113.98,206.01,0.00,0.9750,0.9789,0.9573
+35.0,59.96505,114.00,205.98,0.00,0.9750,0.9789,0.9573
+35.5,59.96684,114.03,205.96,0.00,0.9750,0.9789,0.9573
+36.0,59.96853,114.05,205.94,0.00,0.9750,0.9789,0.9573
+36.5,59.97014,114.07,205.91,0.00,0.9750,0.9789,0.9573
+37.0,59.97167,114.09,205.89,0.00,0.9750,0.9789,0.9573
+37.5,59.97312,114.11,205.87,0.00,0.9750,0.9789,0.9573
+38.0,59.97450,114.13,205.86,0.00,0.9750,0.9789,0.9573
+38.5,59.97580,114.15,205.84,0.00,0.9750,0.9789,0.9573
+39.0,59.97704,114.16,205.82,0.00,0.9750,0.9789,0.9574
+39.5,59.97822,114.18,205.80,0.00,0.9750,0.9789,0.9574
+40.0,59.97933,114.19,205.79,0.00,0.9750,0.9789,0.9574
+40.5,59.98039,114.21,205.77,0.00,0.9750,0.9789,0.9574
+41.0,59.98139,114.22,205.76,0.00,0.9750,0.9789,0.9574
+41.5,59.98235,114.23,205.75,0.00,0.9750,0.9789,0.9574
+42.0,59.98325,114.24,205.74,0.00,0.9750,0.9789,0.9574
+42.5,59.98411,114.25,205.72,0.00,0.9750,0.9789,0.9574
+43.0,59.98492,114.26,205.71,0.00,0.9750,0.9789,0.9574
+43.5,59.98569,114.28,205.70,0.00,0.9750,0.9789,0.9574
+44.0,59.98642,114.28,205.69,0.00,0.9750,0.9789,0.9574
+44.5,59.98712,114.29,205.68,0.00,0.9750,0.9789,0.9574
+45.0,59.98778,114.30,205.67,0.00,0.9750,0.9789,0.9574
+45.5,59.98840,114.31,205.67,0.00,0.9750,0.9789,0.9574
+46.0,59.98900,114.32,205.66,0.00,0.9750,0.9789,0.9574
+46.5,59.98956,114.33,205.65,0.00,0.9750,0.9789,0.9574
+47.0,59.99010,114.33,205.64,0.00,0.9750,0.9789,0.9574
+47.5,59.99060,114.34,205.64,0.00,0.9750,0.9789,0.9574
+48.0,59.99108,114.35,205.63,0.00,0.9750,0.9789,0.9574
+48.5,59.99154,114.35,205.62,0.00,0.9750,0.9789,0.9574
+49.0,59.99197,114.36,205.62,0.00,0.9750,0.9789,0.9574
+49.5,59.99238,114.36,205.61,0.00,0.9750,0.9789,0.9574
+50.0,59.99277,114.37,205.61,0.00,0.9750,0.9789,0.9574
+50.5,59.99314,114.37,205.60,0.00,0.9750,0.9789,0.9574
+51.0,59.99349,114.38,205.60,0.00,0.9750,0.9789,0.9574
+51.5,59.99383,114.38,205.59,0.00,0.9750,0.9789,0.9574
+52.0,59.99414,114.39,205.59,0.00,0.9750,0.9789,0.9574
+52.5,59.99444,114.39,205.58,0.00,0.9750,0.9789,0.9574
+53.0,59.99473,114.39,205.58,0.00,0.9750,0.9789,0.9574
+53.5,59.99500,114.40,205.58,0.00,0.9750,0.9789,0.9574
+54.0,59.99525,114.40,205.57,0.00,0.9750,0.9789,0.9574
+54.5,59.99550,114.40,205.57,0.00,0.9750,0.9789,0.9574
+55.0,59.99573,114.41,205.57,0.00,0.9750,0.9789,0.9574
+55.5,59.99595,114.41,205.56,0.00,0.9750,0.9789,0.9574
+56.0,59.99615,114.41,205.56,0.00,0.9750,0.9789,0.9574
+56.5,59.99635,114.41,205.56,0.00,0.9750,0.9789,0.9574
+57.0,59.99654,114.42,205.56,0.00,0.9750,0.9789,0.9574
+57.5,59.99671,114.42,205.55,0.00,0.9750,0.9789,0.9574
+58.0,59.99688,114.42,205.55,0.00,0.9750,0.9789,0.9574
+58.5,59.99704,114.42,205.55,0.00,0.9750,0.9789,0.9574
+59.0,59.99719,114.43,205.55,0.00,0.9750,0.9789,0.9574
+59.5,59.99734,114.43,205.54,0.00,0.9750,0.9789,0.9574
+60.0,59.99747,114.43,205.54,0.00,0.9750,0.9789,0.9574
+60.5,59.99760,114.43,205.54,0.00,0.9750,0.9789,0.9574
+61.0,59.99773,114.43,205.54,0.00,0.9750,0.9789,0.9574
+61.5,59.99784,114.43,205.54,0.00,0.9750,0.9789,0.9574
+62.0,59.99795,114.44,205.54,0.00,0.9750,0.9789,0.9574
+62.5,59.99806,114.44,205.53,0.00,0.9750,0.9789,0.9574
+63.0,59.99816,114.44,205.53,0.00,0.9750,0.9789,0.9574
+63.5,59.99825,114.44,205.53,0.00,0.9750,0.9789,0.9574
+64.0,59.99834,114.44,205.53,0.00,0.9750,0.9789,0.9574
+64.5,59.99843,114.44,205.53,0.00,0.9750,0.9789,0.9574
+65.0,59.99851,114.44,205.53,0.00,0.9750,0.9789,0.9574
+65.5,59.99858,114.44,205.53,0.00,0.9750,0.9789,0.9574
+66.0,59.99865,114.45,205.53,0.00,0.9750,0.9789,0.9574
+66.5,59.99872,114.45,205.53,0.00,0.9750,0.9789,0.9574
+67.0,59.99879,114.45,205.52,0.00,0.9750,0.9789,0.9574
+67.5,59.99885,114.45,205.52,0.00,0.9750,0.9789,0.9574
+68.0,59.99891,114.45,205.52,0.00,0.9750,0.9789,0.9574
+68.5,59.99897,114.45,205.52,0.00,0.9750,0.9789,0.9574
+69.0,59.99902,114.45,205.52,0.00,0.9750,0.9789,0.9574
+69.5,59.99907,114.45,205.52,0.00,0.9750,0.9789,0.9574
+70.0,59.99912,114.45,205.52,0.00,0.9750,0.9789,0.9574
+70.5,59.99916,114.45,205.52,0.00,0.9750,0.9789,0.9574
+71.0,59.99920,114.45,205.52,0.00,0.9750,0.9789,0.9574
+71.5,59.99925,114.45,205.52,0.00,0.9750,0.9789,0.9574
+72.0,59.99928,114.45,205.52,0.00,0.9750,0.9789,0.9574
+72.5,59.99932,114.45,205.52,0.00,0.9750,0.9789,0.9574
+73.0,59.99936,114.45,205.52,0.00,0.9750,0.9789,0.9574
+73.5,59.99939,114.45,205.52,0.00,0.9750,0.9789,0.9574
+74.0,59.99942,114.46,205.52,0.00,0.9750,0.9789,0.9574
+74.5,59.99945,114.46,205.52,0.00,0.9750,0.9789,0.9574
+75.0,59.99948,114.46,205.52,0.00,0.9750,0.9789,0.9574
+75.5,59.99950,114.46,205.51,0.00,0.9750,0.9789,0.9574
+76.0,59.99953,114.46,205.51,0.00,0.9750,0.9789,0.9574
+76.5,59.99955,114.46,205.51,0.00,0.9750,0.9789,0.9574
+77.0,59.99958,114.46,205.51,0.00,0.9750,0.9789,0.9574
+77.5,59.99960,114.46,205.51,0.00,0.9750,0.9789,0.9574
+78.0,59.99962,114.46,205.51,0.00,0.9750,0.9789,0.9574
+78.5,59.99964,114.46,205.51,0.00,0.9750,0.9789,0.9574
+79.0,59.99966,114.46,205.51,0.00,0.9750,0.9789,0.9574
+79.5,59.99967,114.46,205.51,0.00,0.9750,0.9789,0.9574
+80.0,59.99969,114.46,205.51,0.00,0.9750,0.9789,0.9574
+80.5,59.99971,114.46,205.51,0.00,0.9750,0.9789,0.9574
+81.0,59.99972,114.46,205.51,0.00,0.9750,0.9789,0.9574
+81.5,59.99974,114.46,205.51,0.00,0.9750,0.9789,0.9574
+82.0,59.99975,114.46,205.51,0.00,0.9750,0.9789,0.9574
+82.5,59.99976,114.46,205.51,0.00,0.9750,0.9789,0.9574
+83.0,59.99977,114.46,205.51,0.00,0.9750,0.9789,0.9574
+83.5,59.99979,114.46,205.51,0.00,0.9750,0.9789,0.9574
+84.0,59.99980,114.46,205.51,0.00,0.9750,0.9789,0.9574
+84.5,59.99981,114.46,205.51,0.00,0.9750,0.9789,0.9574
+85.0,59.99982,114.46,205.51,0.00,0.9750,0.9789,0.9574
+85.5,59.99983,114.46,205.51,0.00,0.9750,0.9789,0.9574
+86.0,59.99984,114.46,205.51,0.00,0.9750,0.9789,0.9574
+86.5,59.99984,114.46,205.51,0.00,0.9750,0.9789,0.9574
+87.0,59.99985,114.46,205.51,0.00,0.9750,0.9789,0.9574
+87.5,59.99986,114.46,205.51,0.00,0.9750,0.9789,0.9574
+88.0,59.99987,114.46,205.51,0.00,0.9750,0.9789,0.9574
+88.5,59.99987,114.46,205.51,0.00,0.9750,0.9789,0.9574
+89.0,59.99988,114.46,205.51,0.00,0.9750,0.9789,0.9574
+89.5,59.99989,114.46,205.51,0.00,0.9750,0.9789,0.9574
+90.0,59.99989,114.46,205.51,0.00,0.9750,0.9789,0.9574
+90.5,59.99990,114.46,205.51,0.00,0.9750,0.9789,0.9574
+91.0,59.99990,114.46,205.51,0.00,0.9750,0.9789,0.9574
+91.5,59.99991,114.46,205.51,0.00,0.9750,0.9789,0.9574
+92.0,59.99991,114.46,205.51,0.00,0.9750,0.9789,0.9574
+92.5,59.99992,114.46,205.51,0.00,0.9750,0.9789,0.9574
+93.0,59.99992,114.46,205.51,0.00,0.9750,0.9789,0.9574
+93.5,59.99993,114.46,205.51,0.00,0.9750,0.9789,0.9574
+94.0,59.99993,114.46,205.51,0.00,0.9750,0.9789,0.9574
+94.5,59.99993,114.46,205.51,0.00,0.9750,0.9789,0.9574
+95.0,59.99994,114.46,205.51,0.00,0.9750,0.9789,0.9574
+95.5,59.99994,114.46,205.51,0.00,0.9750,0.9789,0.9574
+96.0,59.99994,114.46,205.51,0.00,0.9750,0.9789,0.9574
+96.5,59.99995,114.46,205.51,0.00,0.9750,0.9789,0.9574
+97.0,59.99995,114.46,205.51,0.00,0.9750,0.9789,0.9574
+97.5,59.99995,114.46,205.51,0.00,0.9750,0.9789,0.9574
+98.0,59.99995,114.46,205.51,0.00,0.9750,0.9789,0.9574
+98.5,59.99996,114.46,205.51,0.00,0.9750,0.9789,0.9574
+99.0,59.99996,114.46,205.51,0.00,0.9750,0.9789,0.9574
+99.5,59.99996,114.46,205.51,0.00,0.9750,0.9789,0.9574
+100.0,59.99996,114.46,205.51,0.00,0.9750,0.9789,0.9574
+100.5,59.99996,114.46,205.51,0.00,0.9750,0.9789,0.9574
+101.0,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+101.5,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+102.0,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+102.5,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+103.0,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+103.5,59.99997,114.46,205.51,0.00,0.9750,0.9789,0.9574
+104.0,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+104.5,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+105.0,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+105.5,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+106.0,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+106.5,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+107.0,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+107.5,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+108.0,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+108.5,59.99998,114.46,205.51,0.00,0.9750,0.9789,0.9574
+109.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+109.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+110.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+110.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+111.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+111.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+112.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+112.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+113.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+113.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+114.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+114.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+115.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+115.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+116.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+116.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+117.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+117.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+118.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+118.5,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+119.0,59.99999,114.46,205.51,0.00,0.9750,0.9789,0.9574
+119.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+120.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+120.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+121.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+121.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+122.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+122.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+123.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+123.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+124.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+124.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+125.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+125.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+126.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+126.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+127.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+127.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+128.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+128.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+129.0,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574
+129.5,60.00000,114.46,205.51,0.00,0.9750,0.9789,0.9574`;
+const rows=CSV.trim().split('\n').slice(1).map(l=>l.split(',').map(Number));
+const LIVE=location.hash==='#live', NOW=60.0;
+const at=t=>rows.reduce((b,r)=>Math.abs(r[0]-t)<Math.abs(b[0]-t)?r:b);
+const cur=at(NOW);
+const root=document.documentElement;try{const t=localStorage.getItem("ff-theme");if(t)root.dataset.theme=t}catch(e){}
+document.getElementById("theme").addEventListener("click",e=>{e.preventDefault();const dark=root.dataset.theme?root.dataset.theme==="dark":matchMedia("(prefers-color-scheme: dark)").matches;root.dataset.theme=dark?"light":"dark";try{localStorage.setItem("ff-theme",root.dataset.theme)}catch(e){}});
+addEventListener("hashchange",()=>location.reload());
+document.getElementById(LIVE?"v-live":"v-ed").className="on";
+const C={power:'#0d9488',freq:'#d97706',ctl:'#4f46e5',sig:'#64748b'};
+// nodes: id, type, x, y, w, kind
+const N={
+ bus_7:['Bus',530,92],bus_8:['Bus',770,175],bus_6:['Bus',290,175],bus_9:['Bus',770,365],bus_5:['Bus',290,365],bus_4:['Bus',530,445],
+ bus_1:['Bus',530,545],bus_2:['Bus',960,175],bus_3:['Bus',100,175],
+ gen_1:['Generator',530,628],gen_2:['Generator',960,70],gen_3:['Generator',100,70],
+ load_5:['Load',100,365],load_7:['Load',530,20],load_9:['Load',960,365],
+ line_6_7:['Line',410,133],line_7_8:['Line',650,133],line_8_9:['Line',770,270],line_9_4:['Line',650,405],line_4_5:['Line',410,405],line_5_6:['Line',290,270],
+ line_3_6:['Line',195,175],line_8_2:['Line',865,175],line_1_4:['Line',530,495],
+ sf:['System frequency',120,520],agc_1:['AGC',120,620],gov_1:['Governor',330,628],gov_2:['Governor',770,40],gov_3:['Governor',290,40],
+ uf_trip:['Compare',330,540]
+};
+const kind=t=>['Bus','Line','Transformer','Generator','Load','Breaker'].includes(t)?'power':['System frequency','Governor','AGC'].includes(t)?'freq':t==='Compare'?'ctl':'sig';
+const W=t=>t==='Bus'?92:t.length>9?118:96, H=34;
+const P=[['bus_7','load_7'],['bus_5','load_5'],['bus_9','load_9'],['bus_1','gen_1'],['bus_2','gen_2'],['bus_3','gen_3'],
+ ['bus_6','line_6_7'],['line_6_7','bus_7'],['bus_7','line_7_8'],['line_7_8','bus_8'],['bus_8','line_8_9'],['line_8_9','bus_9'],['bus_9','line_9_4'],['line_9_4','bus_4'],['bus_4','line_4_5'],['line_4_5','bus_5'],['bus_5','line_5_6'],['line_5_6','bus_6'],
+ ['bus_3','line_3_6'],['line_3_6','bus_6'],['bus_8','line_8_2'],['line_8_2','bus_2'],['bus_4','line_1_4'],['line_1_4','bus_1']];
+const S=[['sf','gov_1','dw'],['sf','agc_1','df_hz'],['agc_1','gov_1','z'],['gov_1','gen_1','pm'],['gov_2','gen_2','pm'],['gov_3','gen_3','pm'],['sf','gov_3'],['sf','gov_2'],['sf','uf_trip','hz']];
+const tripped=LIVE?{line_3_6:1}:{};
+const sel=LIVE?null:'gen_3';
+let s='<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="1.5" stdDeviation="1.6" flood-opacity=".18"/></filter></defs><g transform="translate(20,20)">';
+const ctr=id=>{const [t,x,y]=N[id];return [x,y]};
+for(const [a,b] of P){const [x1,y1]=ctr(a),[x2,y2]=ctr(b);const dead=LIVE&&(a==='bus_3'||b==='gen_3'||a==='line_3_6');s+=`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" style="stroke:${dead?'var(--dead)':'var(--wire)'}" stroke-width="2.4"/>`}
+for(const [a,b,l] of S){const [x1,y1]=ctr(a),[x2,y2]=ctr(b);const mx=(x1+x2)/2;s+=`<path d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}" fill="none" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5 4" opacity=".75"/>`;if(l)s+=`<text x="${mx}" y="${(y1+y2)/2-4}" font-size="10" fill="#4f46e5" text-anchor="middle">${l}</text>`}
+const val={bus_5:cur[5],bus_7:cur[6],bus_9:cur[7]};
+for(const id in N){const [t,x,y]=N[id],w=W(t),k=kind(t),c=C[k];const err=!LIVE&&id==='uf_trip';const off=LIVE&&(id==='gen_3'||id==='bus_3');
+ s+=`<g filter="url(#sh)" opacity="${off?.55:1}"><rect x="${x-w/2}" y="${y-H/2}" width="${w}" height="${H}" rx="6" style="fill:var(--node);stroke:${err?'#dc2626':id===sel?'#2563eb':'var(--border2)'}" stroke-width="${err||id===sel?2.5:1}"/>`;
+ s+=`<rect x="${x-w/2}" y="${y-H/2}" width="5" height="${H}" rx="2" fill="${c}"/>`;
+ s+=`<text x="${x-w/2+11}" y="${y-3}" font-size="12" font-weight="600">${id}</text><text x="${x-w/2+11}" y="${y+11}" font-size="10" style="fill:var(--sub)">${t}</text></g>`;
+ if(t==='Line'||t==='Transformer'){const tr=tripped[id];s+=`<g><rect x="${x+w/2-24}" y="${y-H/2-9}" width="30" height="16" rx="8" fill="${tr?'#dc2626':'#16a34a'}"/><text x="${x+w/2-9}" y="${y-H/2+3}" font-size="9.5" fill="#fff" text-anchor="middle" font-weight="700">${tr?'OPEN':'CLS'}</text></g>`}
+ if(LIVE){let v=null;
+  if(id==='gen_1')v=cur[2].toFixed(1)+' MW';if(id==='gen_2')v=cur[3].toFixed(1)+' MW';if(id==='gen_3')v=cur[4].toFixed(1)+' MW';
+  if(val[id])v=val[id].toFixed(4)+' pu';if(id==='sf')v=cur[1].toFixed(3)+' Hz';
+  if(v)s+=`<g><rect x="${x-w/2}" y="${y+H/2+3}" width="${w}" height="17" rx="4" fill="#0f172a"/><text x="${x}" y="${y+H/2+15.5}" font-size="11" fill="#fde68a" text-anchor="middle" font-family="ui-monospace,Menlo,monospace">${v}</text></g>`}
+ if(err){s+=`<g><rect x="${x-w/2}" y="${y+H/2+6}" width="170" height="26" rx="5" style="fill:var(--errbg);stroke:var(--errbd)"/><text x="${x-w/2+8}" y="${y+H/2+23}" font-size="11.5" style="fill:var(--errtx)">⚠ input "b" is not wired</text></g>`}
+}
+s+='</g>';document.getElementById('cv').innerHTML=s;
+const $=id=>document.getElementById(id);
+if(!LIVE){
+ $('status').innerHTML='<span class="pill" style="background:#7c2d12;color:#fed7aa">1 issue · uf_trip.b</span>';
+ $('actions').innerHTML='<span class="btn">Validate</span><span class="btn">Simulate</span><span class="btn pri">▶ Run live</span><span class="btn">Bundle ▾</span>';
+ $('over').innerHTML='<div class="toast"><b>Agent via MCP</b> · just now<br><span style="font-family:ui-monospace,Menlo,monospace">edit_diagram</span> rev 41 → 42: add_block <b style="color:#fde68a">uf_trip</b> (Compare, op "&lt;"), connect sf.hz → uf_trip.a<div style="color:#94a3b8;margin-top:4px">The canvas updates live while an agent edits the same diagram.</div></div><div class="mini">48 blocks · 41 wires · dt 0.1 s · drag from a port to wire</div>';
+ $('insp').innerHTML=`<h3>gen_3</h3><div class="sub">Generator · bus 3 · power</div>
+ <h4>Parameters</h4><table>
+ <tr><td>pg (MW)</td><td><span class="in">85.0</span></td></tr><tr><td>pmax (MW)</td><td><span class="in">270.0</span></td></tr><tr><td>pmin (MW)</td><td><span class="in">10.0</span></td></tr>
+ <tr><td>qmax / qmin (Mvar)</td><td><span class="in">300 / −300</span></td></tr><tr><td>vg (pu)</td><td><span class="in">1.0</span></td></tr>
+ <tr><td>h_s, inertia (s)</td><td><span class="in">3.01</span></td></tr></table>
+ <h4>Ports</h4><table><tr><td>t · terminal</td><td class="sub">wired ← bus_3</td></tr><tr><td>p_set · in</td><td class="sub">wired ← gov_3.pm</td></tr></table>
+ <h4>Published tags (bennu names)</h4><span class="tag">generator-1_bus-3.mw</span> <span class="tag">generator-1_bus-3.mvar</span> <span class="tag">generator-1_bus-3.active</span> <span class="tag">generator-1_bus-3.voltage</span> <span class="tag">bus-3.gen_mw</span>
+ <h4>Writable from RTUs</h4><span class="tag">generator-1_bus-3.active</span><div class="sub" style="margin-top:4px">p_set is wired from gov_3.pm, so RTU writes to the setpoint are refused.</div>
+ <h4>Explain</h4><div class="sub">explain generator-1_bus-3.mw: gen_3.p_set ← gov_3.pm ← sf.dw, agc_1.z, pset_3.out</div>`;
+} else {
+ $('status').innerHTML=`<span class="pill live">● LIVE</span><span style="font-family:ui-monospace,Menlo,monospace;margin-left:10px">t = ${NOW.toFixed(1)} s · real time 1.00× · step 0.03 ms of 100 ms</span>`;
+ $('actions').innerHTML='<span class="btn red">■ Stop</span><span class="btn">⏸ Pause</span><span class="btn">Bundle ▾</span>';
+ $('insp').innerHTML=`<h3>Live controls</h3><div class="sub">Writes go through the same path an RTU uses</div>
+ <h4>Breakers</h4>${[['breaker_1_4',1],['breaker_3_6',0],['breaker_4_5',1],['breaker_5_6',1],['breaker_6_7',1],['breaker_7_8',1],['breaker_8_2',1],['breaker_8_9',1],['breaker_9_4',1]].map(([n,o])=>`<div class="row"><span>${n}</span><span class="sw ${o?'':'off'}"></span></div>`).join('')}
+ <h4>Loads</h4>${[['load_5',90,.33],['load_7',100,.37],['load_9',125,.46]].map(([n,v,p])=>`<div class="row"><span>${n}</span><span class="slider"><i style="left:${p*106}px"></i></span><span class="in" style="min-width:60px">${v} MW</span></div>`).join('')}
+ <h4>Event log</h4><div class="log">t=10.0 write branch-1_3-6.active = false (canvas)<br>t=10.0 gen_3 offline · gov_1, gov_2 pick up<br>t=11.0 freq low 59.444 Hz<br>t=47.0 |df| &lt; 0.01 Hz (AGC)</div>`;
+ const b=$('bottom');b.style.display='flex';
+ const hist=rows.filter(r=>r[0]<=NOW);
+ const plot=(title,series,lo,hi,unit,w,h)=>{const X=t=>50+t/130*(w-70),Y=v=>12+(hi-v)/(hi-lo)*(h-40);let g=`<svg width="${w}" height="${h}">`;
+  for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;g+=`<line x1="50" x2="${w-20}" y1="${Y(v)}" y2="${Y(v)}" style="stroke:var(--grid)"/><text x="44" y="${Y(v)+4}" font-size="10.5" style="fill:var(--sub)" text-anchor="end">${v.toFixed(unit==='Hz'?2:0)}</text>`}
+  for(let t=0;t<=120;t+=10)g+=`<text x="${X(t)}" y="${h-12}" font-size="10.5" style="fill:var(--sub)" text-anchor="middle">${t}</text>`;
+  g+=`<rect x="${X(NOW)}" y="12" width="${X(130)-X(NOW)}" height="${h-40}" style="fill:var(--canvas)"/><line x1="${X(NOW)}" x2="${X(NOW)}" y1="12" y2="${h-28}" stroke="#dc2626" stroke-dasharray="3 3"/><text x="${X(NOW)+4}" y="24" font-size="10.5" fill="#dc2626">now</text>`;
+  g+=`<line x1="${X(10)}" x2="${X(10)}" y1="12" y2="${h-28}" stroke="#94a3b8" stroke-dasharray="2 3"/><text x="${X(10)+4}" y="${h-32}" font-size="10.5" style="fill:var(--sub)">gen_3 tripped</text>`;
+  for(const [col,c,name] of series){g+=`<polyline fill="none" stroke="${c}" stroke-width="2" points="${hist.map(r=>X(r[0])+','+Y(r[col])).join(' ')}"/>`}
+  g+='</svg>';
+  return `<div class="plot"><div class="t">${title} <span class="sub" style="font-weight:400">vs time (s)</span></div><div class="sub" style="margin-bottom:4px">${series.map(([_,c,n])=>`<span style="color:${c}">━</span> ${n}`).join(' &nbsp; ')}</div>${g}</div>`};
+ b.innerHTML=plot('System frequency',[[1,'#d97706','freq.hz']],59.4,60.05,'Hz',530,250)+plot('Generator output',[[2,'#0d9488','gen_1 MW'],[3,'#2563eb','gen_2 MW'],[4,'#dc2626','gen_3 MW']],0,250,'MW',530,250);
+ $('over').innerHTML='<div class="mini" style="left:auto;right:14px;width:330px">Values stream over /api/events while the model steps at dt = 0.1 s of wall clock. Data: real ieee9 run, gen_3 tripped at t = 10 s.</div>';
+}
+</script></body></html>

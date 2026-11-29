@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
+pub mod diagram;
 mod explain;
 pub use explain::explain;
 
@@ -248,6 +249,15 @@ struct Doc {
     publish_order: Option<Vec<String>>,
     /// Join a HELICS federation (src/helics); checked against the model once it is compiled.
     helics: Option<HelicsDef>,
+    /// Integrator resets (version 2 only): (state, condition, value), applied at the end of a step.
+    #[serde(skip)]
+    resets: Vec<(String, String, String)>,
+    /// Version 2 only: (state, expression) pairs that set a state from the first evaluation of the outputs.
+    #[serde(skip)]
+    seeds: Vec<(String, String)>,
+    /// Version 2 only: (power tag, `from -> to` wire) for each tag a wire drives; writes to these are refused.
+    #[serde(skip)]
+    driven: Vec<(String, String)>,
 }
 fn one() -> usize {
     1
@@ -308,16 +318,22 @@ pub struct Model {
     pub time: f64,
     substeps: usize,
     v: Vec<f64>,
+    /// Every compiled symbol (param, input, state, body field, output, power tag) to its slot in `v`.
+    names: HashMap<String, usize>,
     inputs: HashMap<String, Input>,
     odes: Vec<Ode>,
     towards: Vec<TowardState>,
     bounds: Vec<Bound>,
+    /// (slot, condition, value): while the condition holds at the start of a step the state ends it at the value.
+    resets: Vec<(usize, Node, Node)>,
     bodies: Vec<Body>,
     eval_order: Vec<(usize, Node)>, // output slots with their expression, dependency order
     published: Vec<(String, Kind, usize)>,
     power: Option<PowerRt>,
     /// A power tag was written since the model values were last synced from the power state (see `apply_writes`).
     power_written: bool,
+    /// (power tag, `from -> to` wire) of each wire-driven tag (version 2 only); see `write_refusal`.
+    driven: Vec<(String, String)>,
 }
 
 /// Standoff when a body moving down is held at a closed barrier (keeps it in the zone it came from).
@@ -370,17 +386,26 @@ impl Syms {
 }
 
 fn parse_doc(yaml: &str) -> Result<Doc, String> {
-    let doc: Doc = serde_saphyr::from_str(yaml).map_err(|e| {
-        let e = e.to_string();
-        format!("model: {e}{}", unknown_field_hint(&e))
-    })?;
-    if doc.version != 1 {
-        return Err(format!("model: unsupported version {}", doc.version));
-    }
+    let doc = if diagram::sniff_version(yaml) == Ok(2) {
+        diagram::lower(&diagram::parse(yaml)?)?
+    } else {
+        parse_v1(yaml)?
+    };
     if (doc.dt.is_nan() || doc.dt <= 0.0) || doc.substeps == 0 {
         return Err("model: dt must be > 0 and substeps >= 1".into());
     }
     Ok(doc)
+}
+
+fn parse_v1(yaml: &str) -> Result<Doc, String> {
+    let doc: Doc = serde_saphyr::from_str(yaml).map_err(|e| {
+        let e = e.to_string();
+        format!("model: {e}{}", unknown_field_hint(&e))
+    })?;
+    match doc.version {
+        1 => Ok(doc),
+        v => Err(format!("model: unsupported version {v}")),
+    }
 }
 
 /// serde's `unknown field `x`, expected one of a, b, c` -> the "did you mean" for `x`.
@@ -619,6 +644,16 @@ fn compile_states(
     Ok((odes, towards, bounds))
 }
 
+/// `Doc::resets` against the slot table; lowering only names states it declared.
+fn compile_resets(doc: &Doc, syms: &Syms) -> Result<Vec<(usize, Node, Node)>, String> {
+    (doc.resets.iter())
+        .map(|(s, when, val)| {
+            let ctx = format!("state {s} reset");
+            Ok((syms.map[s], comp(syms, when, &ctx)?, comp(syms, val, &ctx)?))
+        })
+        .collect()
+}
+
 fn compile_bodies(
     doc: &Doc,
     slots: &[(usize, usize)],
@@ -753,10 +788,22 @@ impl Model {
         let power = build_power(&doc, dir, &mut syms)?;
         let mut m = Model::compile(&doc, decl, power, &syms)?;
         m.eval();
+        m.seed(&doc, &syms)?;
         m.power_update();
         m.eval();
         check_helics(&m)?;
         Ok(m)
+    }
+
+    /// Set each seeded state from the outputs as first evaluated, then evaluate again.
+    fn seed(&mut self, doc: &Doc, syms: &Syms) -> Result<(), String> {
+        for (s, e) in &doc.seeds {
+            self.v[syms.map[s]] = comp(syms, e, &format!("state {s} init"))?.eval(&self.v);
+        }
+        if !doc.seeds.is_empty() {
+            self.eval();
+        }
+        Ok(())
     }
 
     /// Compile every expression against the slot table; the model starts at t = 0 with initial values in place.
@@ -768,6 +815,7 @@ impl Model {
     ) -> Result<Model, String> {
         let mut v = initial_values(syms.n, &decl.init);
         let (odes, towards, bounds) = compile_states(doc, &decl.states, syms, &mut v)?;
+        let resets = compile_resets(doc, syms)?;
         let bodies = compile_bodies(doc, &decl.bodies, syms, &mut v)?;
         let eval_order = compile_outputs(doc, &decl.outs, syms)?;
         let power = build_runtime(power, doc, syms, &mut v)?;
@@ -780,15 +828,18 @@ impl Model {
             time: 0.0,
             substeps: doc.substeps,
             v,
+            names: syms.map.clone(),
             inputs: decl.inputs,
             odes,
             towards,
             bounds,
+            resets,
             bodies,
             eval_order,
             published,
             power,
             power_written: false,
+            driven: doc.driven.clone(),
         })
     }
 
@@ -821,6 +872,9 @@ impl Model {
             self.v[i.slot] = if i.is_bool { bit(x != 0.0) } else { x };
             return true;
         }
+        if self.write_refusal(tag).is_some() {
+            return false;
+        }
         let Some(p) = self.power.as_mut() else {
             return false;
         };
@@ -852,7 +906,13 @@ impl Model {
         rejected
     }
 
-    /// The wire type and limits a write to `tag` is judged by (None when the tag is not published).
+    /// Why a write to `tag` is refused: a wire drives it (version 2 models only; a version 1 `drive` tag stays as is).
+    pub fn write_refusal(&self, tag: &str) -> Option<String> {
+        let (_, wire) = self.driven.iter().find(|d| d.0 == tag)?;
+        Some(format!("`{tag}` is driven by wire {wire}"))
+    }
+
+    /// The wire type and limits a write to `tag` is judged by (None when the tag is not published or is driven).
     pub fn write_spec(&self, tag: &str) -> Option<WriteSpec> {
         if let Some(i) = self.inputs.get(tag) {
             let kind = if i.is_bool {
@@ -867,6 +927,9 @@ impl Model {
             });
         }
         let (_, kind) = self.tags().find(|(t, _)| *t == tag)?;
+        if self.write_refusal(tag).is_some() {
+            return None;
+        }
         Some(WriteSpec {
             kind,
             min: f64::NEG_INFINITY,
@@ -882,10 +945,11 @@ impl Model {
     /// True when a write to `tag` would be accepted (a model input, or a writable power tag).
     pub fn writable(&self, tag: &str) -> bool {
         self.inputs.contains_key(tag)
-            || self
-                .power
-                .as_ref()
-                .is_some_and(|p| p.pw.tag_index(tag).is_some_and(|i| p.pw.writable(i)))
+            || self.write_refusal(tag).is_none()
+                && self
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.pw.tag_index(tag).is_some_and(|i| p.pw.writable(i)))
     }
 
     pub fn get(&self, tag: &str) -> Option<Value> {
@@ -893,6 +957,11 @@ impl Model {
             .iter()
             .find(|p| p.0 == tag)
             .map(|(_, k, s)| self.wire(*k, self.v[*s]))
+    }
+
+    /// Any compiled symbol's current value (a published tag, a lowered `block.port`, a state), binary as 0 or 1.
+    pub fn peek(&self, name: &str) -> Option<f64> {
+        self.names.get(name).map(|&s| self.v[s])
     }
 
     /// All published tags at the current instant.
@@ -947,6 +1016,10 @@ impl Model {
             })
             .collect();
         let bd: Vec<(f64, f64)> = self.bodies.iter().map(|b| self.body_step(b, dt)).collect();
+        let rs: Vec<(usize, f64)> = (self.resets.iter())
+            .filter(|r| r.1.eval(&self.v) != 0.0)
+            .map(|r| (r.0, r.2.eval(&self.v)))
+            .collect();
 
         let h = dt / self.substeps as f64;
         for _ in 0..self.substeps {
@@ -963,6 +1036,9 @@ impl Model {
         }
         for b in &self.bounds {
             self.v[b.slot] = self.v[b.slot].clamp(b.min, b.max);
+        }
+        for (slot, x) in rs {
+            self.v[slot] = x;
         }
         self.time += dt;
         self.eval();
@@ -1026,33 +1102,47 @@ fn order_outputs(exprs: Vec<(usize, Node)>, syms: &Syms) -> Result<Vec<(usize, N
             .unwrap_or_default()
     };
     let (mut state, mut order) = (vec![0u8; exprs.len()], vec![]); // 0 new, 1 visiting, 2 done
+    /// `order` is the finished outputs, `path` the ones being visited (the cycle is the end of it from `i` on).
     fn visit(
         i: usize,
         exprs: &[(usize, Node)],
         idx: &HashMap<usize, usize>,
         state: &mut [u8],
-        order: &mut Vec<usize>,
+        (order, path): (&mut Vec<usize>, &mut Vec<usize>),
         name: &dyn Fn(usize) -> String,
     ) -> Result<(), String> {
         match state[i] {
             2 => return Ok(()),
-            1 => return Err(format!("output cycle through `{}`", name(exprs[i].0))),
+            1 => {
+                let from = path.iter().position(|&p| p == i).unwrap_or(0);
+                let names: Vec<String> = path[from..].iter().map(|&p| name(exprs[p].0)).collect();
+                return Err(format!("output cycle through `{}`", names.join("`, `")));
+            }
             _ => {}
         }
         state[i] = 1;
+        path.push(i);
         let mut deps = vec![];
         exprs[i].1.vars(&mut deps);
         for d in deps {
             if let Some(&j) = idx.get(&d) {
-                visit(j, exprs, idx, state, order, name)?;
+                visit(j, exprs, idx, state, (order, path), name)?;
             }
         }
         state[i] = 2;
+        path.pop();
         order.push(i);
         Ok(())
     }
     for i in 0..exprs.len() {
-        visit(i, &exprs, &idx, &mut state, &mut order, &name)?;
+        visit(
+            i,
+            &exprs,
+            &idx,
+            &mut state,
+            (&mut order, &mut vec![]),
+            &name,
+        )?;
     }
     let mut slots: Vec<Option<(usize, Node)>> = exprs.into_iter().map(Some).collect();
     Ok(order
@@ -1074,7 +1164,8 @@ mod tests {
         );
         assert!(e("version: 1\ndt: 0.1\noutputs:\n  a: {type: analog, expr: b}\n  b: {type: analog, expr: a}\n").contains("cycle"));
         assert!(e("version: 1\ndt: 0.1\nstates:\n  s: {init: 0}\n").contains("exactly one"));
-        assert!(e("version: 2\ndt: 0.1\n").contains("version"));
+        assert!(e("version: 3\ndt: 0.1\n").contains("version"));
+        assert!(Model::load("version: 2\ndt: 0.1\n").is_ok());
         assert!(e("version: 1\ndt: 0.1\noutputs:\n  a: {type: analog}\n").contains("no expr"));
         assert!(e("version: 1\ndt: 0.1\nbogus: 1\n").contains("model:"));
         assert!(e(

@@ -206,20 +206,21 @@ fn config_change_restarts_and_bad_config_recovers() {
     w.wait("config restart", 2, |w| {
         w.err().contains("watch: restart: config changed")
     });
-    // the real binary as firmware: invalid XML exits, a valid config starts it again
+    // the real binary as firmware: invalid XML exits, a valid config starts it again. The waits are long because this
+    // firmware is the debug test binary (hundreds of MB), which the watcher hashes every poll and copies to start
     fs::copy(BIN, w.path("real")).unwrap();
     put(&w.path("real"), fs::read(BIN).unwrap(), 0o755);
     fs::write(w.path("fw"), fs::read(w.path("real")).unwrap()).unwrap();
     fs::write(w.path("cfg.xml"), "<not xml").unwrap();
-    w.wait("exited", 5, |w| w.err().contains("watch: exited"));
+    w.wait("exited", 20, |w| w.err().contains("watch: exited"));
     // only a restore can cause a config restart now; the backoff retry would just start the bad config again
     let restarts = w.err().matches("watch: restart: config changed").count();
     fs::copy(RTU, w.path("cfg.xml")).unwrap();
-    w.wait("restart after restore", 5, |w| {
+    w.wait("restart after restore", 20, |w| {
         w.err().matches("watch: restart: config changed").count() > restarts
     });
     let started = w.err().matches("watch: started").count();
-    w.wait("started again", 5, |w| {
+    w.wait("started again", 20, |w| {
         w.err().matches("watch: started").count() > started
     });
     let exits = w.err().matches("watch: exited").count();

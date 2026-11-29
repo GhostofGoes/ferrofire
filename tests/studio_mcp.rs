@@ -1,0 +1,575 @@
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use ferrofire::bundle;
+use ferrofire::studio::actions::Bases;
+use ferrofire::studio::http::{router_with, AppState, Config};
+use ferrofire::studio::mcp::{route, StudioMcp};
+use ferrofire::studio::workspace::Workspace;
+use rmcp::model::CallToolRequestParams;
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::ServiceExt;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_stream::StreamExt;
+use tower::ServiceExt as _;
+
+const TOOLS: [&str; 18] = [
+    "list_block_types",
+    "list_diagrams",
+    "list_tags",
+    "get_diagram",
+    "create_diagram",
+    "edit_diagram",
+    "arrange_diagram",
+    "replace_diagram",
+    "delete_diagram",
+    "validate",
+    "simulate",
+    "explain",
+    "import_case",
+    "bundle",
+    "run_start",
+    "run_write",
+    "run_stop",
+    "run_status",
+];
+
+fn dir(t: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ff-mcp-{}-{t}", std::process::id()));
+    std::fs::remove_dir_all(&d).ok();
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn host_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    }
+}
+
+fn state(d: &std::path::Path, token: Option<&str>) -> AppState {
+    AppState {
+        ws: Arc::new(Mutex::new(Workspace::open(d).unwrap())),
+        runs: Arc::new(ferrofire::studio::run::Runs::new(
+            tokio::sync::broadcast::channel(256).0,
+        )),
+        cfg: Arc::new(Config {
+            dir: d.to_path_buf(),
+            token: token.map(String::from),
+            hosts: vec![],
+            bases: Bases::default().with_host(),
+        }),
+    }
+}
+
+async fn client(st: AppState) -> RunningService<RoleClient, ()> {
+    let (a, b) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        StudioMcp::new(st)
+            .serve(a)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .ok();
+    });
+    ().serve(b).await.unwrap()
+}
+
+/// (is_error, the first text content)
+async fn tool(
+    c: &RunningService<RoleClient, ()>,
+    name: &'static str,
+    args: Value,
+) -> (bool, String) {
+    let params = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+    let r = serde_json::to_value(c.call_tool(params).await.unwrap()).unwrap();
+    let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    (r["isError"] == json!(true), text)
+}
+
+async fn ok(c: &RunningService<RoleClient, ()>, name: &'static str, args: Value) -> Value {
+    let (err, text) = tool(c, name, args).await;
+    assert!(!err, "{name}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn tools_listed() {
+    let c = client(state(&dir("list"), None)).await;
+    let tools = c.list_all_tools().await.unwrap();
+    let v: Vec<Value> = tools
+        .iter()
+        .map(|t| serde_json::to_value(t).unwrap())
+        .collect();
+    let mut names: Vec<&str> = v.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    let mut want = TOOLS.to_vec();
+    want.sort_unstable();
+    assert_eq!(names, want);
+    for t in &v {
+        assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+    }
+    let edit = v.iter().find(|t| t["name"] == "edit_diagram").unwrap();
+    let props = &edit["inputSchema"]["properties"];
+    assert!(props["name"].is_object() && props["ops"].is_object() && props["base_rev"].is_object());
+    let info = serde_json::to_value(c.peer_info().unwrap()).unwrap();
+    assert!(info.to_string().contains("list_block_types"), "{info}");
+}
+
+#[tokio::test]
+async fn agent_builds_validates_simulates_bundles() {
+    let d = dir("agent");
+    let c = client(state(&d, None)).await;
+    let types = ok(&c, "list_block_types", json!({})).await;
+    assert!(types.to_string().contains("lag"));
+    assert_eq!(
+        ok(&c, "create_diagram", json!({"name": "m"})).await,
+        json!({"rev": 1})
+    );
+    let ops = json!([
+        {"op": "add_block", "id": "c", "type": "constant", "params": {"value": 1}},
+        {"op": "add_block", "id": "l", "type": "lag", "params": {"k": 1, "t": 1}},
+        {"op": "add_block", "id": "o", "type": "output", "params": {"tag": "o"}},
+        {"op": "connect", "from": "c.out", "to": "l.in"},
+        {"op": "connect", "from": "l.out", "to": "o.in"},
+    ]);
+    let r = ok(
+        &c,
+        "edit_diagram",
+        json!({"name": "m", "ops": ops, "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(r, json!({"rev": 2}));
+    assert_eq!(
+        ok(&c, "validate", json!({"name": "m"})).await,
+        json!({"issues": []})
+    );
+    let t = ok(&c, "simulate", json!({"name": "m", "seconds": 2})).await;
+    assert_eq!(t["t"].as_array().unwrap().len(), 41);
+    let o = t["series"]["o"].as_array().unwrap();
+    let last = o.last().unwrap().as_f64().unwrap();
+    assert!((last - (1.0 - (-2f64).exp())).abs() < 1e-3, "{last}");
+    let listed = ok(&c, "list_diagrams", json!({})).await;
+    assert_eq!(listed[0]["name"], "m");
+    let got = ok(&c, "get_diagram", json!({"name": "m"})).await;
+    assert_eq!(got["rev"], 2);
+    assert_eq!(got["diagram"]["blocks"].as_array().unwrap().len(), 3);
+    let b = ok(&c, "bundle", json!({"name": "m", "arch": host_arch()})).await;
+    assert_eq!(b["path"], format!("bundles/m-{}", host_arch()));
+    let path = d.join("bundles").join(format!("m-{}", host_arch()));
+    assert_eq!(b["url"], format!("/api/bundles/m-{}", host_arch()));
+    assert!(bundle::embedded(&path).unwrap().is_some());
+    assert_eq!(
+        ok(&c, "delete_diagram", json!({"name": "m"})).await,
+        json!({})
+    );
+    assert!(!d.join("m.yaml").exists());
+}
+
+#[tokio::test]
+async fn other_tools_work() {
+    let c = client(state(&dir("other"), None)).await;
+    let d = json!({"version": 2, "dt": 0.1, "blocks": [], "wires": []});
+    ok(&c, "create_diagram", json!({"name": "a", "diagram": d})).await;
+    let r = ok(
+        &c,
+        "replace_diagram",
+        json!({"name": "a", "diagram": d, "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(r, json!({"rev": 2}));
+    let (err, msg) = tool(
+        &c,
+        "replace_diagram",
+        json!({"name": "a", "diagram": d, "base_rev": 1}),
+    )
+    .await;
+    assert!(err && msg.contains("2"), "{msg}");
+    let case = std::fs::read_to_string("target/golden/case9.py").unwrap();
+    let (err, msg) = tool(
+        &c,
+        "import_case",
+        json!({"name": "../x", "format": "py", "text": case}),
+    )
+    .await;
+    assert!(err && msg.contains("../x"), "{msg}");
+    let (err, _) = tool(
+        &c,
+        "import_case",
+        json!({"name": "i", "format": "py", "text": "nonsense"}),
+    )
+    .await;
+    assert!(err);
+    let bad = json!({"name": "i", "format": "xml", "text": case});
+    let (err, msg) = tool(&c, "import_case", bad).await;
+    assert!(err && msg.contains("xml"), "{msg}");
+    let good = json!({"name": "i", "format": "py", "text": case});
+    let r = ok(&c, "import_case", good).await;
+    assert_eq!(r["rev"], 1);
+    assert!(r["warnings"].is_array());
+    let v = ok(&c, "validate", json!({"name": "i"})).await;
+    assert!(v["issues"].as_array().unwrap().is_empty());
+    let (err, msg) = tool(&c, "bundle", json!({"name": "a", "arch": "mips"})).await;
+    assert!(err && msg.contains("x86_64"), "{msg}");
+    let (err, msg) = tool(&c, "simulate", json!({"name": "a", "seconds": 1e9})).await;
+    assert!(err && msg.contains("steps"), "{msg}");
+    let (err, msg) = tool(&c, "explain", json!({"name": "a", "tag": "nope"})).await;
+    assert!(err, "{msg}");
+    let (err, msg) = tool(
+        &c,
+        "edit_diagram",
+        json!({"name": "a", "ops": [{"op": "fly"}]}),
+    )
+    .await;
+    assert!(err && msg.contains("fly"), "{msg}");
+    let (err, msg) = tool(
+        &c,
+        "create_diagram",
+        json!({"name": "z", "diagram": {"version": 1}}),
+    )
+    .await;
+    assert!(err, "{msg}");
+}
+
+#[tokio::test]
+async fn simulate_applies_timed_writes_and_tag_filter() {
+    let c = client(state(&dir("writes"), None)).await;
+    ok(&c, "create_diagram", json!({"name": "p"})).await;
+    let ops = json!([
+        {"op": "add_block", "id": "i", "type": "input", "params": {"tag": "i", "min": 0, "max": 10}},
+        {"op": "add_block", "id": "o", "type": "output", "params": {"tag": "o"}},
+        {"op": "connect", "from": "i.out", "to": "o.in"},
+    ]);
+    ok(&c, "edit_diagram", json!({"name": "p", "ops": ops})).await;
+    let args = json!({"name": "p", "seconds": 2, "tags": ["o"],
+        "writes": [{"t": 1.0, "tag": "i", "value": 5}, {"t": 1.5, "tag": "i", "value": 99}]});
+    let t = ok(&c, "simulate", args).await;
+    assert_eq!(t["series"].as_object().unwrap().len(), 1);
+    let o = t["series"]["o"].as_array().unwrap();
+    assert_eq!(o[0], 0.0);
+    assert_eq!(o[20], 5.0);
+    assert_eq!(t["refused"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tool_errors_are_tool_errors() {
+    let c = client(state(&dir("errs"), None)).await;
+    let (err, msg) = tool(&c, "edit_diagram", json!({"name": "ghost", "ops": []})).await;
+    assert!(err, "is_error must be set");
+    assert!(msg.contains("ghost"), "{msg}");
+    // a diagram that does not load: simulate reports the issues as a tool error
+    ok(&c, "create_diagram", json!({"name": "g"})).await;
+    let ops = json!([{"op": "add_block", "id": "g", "type": "gain", "params": {"gain": 2}}]);
+    ok(&c, "edit_diagram", json!({"name": "g", "ops": ops})).await;
+    let (err, msg) = tool(&c, "simulate", json!({"name": "g", "seconds": 1})).await;
+    assert!(
+        err && msg.contains("issues") && msg.contains("not connected"),
+        "{msg}"
+    );
+    let v = ok(&c, "validate", json!({"name": "g"})).await;
+    assert_eq!(v["issues"][0]["block"], "g");
+}
+
+async fn mcp_post(app: &Router, body: Value, hdrs: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut r = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if !hdrs.iter().any(|(k, _)| *k == "host") {
+        r = r.header("host", "localhost");
+    }
+    for (k, v) in hdrs {
+        r = r.header(*k, *v);
+    }
+    let resp = app
+        .clone()
+        .oneshot(r.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let (p, b) = resp.into_parts();
+    let text = String::from_utf8(to_bytes(b, usize::MAX).await.unwrap().to_vec()).unwrap();
+    // JSON body, or the first SSE `data:` line
+    let json_text = text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .unwrap_or(&text)
+        .trim();
+    (
+        p.status,
+        serde_json::from_str(json_text).unwrap_or(Value::Null),
+    )
+}
+
+fn init() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "1"}}})
+}
+
+fn app(st: AppState) -> Router {
+    router_with(st.clone(), route(st))
+}
+
+#[tokio::test]
+async fn http_mcp_respects_token() {
+    let a = app(state(&dir("tok"), Some("sekrit")));
+    let (s, _) = mcp_post(&a, init(), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = mcp_post(&a, init(), &[("authorization", "Bearer wrong")]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = mcp_post(&a, init(), &[("authorization", "Bearer sekrit")]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["jsonrpc"], "2.0");
+    assert!(v["result"]["capabilities"]["tools"].is_object(), "{v}");
+    // the router's Host and Origin checks cover /mcp too
+    let (s, _) = mcp_post(
+        &a,
+        init(),
+        &[("authorization", "Bearer sekrit"), ("host", "evil.example")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = mcp_post(
+        &a,
+        init(),
+        &[
+            ("authorization", "Bearer sekrit"),
+            ("origin", "http://evil.example"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn http_mcp_edit_reaches_event_stream() {
+    let st = state(&dir("sse"), None);
+    let a = app(st.clone());
+    st.ws.lock().unwrap().create("a", None).unwrap();
+    let resp = a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut events = resp.into_body().into_data_stream();
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "edit_diagram",
+        "arguments": {"name": "a", "ops": [{"op": "add_block", "id": "x", "type": "constant", "params": {"value": 2}}]}}});
+    let (s, v) = mcp_post(&a, call, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "{v}");
+    let frame = tokio::time::timeout(Duration::from_secs(1), events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = String::from_utf8(frame.to_vec()).unwrap();
+    assert!(frame.contains("event: change\n"), "{frame}");
+    assert!(frame.contains("\"rev\":2"), "{frame}");
+}
+
+#[test]
+fn stdio_stdout_is_only_jsonrpc() {
+    let d = dir("stdio");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrofire"))
+        .args(["studio", "--mcp-stdio", "--dir"])
+        .arg(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let reqs = [
+        init(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ];
+    for r in reqs {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = vec![];
+    while seen.len() < 2 {
+        let mut line = String::new();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "stdout closed after {seen:?}"
+        );
+        let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"));
+        assert_eq!(v["jsonrpc"], "2.0", "{line}");
+        seen.push(v);
+    }
+    assert_eq!(seen[0]["id"], 1);
+    let tools = seen[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), TOOLS.len());
+    drop(stdin);
+    // closing stdin ends the server
+    assert!(child.wait().unwrap().success());
+    assert!(out
+        .lines()
+        .all(|l| serde_json::from_str::<Value>(&l.unwrap()).is_ok()));
+}
+
+#[tokio::test]
+async fn list_tags_tool_matches_http() {
+    let d = dir("tags");
+    let st = state(&d, None);
+    let y = "version: 2\ndt: 0.05\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: o.in}\n";
+    st.ws
+        .lock()
+        .unwrap()
+        .create("a", Some(ferrofire::model::diagram::parse(y).unwrap()))
+        .unwrap();
+    let a = app(st.clone());
+    let c = client(st).await;
+    let v = ok(&c, "list_tags", json!({"name": "a"})).await;
+    let req = Request::builder()
+        .uri("/api/diagrams/a/tags")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let r = a.oneshot(req).await.unwrap();
+    let b = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(v, serde_json::from_slice::<Value>(&b).unwrap());
+    assert_eq!(v["tags"][0]["tag"], "o");
+    assert_eq!(v["tags"][1]["tag"], "i");
+    assert_eq!(
+        (v["tags"][1]["min"].as_f64(), v["tags"][1]["max"].as_f64()),
+        (Some(0.0), Some(10.0))
+    );
+    let g = ok(&c, "get_diagram", json!({"name": "a"})).await;
+    assert_eq!(g["ports"]["i"][0]["name"], "out");
+    let (err, text) = tool(&c, "list_tags", json!({"name": "nope"})).await;
+    assert!(err && text.contains("no diagram"), "{text}");
+}
+
+#[tokio::test]
+async fn run_tools_round_trip() {
+    let d = dir("run");
+    let st = state(&d, None);
+    let y = "version: 2\ndt: 0.05\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: o.in}\n";
+    st.ws
+        .lock()
+        .unwrap()
+        .create("a", Some(ferrofire::model::diagram::parse(y).unwrap()))
+        .unwrap();
+    let c = client(st.clone()).await;
+    let (err, text) = tool(&c, "run_status", json!({"name": "a"})).await;
+    assert!(err && text.contains("no live run"), "{text}");
+    let v = ok(&c, "run_start", json!({"name": "a", "publish_ms": 50})).await;
+    assert_eq!(v["tags"][1]["tag"], "i");
+    assert_eq!(v["tags"][1]["writable"], true);
+    let (err, text) = tool(&c, "run_start", json!({"name": "a"})).await;
+    assert!(err && text.contains("already running"), "{text}");
+    let w = json!({"name": "a", "writes": [{"tag": "i", "value": 4}, {"tag": "i", "value": 11}, {"tag": "o", "value": 1}]});
+    let v = ok(&c, "run_write", w).await;
+    let r = v["refused"].as_array().unwrap();
+    assert_eq!(r.len(), 2, "{v}");
+    assert_eq!(r[0]["tag"], "i");
+    assert!(r[0]["reason"].as_str().unwrap().contains("above its max"));
+    assert_eq!(r[1]["tag"], "o");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let v = ok(&c, "run_status", json!({"name": "a"})).await;
+    assert_eq!(v["values"]["o"], 4.0);
+    assert_eq!(v["name"], "a");
+    assert!(v["t"].as_f64().unwrap() > 0.1, "{v}");
+    assert_eq!(ok(&c, "run_stop", json!({"name": "a"})).await, json!({}));
+    for t in ["run_status", "run_stop"] {
+        let (err, text) = tool(&c, t, json!({"name": "a"})).await;
+        assert!(err && text.contains("no live run"), "{t}: {text}");
+    }
+    let (err, text) = tool(&c, "run_write", json!({"name": "a", "writes": []})).await;
+    assert!(err && text.contains("no live run"), "{text}");
+    let (err, text) = tool(&c, "run_start", json!({"name": "nope"})).await;
+    assert!(err && text.contains("no diagram"), "{text}");
+    // a diagram that does not load: the issues, as a tool error
+    let bad = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    st.ws
+        .lock()
+        .unwrap()
+        .create("bad", Some(ferrofire::model::diagram::parse(bad).unwrap()))
+        .unwrap();
+    let (err, text) = tool(&c, "run_start", json!({"name": "bad"})).await;
+    assert!(err, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["issues"][0]["block"], "g");
+}
+
+#[tokio::test]
+async fn arrange_diagram_tool() {
+    let c = client(state(&dir("arrange"), None)).await;
+    let d = json!({"version": 2, "dt": 0.1, "blocks": [
+        {"id": "c", "type": "constant", "params": {"value": 1}},
+        {"id": "o", "type": "output", "params": {"tag": "o"}, "at": [100, 100]},
+    ], "wires": [{"from": "c.out", "to": "o.in"}]});
+    ok(&c, "create_diagram", json!({"name": "a", "diagram": d})).await;
+    let r = ok(
+        &c,
+        "arrange_diagram",
+        json!({"name": "a", "layout": "layered", "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(
+        r,
+        json!({"rev": 2, "moved": [
+            {"id": "c", "from": null, "to": [0.0, 0.0]},
+            {"id": "o", "from": [100.0, 100.0], "to": [240.0, 0.0]},
+        ]})
+    );
+    // the same op through edit_diagram
+    let r = ok(
+        &c,
+        "edit_diagram",
+        json!({"name": "a", "ops": [{"op": "arrange", "layout": "layered", "direction": "tb"}]}),
+    )
+    .await;
+    assert_eq!(r["rev"], 3);
+    assert_eq!(r["moved"].as_array().unwrap().len(), 1);
+    let (err, msg) = tool(
+        &c,
+        "edit_diagram",
+        json!({"name": "a", "ops": [{"op": "arrange", "layout": "spiral"}]}),
+    )
+    .await;
+    assert!(
+        err && msg.contains("unknown layout `spiral` (use one_line"),
+        "{msg}"
+    );
+    for (args, want) in [
+        (
+            json!({"name": "a", "layout": "spiral"}),
+            "unknown layout `spiral`",
+        ),
+        (
+            json!({"name": "a", "layout": "layered", "ids": ["zz"]}),
+            "unknown block `zz` in ids",
+        ),
+        (
+            json!({"name": "a", "layout": "layered", "base_rev": 1}),
+            "stale base_rev",
+        ),
+        (
+            json!({"name": "a", "layout": "layered", "direction": "up"}),
+            "unknown variant `up`",
+        ),
+    ] {
+        let (err, msg) = tool(&c, "arrange_diagram", args).await;
+        assert!(err && msg.contains(want), "{msg}");
+    }
+}

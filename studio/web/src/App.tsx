@@ -1,0 +1,154 @@
+import { useEffect, useState } from "react";
+import { api, type Issue } from "./api";
+import { ArrangeMenu } from "./ArrangeMenu";
+import { Bundle } from "./Bundle";
+import { Canvas } from "./Canvas";
+import { ImportDialog } from "./ImportDialog";
+import { Inspector } from "./Inspector";
+import { LivePanel, LivePlots, LiveStatus } from "./LivePanel";
+import { issuesOf, startRun, stopRun } from "./live";
+import { Palette } from "./Palette";
+import { RunPanel } from "./RunPanel";
+import { say, useStore } from "./store";
+import { Toasts } from "./Toasts";
+
+const NEW = "\u0000new";
+
+export function App() {
+  const { state, dispatch, open, create, toggleTheme } = useStore();
+  const [naming, setNaming] = useState(false);
+  const [name, setName] = useState("");
+  const [selected, setSelected] = useState<string>();
+  const [picked, setPicked] = useState<string[]>([]);
+  const [subsystems, setSubsystems] = useState(false);
+  const [sim, setSim] = useState(false);
+  const [importing, setImporting] = useState(false);
+  // a block id means nothing in another diagram, and the simulate drawer belongs to one
+  useEffect(() => {
+    setSelected(undefined);
+    setPicked([]);
+    setSim(false);
+  }, [state.open?.name]);
+  const toast = (text: string) => dispatch({ type: "toast", text });
+  const running = state.open?.name;
+  const go = async () => {
+    if (!running) return;
+    try {
+      dispatch({ type: "run", run: await startRun(running) });
+    } catch (e) {
+      // a diagram that does not load: mark where
+      const issues = issuesOf(e);
+      if (issues.length) dispatch({ type: "issues", name: running, issues });
+      toast(issues[0]?.message ?? say(e));
+    }
+  };
+
+  return (
+    <>
+      <header>
+        <div className="logo">
+          <b>ferro</b>fire studio
+        </div>
+        <select
+          className="sel"
+          aria-label="Diagram"
+          value={naming ? NEW : (state.open?.name ?? "")}
+          onChange={(e) => {
+            if (e.target.value === NEW) setNaming(true);
+            else {
+              setNaming(false);
+              if (e.target.value) void open(e.target.value);
+            }
+          }}
+        >
+          <option value="" disabled>
+            Choose a diagram
+          </option>
+          {state.diagrams.map((d) => (
+            <option key={d.name} value={d.name}>
+              {d.name}
+            </option>
+          ))}
+          <option value={NEW}>New…</option>
+        </select>
+        {naming && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void create(name).then(() => setNaming(false));
+              setName("");
+            }}
+          >
+            <input className="sel" autoFocus aria-label="New diagram name" placeholder="name" value={name} onChange={(e) => setName(e.target.value)} />
+          </form>
+        )}
+        {state.open && <span className="sub">rev {state.open.rev}</span>}
+        {state.open && <IssuePill issues={state.open.issues} select={setSelected} />}
+        {state.open && (
+          <button
+            className="btn"
+            onClick={() =>
+              void api<{ issues: Issue[] }>("POST", `/api/diagrams/${encodeURIComponent(state.open!.name)}/validate`)
+                .then((v) => dispatch({ type: "issues", name: state.open!.name, issues: v.issues }))
+                .catch((e) => dispatch({ type: "toast", text: say(e) }))
+            }
+          >
+            Validate
+          </button>
+        )}
+        {state.open && (
+          <button className="btn" aria-pressed={sim} disabled={!!state.run} onClick={() => setSim(!sim)}>
+            Simulate
+          </button>
+        )}
+        {state.open &&
+          (state.run ? (
+            <button className="btn red" onClick={() => void stopRun(state.open!.name).catch((e) => toast(say(e)))}>
+              ■ Stop
+            </button>
+          ) : (
+            <button className="btn pri" onClick={() => void go()}>
+              ▶ Run live
+            </button>
+          ))}
+        {state.open && <ArrangeMenu picked={picked} subsystems={subsystems} onSubsystems={setSubsystems} />}
+        {state.open && <Bundle key={state.open.name} />}
+        <button className="btn" onClick={() => setImporting(true)}>
+          Import…
+        </button>
+        <LiveStatus />
+        <button className="theme" title="Dark / light" aria-label="Toggle theme" onClick={toggleTheme}>
+          ◐
+        </button>
+      </header>
+      <main>
+        <Palette />
+        <div className="center">
+          <div className="canvas">
+            {state.open ? (
+              <Canvas open={state.open} selected={selected} onSelect={setSelected} onPick={setPicked} subsystems={subsystems} />
+            ) : (
+              <p className="sub empty">Choose or create a diagram.</p>
+            )}
+          </div>
+          {state.open && state.run && <LivePlots key={state.open.name} />}
+          {state.open && !state.run && sim && <RunPanel key={state.open.name} onClose={() => setSim(false)} />}
+        </div>
+        {state.run ? <LivePanel /> : <Inspector selected={selected} />}
+      </main>
+      {importing && <ImportDialog onClose={() => setImporting(false)} />}
+      <Toasts />
+    </>
+  );
+}
+
+function IssuePill({ issues, select }: { issues: Issue[]; select(id: string): void }) {
+  if (issues.length === 0) return <span className="pill ok">valid</span>;
+  const first = issues.find((i) => i.block !== null);
+  return (
+    <button className="pill warn" title={issues.map((i) => i.message).join("\n")} onClick={() => first?.block && select(first.block)}>
+      {issues.length} {issues.length === 1 ? "issue" : "issues"}
+      {first?.block ? ` · ${first.block}${first.port ? "." + first.port : ""}` : ""}
+    </button>
+  );
+}

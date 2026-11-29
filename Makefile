@@ -10,7 +10,7 @@ DRY_MIN := 0.8
 # ponytail: pid lock; a kill -9 of make leaves a stale file that src-free ignores because the pid is gone.
 MUTATE_LOCK := .mutate.lock
 
-.PHONY: helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean
+.PHONY: helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench
 help:    # list targets
 	@grep -E '^[a-z-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -54,6 +54,8 @@ mutate: golden image src-free   # mutator: mutation testing (slow, not part of c
 	@echo $$$$ > $(MUTATE_LOCK); trap 'rm -f $(MUTATE_LOCK)' EXIT; $(IN) mutator src
 bench: image   # historical zmq vs nng benchmark matrix (NNG dropped 2026-11-09; needs the old nng build, ~1.2 h) -> docs/bench/results/raw; then: make bench-report
 	python3 bench/run.py
+lock-and-dam-bench: image src-free   # one hour of lock-and-dam at dt 0.1, p99 < 1 ms (manual, not in check)
+	$(IN) cargo test --release --test water -- --ignored one_hour_in_real_time --nocapture
 bench-report:   # tables, charts and docs/bench/transport-comparison.md from the raw results (needs uv)
 	uv run --with matplotlib python bench/report.py
 charts:   # docs/img/charts/*.svg (+ CSVs) and docs/results.md from the committed raw results (needs uv)
@@ -131,6 +133,18 @@ modbac-test: modbac-image   # the BACnet module's tests (pytest, a scripted devi
 
 bacnet-peer:   # opt-in BACnet4J peer lane (conformance/README.md): make bacnet-peer WHO=rust|stock BACNET4J_IMAGE=...; skips without the image
 	$(TP) conformance/bacnet-peer/peer.sh $(or $(WHO),rust)
+
+web:   # build the studio editor (Node on the host, not in the container) -> studio/web/dist, embedded by the next cargo build
+	cd studio/web && npm ci && npm run build
+web-check:   # editor gates: tsc --noEmit (strict), vitest, licence check
+	cd studio/web && npm ci && npm run check
+web-e2e: web   # browser proof: release studio in a container on 127.0.0.1:17654, Playwright on the host in Chrome
+	$(IN) cargo build --release
+	-docker stop ff-e2e >/dev/null 2>&1
+	docker run -d --rm --name ff-e2e --platform $(PLATFORM) -p 127.0.0.1:17654:7654 -v $(CURDIR):/src -w /src $(IMAGE) \
+	  sh -c 'mkdir -p /tmp/e2e && cp models/ieee9.yaml models/lock-and-dam.yaml /tmp/e2e/ && exec target-linux/release/ferrofire studio --dir /tmp/e2e --listen 0.0.0.0:7654 --token e2e' >/dev/null
+	n=0; until curl -sf http://127.0.0.1:17654/ >/dev/null; do n=$$((n+1)); [ $$n -lt 60 ] || { docker logs ff-e2e; docker stop ff-e2e; exit 1; }; sleep 1; done
+	cd studio/web && npx playwright test; rc=$$?; docker stop ff-e2e >/dev/null; exit $$rc
 
 clean:   # remove build output and metrics
 	rm -rf target target-linux dist .metrics

@@ -1,0 +1,141 @@
+import { useEffect, useState } from "react";
+import { say, useStore } from "./store";
+import { blockLabel, controls, push, sig, useTags, writeTags, type Control, type Sample } from "./live";
+import { defaultTags, Plot, TagPicker } from "./PlotChart";
+
+/** `● LIVE t=… · step x ms of dt ms · overruns n`, for the header. */
+export function LiveStatus() {
+  const { state } = useStore();
+  const r = state.run;
+  if (!r || !state.open) return null;
+  return (
+    <span className="status">
+      <span className="pill live">● LIVE</span>
+      <span className="mono">
+        {" "}
+        t={r.t.toFixed(1)} · step {sig(r.step_ms, 2)} ms of {sig(state.open.diagram.dt * 1000)} ms · overruns {r.overruns}
+      </span>
+    </span>
+  );
+}
+
+function Num({ c, value, write }: { c: Extract<Control, { kind: "number" }>; value: number | undefined; write(v: number): void }) {
+  const [text, setText] = useState<string>();
+  const done = () => {
+    const n = Number(text);
+    if (text?.trim() && Number.isFinite(n) && n !== value) write(n);
+    setText(undefined);
+  };
+  return (
+    <input
+      className="in"
+      type="number"
+      step="any"
+      aria-label={c.tag}
+      min={c.min ?? undefined}
+      max={c.max ?? undefined}
+      value={text ?? (value === undefined ? "" : sig(value, 6))}
+      onFocus={() => setText(value === undefined ? "" : sig(value, 6))}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={done}
+      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+    />
+  );
+}
+
+/** The inspector while a run goes: a control for every writable tag the run has, and the event log. */
+export function LivePanel() {
+  const { state, dispatch } = useStore();
+  const o = state.open;
+  const run = state.run;
+  const tags = useTags(o?.name ?? "", o?.rev ?? 0);
+  const [log, setLog] = useState<string[]>([]);
+  const [find, setFind] = useState("");
+  // a log belongs to one run of one diagram
+  useEffect(() => setLog([]), [o?.name]);
+  if (!o || !run) return <aside className="insp" />;
+
+  const add = (line: string) => setLog((l) => [...l.slice(-199), `t=${run.t.toFixed(1)} ${line}`]);
+  const write = async (tag: string, value: number | boolean) => {
+    add(`write ${tag} = ${value}`);
+    try {
+      for (const r of (await writeTags(o.name, [{ tag, value }])).refused) add(`refused ${r.tag}: ${r.reason}`);
+    } catch (e) {
+      dispatch({ type: "toast", text: say(e) });
+    }
+  };
+  // the run's own tags: the diagram may have changed since it started
+  // switches first, as breakers come before setpoints; a long list can be filtered by name
+  const mine = controls(tags.filter((t) => t.tag in run.values && t.tag.includes(find.trim())))
+    .sort((a, b) => Number(b.kind === "switch") - Number(a.kind === "switch"));
+  return (
+    <aside className="insp">
+      {run.rev < o.rev && <div className="banner">Diagram changed since start: restart to apply</div>}
+      <h3>Live controls</h3>
+      <div className="sub">Writes go through the same path an RTU uses</div>
+      <input className="search" aria-label="Filter controls" placeholder="Filter tags…" value={find} onChange={(e) => setFind(e.target.value)} />
+      {mine.length === 0 && <p className="sub">No writable tags.</p>}
+      {mine.map((c) => (
+        <div className="row" key={c.tag}>
+          <span className="tag">{c.tag}</span>
+          {c.kind === "switch" ? (
+            <button
+              role="switch"
+              aria-label={c.tag}
+              aria-checked={run.values[c.tag] === 1}
+              className={`sw${run.values[c.tag] === 1 ? "" : " off"}`}
+              onClick={() => void write(c.tag, run.values[c.tag] !== 1)}
+            />
+          ) : (
+            <Num c={c} value={run.values[c.tag]} write={(v) => void write(c.tag, v)} />
+          )}
+        </div>
+      ))}
+      <h4>Event log</h4>
+      <div className="log" aria-label="Event log">
+        {log.length === 0 ? <span className="sub">Nothing written yet.</span> : log.map((l, i) => <div key={i}>{l}</div>)}
+      </div>
+    </aside>
+  );
+}
+
+/** The bottom drawer while a run goes: rolling plots of the picked tags. */
+export function LivePlots() {
+  const { state } = useStore();
+  const o = state.open!;
+  const run = state.run!;
+  const tags = useTags(o.name, o.rev);
+  const [hist, setHist] = useState<Sample[]>([]);
+  const [picked, setPicked] = useState<string[]>();
+  useEffect(() => setHist((h) => push(h, run)), [run]);
+  const chosen = picked ?? defaultTags(tags.filter((t) => t.tag in run.values));
+  const range: [number, number] = [Math.max(0, run.t - 120), Math.max(0, run.t - 120) + 120];
+  const t = hist.map((s) => s.t);
+  const plots = (["analog", "binary"] as const).flatMap((kind) => {
+    const names = chosen.filter((n) => (tags.find((x) => x.tag === n)?.kind ?? "analog") === kind);
+    return names.length ? [{ kind, lines: names.map((n) => ({ name: n, y: hist.map((s) => s.v[n] ?? NaN) })) }] : [];
+  });
+  return (
+    <div className="bottom">
+      <div className="plots">
+        <div className="bar">
+          <b>Live</b>
+          <TagPicker tags={tags.filter((x) => x.tag in run.values)} picked={chosen} onChange={setPicked} />
+        </div>
+        <div className="plotrow">
+          {plots.length === 0 && <p className="sub">Pick a tag to plot.</p>}
+          {plots.map((p) => (
+            <Plot key={p.kind} title={p.kind === "analog" ? "Analog tags" : "Binary tags"} t={t} lines={p.lines} range={range} />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The values under a block, from the latest run event. */
+export function useBlockLabel(id: string): string[] {
+  const { state } = useStore();
+  const order = state.open?.ports[id]?.filter((p) => p.dir === "Out").map((p) => p.name);
+  return state.run ? blockLabel(state.run.ports, id, order) : [];
+}
