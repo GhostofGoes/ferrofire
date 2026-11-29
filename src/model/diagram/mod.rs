@@ -451,14 +451,29 @@ static REGISTRY: [BlockType; 39] = [
         "breaker",
         "power",
         "Opens or closes a line or transformer from a true or false signal.",
-        &[opt_in("closed"), out("closed")],
+        &[
+            opt_in("closed"),
+            out("closed"),
+            out("sync_angle"),
+            out("sync_slip_hz"),
+            out("close_angle"),
+        ],
         &[spec("on", true, ParamKind::Text)],
     ),
     block(
         "generator",
         "power",
         "A generator on a bus, with an output set point and its power.",
-        &[T, opt_in("p_set"), out("p"), out("q"), out("online")],
+        &[
+            T,
+            opt_in("p_set"),
+            out("p"),
+            out("q"),
+            out("online"),
+            out("island"),
+            out("dw"),
+            out("hz"),
+        ],
         &[
             opt_const("pg"),
             opt_const("qg"),
@@ -643,12 +658,15 @@ static REGISTRY: [BlockType; 39] = [
     ),
 ];
 
-const LINE_PORTS: [Port; 5] = [
+const LINE_PORTS: [Port; 8] = [
     term("a"),
     term("b"),
     out("p_from"),
     out("q_from"),
     out("active"),
+    out("sync_angle"),
+    out("sync_slip_hz"),
+    out("close_angle"),
 ];
 const LINE_PARAMS: [ParamSpec; 4] = [
     req_const("r"),
@@ -936,6 +954,7 @@ fn empty_doc(d: &Diagram) -> Doc {
         helics: None,
         resets: vec![],
         seeds: vec![],
+        island_angles: vec![],
         driven: vec![],
     }
 }

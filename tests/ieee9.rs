@@ -128,28 +128,47 @@ fn assert_finite(m: &Model) {
     })
 }
 
+fn peek(m: &Model, n: &str) -> f64 {
+    m.peek(n).unwrap_or_else(|| panic!("no symbol {n}"))
+}
+
 #[test]
 fn islanding_the_slack_keeps_the_load_island_up() {
     let mut m = Model::load(MODEL).unwrap();
     step(&mut m, 1.0);
     trip(&mut m, "branch-1_1-4");
-    let mut low: f64 = 60.0;
+    let (mut low, mut high): (f64, f64) = (60.0, 60.0);
     for _ in 0..50 {
         m.step(0.1);
         assert_finite(&m);
         low = low.min(analog(&m, "freq.hz"));
+        high = high.max(peek(&m, "gen_1.hz"));
     }
     assert!(low < 59.9, "{low}");
-    assert_eq!(analog(&m, "bus-1.voltage"), 0.0);
+    // islands call 6: the slack's bus stays energized in its own island, unloaded, so its unit speeds up
+    assert!(high > 60.0, "{high}");
+    assert!(analog(&m, "bus-1.voltage") > 0.9);
     for i in 2..=9 {
         // sags with the slack's 71.6 MW gone (bus 9 reads 0.88, bus 4 0.90): energized, not dark
         assert!(analog(&m, &format!("bus-{i}.voltage")) > 0.85, "bus {i}");
     }
-    // the diagram's `online` port is `active && bus voltage > 0`: unit 1 reads offline and delivers nothing
+    // unit 1 sits in island 2 and delivers nothing
     assert_eq!(analog(&m, "generator-1_bus-1.mw"), 0.0);
     assert!(analog(&m, "bus-2.gen_mw") > 0.0 && analog(&m, "bus-3.gen_mw") > 0.0);
+    // the internal island symbols: the load island is 1, the slack's is 2, and none is ever published
+    let isl = |n: &str| m.peek(n).unwrap();
+    assert_eq!(isl("bus-1.island"), 2.0);
+    assert!((2..=9).all(|i| isl(&format!("bus-{i}.island")) == 1.0));
+    assert_eq!(isl("generator-1_bus-1.island"), 2.0);
+    assert_eq!(isl("generator-1_bus-2.island"), 1.0);
+    assert!(m.snapshot().iter().all(|(n, _)| !n.ends_with(".island")));
     step(&mut m, 120.0);
     assert!((analog(&m, "freq.hz") - 60.0).abs() < 0.01);
+    // the governor unloads unit 1 and it settles above 60 under droop
+    let g1 = peek(&m, "gen_1.hz");
+    step(&mut m, 20.0);
+    let later = peek(&m, "gen_1.hz");
+    assert!(g1 > 60.0 && (later - g1).abs() < 1e-3, "{g1} then {later}");
 }
 
 #[test]

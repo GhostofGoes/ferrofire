@@ -154,6 +154,12 @@ pub struct Power {
     pv_type: Vec<f64>, // type a non-slack bus takes: PV if it has a generator, else PQ (or the case's own PV/PQ)
     load_on: Vec<bool>,
     shunt_on: Vec<bool>,
+    /// Island of every bus row and generator row after the last solve (0 dead, 1 the reference island).
+    bus_isl: Vec<usize>,
+    gen_isl: Vec<usize>,
+    /// Bus row of every generator, and its angle offset in degrees (see `set_gen_angle`).
+    gen_row: Vec<usize>,
+    gen_angle: Vec<f64>,
 }
 
 fn f2(x: f64) -> bool {
@@ -250,6 +256,14 @@ impl Power {
             pv_type: pv_types(&case, &rows),
             load_on: vec![true; nb],
             shunt_on: vec![true; nb],
+            bus_isl: vec![0; nb],
+            gen_isl: vec![0; case.gen.len()],
+            gen_row: case
+                .gen
+                .iter()
+                .map(|g| rows[&(g[GEN_BUS] as i64)])
+                .collect(),
+            gen_angle: vec![0.0; case.gen.len()],
             case,
         };
         p.build_tags(extra_loads, extra_shunts);
@@ -462,6 +476,28 @@ impl Power {
         }
     }
 
+    /// The model's internal island symbols, never published: `bus-N.island` per bus row, then `<gen device>.island`.
+    pub fn island_symbols(&self) -> Vec<String> {
+        let buses = self
+            .case
+            .bus
+            .iter()
+            .map(|b| format!("bus-{}.island", b[BUS_I] as i64));
+        buses
+            .chain(self.gen_dev.iter().map(|d| format!("{d}.island")))
+            .collect()
+    }
+
+    /// Island number behind `island_symbols()[i]`.
+    pub fn island_value(&self, i: usize) -> f64 {
+        let nb = self.bus_isl.len();
+        (if i < nb {
+            self.bus_isl[i]
+        } else {
+            self.gen_isl[i - nb]
+        }) as f64
+    }
+
     pub fn n_tags(&self) -> usize {
         self.tags.len()
     }
@@ -564,7 +600,11 @@ impl Power {
     /// The case as the solver sees it: bus types from active/slack, de-activated loads and shunts zeroed.
     fn effective(&self) -> Case {
         let mut c = self.case.clone();
+        let shift = self.angle_shifts();
         for (i, b) in c.bus.iter_mut().enumerate() {
+            if shift[self.bus_isl[i]] != 0.0 {
+                b[VA] -= shift[self.bus_isl[i]];
+            }
             b[BUS_TYPE] = if !self.bus_active[i] {
                 NONE
             } else if self.bus_slack[i] {
@@ -583,10 +623,78 @@ impl Power {
         c
     }
 
-    fn apply(&mut self, s: &Case) {
-        for (b, r) in self.case.bus.iter_mut().zip(&s.bus) {
+    /// Island of bus `row` (0 dead, 1 the reference island) as of the last solve.
+    pub fn bus_island(&self, row: usize) -> usize {
+        self.bus_isl[row]
+    }
+
+    /// Island of generator `g` (0 when it is out of service or its bus is dead).
+    pub fn gen_island(&self, g: usize) -> usize {
+        self.gen_isl[g]
+    }
+
+    /// Index of the generator with bennu device name `dev`.
+    pub fn gen_index(&self, dev: &str) -> Option<usize> {
+        self.gen_dev.iter().position(|d| d == dev)
+    }
+
+    /// Number of energized islands.
+    pub fn n_islands(&self) -> usize {
+        self.bus_isl.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Angle offset of every island number (index 0 dead): island k's lowest-row generator angle less island 1's.
+    /// The reference island and a dead one are never shifted.
+    fn angle_shifts(&self) -> Vec<f64> {
+        let off = |k: usize| {
+            (0..self.gen_isl.len())
+                .find(|&g| self.gen_isl[g] == k)
+                .map_or(0.0, |g| self.gen_angle[g])
+        };
+        (0..=self.n_islands())
+            .map(|k| if k < 2 { 0.0 } else { off(k) - off(1) })
+            .collect()
+    }
+
+    /// Set the angle of generator `g` (degrees): every bus of the other islands that rides on it moves with it at once.
+    /// Returns whether any bus angle moved (never when the grid is not split).
+    pub fn set_gen_angle(&mut self, g: usize, deg: f64) -> bool {
+        if self.n_islands() < 2 {
+            self.gen_angle[g] = deg;
+            return false;
+        }
+        let before = self.angle_shifts();
+        self.gen_angle[g] = deg;
+        let after = self.angle_shifts();
+        let mut moved = false;
+        for (b, &k) in self.case.bus.iter_mut().zip(&self.bus_isl) {
+            if after[k] != before[k] {
+                b[VA] += after[k] - before[k];
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    fn apply(&mut self, s: &pf::Solved) {
+        self.bus_isl.clone_from(&s.island);
+        for g in 0..self.gen_isl.len() {
+            let live = self.case.gen[g][GEN_STATUS] > 0.0;
+            self.gen_isl[g] = if live {
+                self.bus_isl[self.gen_row[g]]
+            } else {
+                0
+            };
+        }
+        let shift = self.angle_shifts();
+        let s = &s.case;
+        for ((b, r), &k) in self.case.bus.iter_mut().zip(&s.bus).zip(&self.bus_isl) {
             b[VM] = r[VM];
-            b[VA] = r[VA];
+            b[VA] = if shift[k] == 0.0 {
+                r[VA]
+            } else {
+                r[VA] + shift[k]
+            };
         }
         for (g, r) in self.case.gen.iter_mut().zip(&s.gen) {
             g[PG] = r[PG];
@@ -607,12 +715,16 @@ impl Power {
         let o = pf::Opts {
             deenergize: self.islands == Islands::Deenergize,
             enforce_q_lims: self.enforce_q_lims,
+            // once split, the reference island stays island 1 (its first bus row) as the load moves
+            prefer: (self.n_islands() > 1)
+                .then(|| self.bus_isl.iter().position(|&k| k == 1))
+                .flatten(),
             ..Default::default()
         };
         let r = pf::runpf(&eff, &o);
         let why = match r {
             Ok(s) if s.success => {
-                self.apply(&s.case);
+                self.apply(&s);
                 self.alert = false;
                 return;
             }
@@ -627,7 +739,7 @@ impl Power {
         self.alert = true;
         if self.dc_fallback {
             if let Ok(s) = pf::runpf(&eff, &pf::Opts { dc: true, ..o }) {
-                self.apply(&s.case);
+                self.apply(&s);
                 for g in self.case.gen.iter_mut() {
                     g[QG] = 0.0;
                 }

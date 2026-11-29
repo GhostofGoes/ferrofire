@@ -160,17 +160,9 @@ The same compile path runs in three places: `studio` preview, `ferrofire run mod
 
 ### Islands
 
-- v2 models run with `islands: deenergize`.
-- The single system frequency belongs to the reference island. Generators and loads in any other island leave the swing
-  equation: their inertia, mechanical power and demand drop out, and their buses read 0 V. Opening a generator's step-up
-  transformer breaker is therefore a loss of that unit's generation and inertia.
-- The reference island is the most-loaded island that has an in-service generator (sum of bus PD; ties go to the island
-  with the most in-service generation capacity, then the lowest bus index). If the REF bus is in it, the REF bus stays
-  the reference; otherwise the island's first PV bus is promoted. When the slack is islanded (ieee9: its step-up
-  branch opens) the old slack's island is de-energized and its unit counts as lost generation and inertia, while the
-  loaded grid stays up and the frequency follows the new reference island. `islands: fail` is unchanged.
-- Ceiling: one frequency for the whole model; a separated island with its own generation is de-energized, not run as a
-  second frequency. A follow-up bead covers per-island frequency if wanted.
+Superseded by [2026-11-27-islands-design.md](2026-11-27-islands-design.md): every island with an in-service generator
+stays energized with its own reference bus, frequency and phase angle; v2 models still run with `islands: deenergize`,
+and `islands: fail` is unchanged.
 
 ### Block library for this work
 
@@ -290,8 +282,7 @@ selectors beyond Switch, shunts and other power devices.
 - Block library limited to what the 9-bus model and its control need.
 - Power blocks auto-publish the full bennu power tag set; unwired ports stay RTU-writable; wired ports are read-only
   and a write to one is refused.
-- Islanding: de-energize; one frequency for the slack's island; units cut off by a breaker count as lost generation
-  and inertia.
+- Islanding: see the islands design (2026-11-27); an island without a unit is de-energized.
 - v2 lowers onto the existing engine in a child module of `model`; v1 behaviour unchanged, guarded by the trace golden.
 - Bundle base is the full binary (studio included); aarch64 base built on the Lima arm64 rig; API/MCP bundles land in
   `DIR/bundles/`.

@@ -1,7 +1,8 @@
 //! Lowering of the system frequency, governor and AGC blocks. Each is a state with an ODE on the v1 engine; the
 //! frequency block reads every generator of the diagram (its `online`, set point and solved `p`).
 
-use super::{num, num_text, signal, Block, Diagram, Doc, Drivers};
+use super::{num, num_text, power, signal, Block, Diagram, Doc, Drivers};
+use crate::expr;
 use crate::model::Kind;
 
 pub(super) fn is_freq(ty: &str) -> bool {
@@ -55,34 +56,126 @@ fn input(b: &Block, drv: &Drivers, port: &str) -> Option<String> {
     drv.get(&format!("{}.{port}", b.id)).map(|d| d.1.clone())
 }
 
-/// `dw' = (sum on_g * (pm_g - pe_g) / base - d * dw) / (2 H)`, with `H = sum on_g * h_s_g`; 0 when `H` is 0.
-fn frequency(d: &Diagram, b: &Block, drv: &Drivers, doc: &mut Doc) {
-    let x = state_of(b);
-    let (mut h, mut dp) = (vec!["0".to_string()], vec!["0".to_string()]);
-    for g in d.blocks.iter().filter(|g| g.ty == "generator") {
-        let on = format!("{}.online", g.id);
-        let pm = input(g, drv, "p_set")
-            .unwrap_or_else(|| format!("({:?})", num(g, "pg").unwrap_or(0.0)));
-        h.push(format!("({on} ? ({:?}) : 0)", num(g, "h_s").unwrap_or(0.0)));
-        dp.push(format!("({on} ? (({pm}) - {}.p) : 0)", g.id));
-    }
-    let (h, dp) = (h.join(" + "), dp.join(" + "));
-    let (f0, base) = (opt(b, "f0", 60.0), opt(b, "base_mva", 100.0));
-    let f = format!(
-        "(({h}) == 0 ? 0 : (({dp}) / {base} - {} * {x}) / (2 * ({h})))",
-        opt(b, "d", 1.0)
+/// The expression for the speed of island `island` (a number or expression): the first unit in block order that is
+/// online with that island number, else 0.
+pub(super) fn island_dw(d: &Diagram, sf: &Block, island: &str) -> String {
+    d.blocks
+        .iter()
+        .filter(|g| g.ty == "generator")
+        .rev()
+        .fold("0".to_string(), |rest, g| {
+            let (id, dw) = (&g.id, dw_state(sf, g));
+            format!("(({id}.online && {id}.island == ({island})) ? {dw} : {rest})")
+        })
+}
+
+fn dw_state(sf: &Block, g: &Block) -> String {
+    format!("{}.dw.{}", sf.id, g.id)
+}
+
+fn th_state(sf: &Block, g: &Block) -> String {
+    format!("{}.th.{}", sf.id, g.id)
+}
+
+/// One speed `dw` and one angle `th` per generator. Units in one island (`same`) share `dw' = (P / base - d * dw) /
+/// (2 H) + C / (H * TAU)`, `H`, `P` summed over the island's online units and `C = sum h_k * (dw_k - dw)` the
+/// coupling that pulls units together after a close (0 while they agree); `th' = 360 * f0 * dw + A / (H * TAU)`.
+/// A unit that is off follows the island its bus is in. With no inertia in the island both states decay to 0 with time constant `TAU`. The system block reports island 1.
+fn frequency(d: &Diagram, b: &Block, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
+    let devices = power::gen_devices(d)?;
+    let tau = format!("({:?})", f64::max(0.1, 2.0 * d.dt));
+    let (f0, base, damp) = (
+        opt(b, "f0", 60.0),
+        opt(b, "base_mva", 100.0),
+        opt(b, "d", 1.0),
     );
-    signal::ode(doc, &x, "0".into(), f);
-    out(doc, b, "dw", x.clone());
-    out(doc, b, "hz", format!("{f0} * (1 + {x})"));
-    out(doc, b, "df_hz", format!("{f0} * {x}"));
+    let gens: Vec<&Block> = d.blocks.iter().filter(|g| g.ty == "generator").collect();
+    let h_of = |g: &Block| num(g, "h_s").unwrap_or(0.0);
+    let pm_of = |g: &Block| {
+        input(g, drv, "p_set").unwrap_or_else(|| format!("({:?})", num(g, "pg").unwrap_or(0.0)))
+    };
+    for g in &gens {
+        let (id, dw, th) = (&g.id, dw_state(b, g), th_state(b, g));
+        out(doc, g, "isl_e", format!("({id}.online ? {id}.island : 0)"));
+        out(doc, g, "isl_dp", format!("({}) - {id}.p", pm_of(g)));
+        // the units in g's island: `isl_e` is a unit's island when it is online, else 0 (never equal to g's). A unit that
+        // is off follows the island its bus is in (the one it would rejoin), so its return is continuous.
+        let home = devices.get(&g.id).map_or(format!("{id}.island"), |(n, _)| {
+            power::bus_tag(*n, "island")
+        });
+        let sum = |mode: u8, reference: &str, term: &dyn Fn(&Block) -> (f64, String)| {
+            let units = gens.iter().map(|k| {
+                let (w, v) = term(k);
+                format!("{}.isl_e, {w:?}, {v}", k.id)
+            });
+            format!(
+                "({home} > 0 ? {}({mode}, {home}, {reference}, {}) : 0)",
+                expr::ISLAND_SUM,
+                units.collect::<Vec<_>>().join(", ")
+            )
+        };
+        let e = |k: &Block| format!("{}.isl_e", k.id);
+        let h = sum(0, &e(g), &|k| (h_of(k), e(k)));
+        let p = sum(1, &e(g), &|k| (0.0, format!("{}.isl_dp", k.id)));
+        let c = sum(2, &dw, &|k| (h_of(k), dw_state(b, k)));
+        let a = sum(2, &th, &|k| (h_of(k), th_state(b, k)));
+        // the four island sums are outputs of the unit, so each is evaluated once per pass, not once per use
+        for (n, e) in [("isl_h", h), ("isl_p", p), ("isl_c", c), ("isl_a", a)] {
+            out(doc, g, n, e);
+        }
+        let (hh, pp, cc, aa) = (
+            format!("{id}.isl_h"),
+            format!("{id}.isl_p"),
+            format!("{id}.isl_c"),
+            format!("{id}.isl_a"),
+        );
+        let f = format!(
+            "({hh} == 0 ? -{dw} / {tau} : (({pp}) / {base} - {damp} * {dw}) / (2 * {hh}) + {cc} / ({hh} * {tau}))"
+        );
+        signal::ode(doc, &dw, "0".into(), f);
+        let f = format!("({hh} == 0 ? -{th} / {tau} : 360 * {f0} * {dw} + {aa} / ({hh} * {tau}))");
+        signal::ode(doc, &th, "0".into(), f);
+        out(doc, g, "dw", dw.clone());
+        out(doc, g, "hz", format!("{f0} * (1 + {dw})"));
+    }
+    let dw = island_dw(d, b, "1");
+    let h = gens.iter().fold("0".to_string(), |h, g| {
+        format!(
+            "{h} + (({0}.online && {0}.island == 1) ? ({1:?}) : 0)",
+            g.id,
+            h_of(g)
+        )
+    });
+    out(doc, b, "dw", dw.clone());
+    out(doc, b, "hz", format!("{f0} * (1 + {dw})"));
+    out(doc, b, "df_hz", format!("{f0} * {dw}"));
     out(doc, b, "h", h);
+    Ok(())
+}
+
+/// The speed state of the generator that governor `b` drives, when `b.dw` is wired from the `system_frequency`'s `dw`.
+fn own_dw(d: &Diagram, sf: Option<&Block>, b: &Block, drv: &Drivers) -> Option<String> {
+    let sf = sf.filter(|sf| {
+        drv.get(&format!("{}.dw", b.id))
+            .is_some_and(|w| w.0 == format!("{}.dw", sf.id))
+    })?;
+    let pm = format!("{}.pm", b.id);
+    let g = (d.blocks.iter()).find(|g| {
+        g.ty == "generator"
+            && drv
+                .get(&format!("{}.p_set", g.id))
+                .is_some_and(|w| w.1 == pm)
+    })?;
+    Some(dw_state(sf, g))
 }
 
 /// `pm' = (p_set + participation * agc - (rating / r) * dw - pm) / tg`, bounded, starting at `p_set`.
-fn governor(b: &Block, drv: &Drivers, doc: &mut Doc) {
+fn governor(d: &Diagram, sf: Option<&Block>, b: &Block, drv: &Drivers, doc: &mut Doc) {
     let x = state_of(b);
-    let (dw, p_set) = (input(b, drv, "dw"), input(b, drv, "p_set"));
+    let (dw, p_set) = (
+        own_dw(d, sf, b, drv).or(input(b, drv, "dw")),
+        input(b, drv, "p_set"),
+    );
     let agc = input(b, drv, "agc").map_or("0".into(), |a| {
         format!("{} * ({a})", opt(b, "participation", 0.0))
     });
@@ -117,22 +210,45 @@ fn agc(b: &Block, drv: &Drivers, doc: &mut Doc) {
     out(doc, b, "z", x);
 }
 
-pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
+/// The diagram's one `system_frequency`, if it has one.
+fn the_frequency(d: &Diagram) -> Result<Option<&Block>, String> {
     let mut seen: Option<&Block> = None;
-    for b in d.blocks.iter().filter(|b| is_freq(&b.ty)) {
-        match b.ty.as_str() {
-            "system_frequency" => {
-                if let Some(old) = seen.replace(b) {
-                    return Err(format!(
-                        "block {}: a diagram has one system_frequency, and {} is already one",
-                        b.id, old.id
-                    ));
-                }
-                frequency(d, b, drv, doc)
+    for b in d.blocks.iter().filter(|b| b.ty == "system_frequency") {
+        if let Some(old) = seen.replace(b) {
+            return Err(format!(
+                "block {}: a diagram has one system_frequency, and {} is already one",
+                b.id, old.id
+            ));
+        }
+    }
+    Ok(seen)
+}
+
+/// Each unit's angle state goes back to the power case; with no frequency block a unit's `dw` and `hz` are 0.
+fn unit_angles(d: &Diagram, sf: Option<&Block>, doc: &mut Doc) -> Result<(), String> {
+    let devices = power::gen_devices(d)?;
+    for g in d.blocks.iter().filter(|g| g.ty == "generator") {
+        match sf {
+            Some(sf) => doc
+                .island_angles
+                .push((devices[&g.id].1.clone(), th_state(sf, g))),
+            None => {
+                out(doc, g, "dw", "0".into());
+                out(doc, g, "hz", "0".into());
             }
-            "governor" => governor(b, drv, doc),
-            _ => agc(b, drv, doc),
         }
     }
     Ok(())
+}
+
+pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
+    let sf = the_frequency(d)?;
+    for b in d.blocks.iter().filter(|b| is_freq(&b.ty)) {
+        match b.ty.as_str() {
+            "system_frequency" => frequency(d, b, drv, doc)?,
+            "governor" => governor(d, sf, b, drv, doc),
+            _ => agc(b, drv, doc),
+        }
+    }
+    unit_angles(d, sf, doc)
 }

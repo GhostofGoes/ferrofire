@@ -709,7 +709,8 @@ fn a_write_batch_equals_the_same_writes_one_by_one() {
 
 // ---- the reference moves to the most-loaded island when the slack is islanded (ferrofire-bvg) ---------------------
 
-/// Buses are (type, PD); gens are (bus, PMAX); branches are (from, to) in service. Returns which buses stay energized.
+/// Buses are (type, PD); gens are (bus, PMAX); branches are (from, to) in service. Returns which buses are in the reference island (island 1;
+/// the other islands with a unit stay energized, numbered 2, 3, ...).
 fn energized(buses: &[(u8, f64)], gens: &[(usize, f64)], branches: &[(usize, usize)]) -> Vec<bool> {
     let mut m =
         String::from("function mpc = c\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n");
@@ -731,7 +732,7 @@ fn energized(buses: &[(u8, f64)], gens: &[(usize, f64)], branches: &[(usize, usi
     };
     let s = pf::runpf(&parse_m(&m).unwrap(), &o).unwrap();
     assert!(s.success);
-    s.case.bus.iter().map(|b| b[VM] > 0.9).collect()
+    s.island.iter().map(|&i| i == 1).collect()
 }
 
 #[test]

@@ -19,6 +19,9 @@ pub struct Opts {
     pub deenergize: bool,
     /// PYPOWER's ENFORCE_Q_LIMS = 1: a PV/slack gen whose Qg leaves [Qmin, Qmax] is held at the limit as a PQ injection and the flow re-run.
     pub enforce_q_lims: bool,
+    /// A case bus row of the previous solve's reference island: while that island is still energized it stays island 1
+    /// (the most-loaded rule only picks when it is gone or this is `None`), so a load change does not swap the numbers.
+    pub prefer: Option<usize>,
 }
 impl Default for Opts {
     fn default() -> Self {
@@ -28,6 +31,7 @@ impl Default for Opts {
             dc: false,
             deenergize: false,
             enforce_q_lims: false,
+            prefer: None,
         }
     } // ppoption PF_TOL, PF_MAX_IT
 }
@@ -35,6 +39,8 @@ impl Default for Opts {
 pub struct Solved {
     pub case: Case,
     pub success: bool,
+    /// Island of every case bus row: 0 dead (not solved), 1 the reference island, 2, 3, ... the other energized ones.
+    pub island: Vec<usize>,
 }
 
 /// ext2int result: only in-service parts, consecutive internal bus numbers, gens sorted by bus.
@@ -695,31 +701,45 @@ fn islands(n: &Net) -> Vec<Vec<bool>> {
     out
 }
 
-/// Where the energized network grows from: the reference buses, unless the slack's island is not the most-loaded one
-/// that has a unit (ties: most capacity, then lowest bus index), in which case that island's first PV bus.
-fn seeds(n: &Net, sets: &BusSets) -> Vec<usize> {
-    let units: Vec<bool> = (0..n.bus.len())
-        .map(|k| sets.0.contains(&k) || sets.1.contains(&k))
+/// (load, in-service capacity) of an island: what ranks it.
+fn load_cap(n: &Net, isl: &[bool]) -> (f64, f64) {
+    let load = (0..n.bus.len()).filter(|&k| isl[k]).map(|k| n.bus[k][PD]);
+    let cap = (0..n.gen.len()).filter(|&g| isl[n.gbus[g]] && on(&n.gen[g]));
+    (load.sum(), cap.map(|g| n.gen[g][PMAX]).sum())
+}
+
+/// The islands that hold a unit (a gen on a reference or PV bus), the reference island first (most load, ties: most
+/// capacity, then lowest bus index), then the rest by lowest bus index.
+fn energized_islands(n: &Net, sets: &BusSets, prefer: Option<usize>) -> Vec<Vec<bool>> {
+    let mut out: Vec<Vec<bool>> = islands(n)
+        .into_iter()
+        .filter(|isl| sets.0.iter().chain(&sets.1).any(|&k| isl[k]))
         .collect();
-    let load_cap = |isl: &[bool]| {
-        let at = |k: &usize| isl[*k];
-        let load = (0..n.bus.len())
-            .filter(at)
-            .map(|k| n.bus[k][PD])
-            .sum::<f64>();
-        let cap = (0..n.gen.len()).filter(|&g| isl[n.gbus[g]] && on(&n.gen[g]));
-        (load, cap.map(|g| n.gen[g][PMAX]).sum::<f64>())
-    };
-    let mut best: Option<((f64, f64), Vec<bool>)> = None;
-    for isl in islands(n) {
-        let key = load_cap(&isl);
-        if units.iter().zip(&isl).any(|(u, i)| *u && *i) && best.as_ref().is_none_or(|b| key > b.0)
-        {
-            best = Some((key, isl));
+    let mut best = (0, None);
+    let kept = prefer.and_then(|r| n.bus_ext.iter().position(|&e| e == r));
+    match kept.and_then(|k| out.iter().position(|isl| isl[k])) {
+        Some(i) => best.0 = i,
+        None => {
+            for (i, isl) in out.iter().enumerate() {
+                let key = load_cap(n, isl);
+                if best.1.is_none_or(|b| key > b) {
+                    best = (i, Some(key));
+                }
+            }
         }
     }
-    match best {
-        Some((_, isl)) if !sets.0.iter().any(|&r| isl[r]) => {
+    if !out.is_empty() {
+        let first = out.remove(best.0);
+        out.insert(0, first);
+    }
+    out
+}
+
+/// Where the energized network grows from: the reference buses, unless the slack's island is not the reference island,
+/// in which case that island's first PV bus.
+fn seeds(sets: &BusSets, first: Option<&Vec<bool>>) -> Vec<usize> {
+    match first {
+        Some(isl) if !sets.0.iter().any(|&r| isl[r]) => {
             sets.1.iter().copied().filter(|&p| isl[p]).take(1).collect()
         }
         _ => sets.0.clone(),
@@ -732,8 +752,9 @@ fn drop_unreachable(
     off: &mut [bool],
     net: Net,
     sets: BusSets,
+    first: Option<&Vec<bool>>,
 ) -> Result<(Net, BusSets), String> {
-    let seen = reachable(&net, &seeds(&net, &sets));
+    let seen = reachable(&net, &seeds(&sets, first));
     if seen.iter().all(|s| *s) {
         return Ok((net, sets));
     }
@@ -743,76 +764,123 @@ fn drop_unreachable(
         }
     }
     let net = ext2int(case, off)?;
-    let sets = bustypes(&net)?;
+    let sets = island_sets(&net)?;
     Ok((net, sets))
 }
 
-fn copy_buses(out: &mut Case, net: &Net, off: &[bool], deenergize: bool) {
+/// Zero `cols` of every row.
+fn clear<const N: usize>(rows: &mut [[f64; N]], cols: &[usize]) {
+    rows.iter_mut()
+        .for_each(|r| cols.iter().for_each(|&c| r[c] = 0.0));
+}
+
+/// Copy `cols` of the solved internal rows `src` onto their external rows `ext` of `dst`.
+fn put<const N: usize>(dst: &mut [[f64; N]], ext: &[usize], src: &[[f64; N]], cols: &[usize]) {
+    for (&r, s) in ext.iter().zip(src) {
+        cols.iter().for_each(|&c| dst[r][c] = s[c]);
+    }
+}
+
+const BUS_OUT: [usize; 2] = [VM, VA];
+const GEN_OUT: [usize; 2] = [PG, QG];
+const BR_OUT: [usize; 4] = [PF, QF, PT, QT];
+
+/// Put the solved parts of `net` onto `out`.
+fn put_net(out: &mut Case, net: &Net) {
+    put(&mut out.bus, &net.bus_ext, &net.bus, &BUS_OUT);
+    put(&mut out.gen, &net.gen_ext, &net.gen, &GEN_OUT);
+    put(&mut out.branch, &net.br_ext, &net.br, &BR_OUT);
+}
+
+/// int2ext: copy the solved internal rows back onto a copy of `case`; everything not solved reads zero.
+fn int2ext(case: &Case, net: &Net, off: &[bool], deenergize: bool) -> Case {
+    let mut out = case.clone();
     for (r, b) in out.bus.iter_mut().enumerate() {
         if off[r] || (deenergize && b[BUS_TYPE] == NONE) {
             b[VM] = 0.0;
             b[VA] = 0.0;
         }
     }
-    for (i, b) in net.bus.iter().enumerate() {
-        out.bus[net.bus_ext[i]][VM] = b[VM];
-        out.bus[net.bus_ext[i]][VA] = b[VA];
-    }
-}
-
-fn copy_gens(out: &mut Case, net: &Net) {
-    for g in out.gen.iter_mut() {
-        g[PG] = 0.0;
-        g[QG] = 0.0;
-    }
-    for (k, g) in net.gen.iter().enumerate() {
-        out.gen[net.gen_ext[k]][PG] = g[PG];
-        out.gen[net.gen_ext[k]][QG] = g[QG];
-    }
-}
-
-fn copy_branches(out: &mut Case, net: &Net) {
-    for b in out.branch.iter_mut() {
-        b[PF] = 0.0;
-        b[QF] = 0.0;
-        b[PT] = 0.0;
-        b[QT] = 0.0;
-    }
-    for (k, b) in net.br.iter().enumerate() {
-        let r = &mut out.branch[net.br_ext[k]];
-        r[PF] = b[PF];
-        r[QF] = b[QF];
-        r[PT] = b[PT];
-        r[QT] = b[QT];
-    }
-}
-
-/// int2ext: copy the solved internal rows back onto a copy of `case`; everything not solved reads zero.
-fn int2ext(case: &Case, net: &Net, off: &[bool], deenergize: bool) -> Case {
-    let mut out = case.clone();
-    copy_buses(&mut out, net, off, deenergize);
-    copy_gens(&mut out, net);
-    copy_branches(&mut out, net);
+    clear(&mut out.gen, &GEN_OUT);
+    clear(&mut out.branch, &BR_OUT);
+    put_net(&mut out, net);
     out
+}
+
+/// The buses of an energized island solved alone: its reference buses, else the bus of its largest in-service unit (ties:
+/// lowest bus) in place of `bustypes`' first PV bus.
+fn island_sets(n: &Net) -> Result<BusSets, String> {
+    let (r, pv, pq) = bustypes(n)?;
+    if n.bus[r[0]][BUS_TYPE] == REF {
+        return Ok((r, pv, pq));
+    }
+    let units: Vec<usize> = r.iter().chain(&pv).copied().collect();
+    let mut best: Option<usize> = None;
+    for g in (0..n.gen.len()).filter(|&g| on(&n.gen[g]) && units.contains(&n.gbus[g])) {
+        if best.is_none_or(|b| n.gen[g][PMAX] > n.gen[b][PMAX]) {
+            best = Some(g);
+        }
+    }
+    let refbus = n.gbus[best.unwrap_or(0)];
+    let pv = units.into_iter().filter(|&b| b != refbus).collect();
+    Ok((vec![refbus], pv, pq))
+}
+
+fn solve_net(net: &mut Net, sets: BusSets, o: &Opts) -> Result<bool, String> {
+    if o.dc {
+        dc(net, (&sets.0, &sets.1, &sets.2))?;
+        Ok(true)
+    } else {
+        solve_ac(net, sets, o)
+    }
+}
+
+/// Several energized islands: each is solved alone (the other buses switched off) and the results merged.
+fn solve_islands(case: &Case, net: &Net, isls: &[Vec<bool>], o: &Opts) -> Result<Solved, String> {
+    let mut out = case.clone();
+    clear(&mut out.bus, &BUS_OUT);
+    clear(&mut out.gen, &GEN_OUT);
+    clear(&mut out.branch, &BR_OUT);
+    let mut island = vec![0; case.bus.len()];
+    let mut success = true;
+    for (k, isl) in isls.iter().enumerate() {
+        let mut off = vec![false; case.bus.len()];
+        for (i, &r) in net.bus_ext.iter().enumerate() {
+            off[r] = !isl[i];
+        }
+        let mut sub = ext2int(case, &off)?;
+        let sets = island_sets(&sub)?;
+        success &= solve_net(&mut sub, sets, o)?;
+        put_net(&mut out, &sub);
+        sub.bus_ext.iter().for_each(|&r| island[r] = k + 1);
+    }
+    Ok(Solved {
+        case: out,
+        success,
+        island,
+    })
 }
 
 /// runpf: solve `case` (not modified) and return the case with VM/VA, Pg/Qg and branch flows filled in.
 /// `Err` means the problem could not be set up or the Jacobian was singular; `success == false` means no convergence.
+/// With `deenergize`, every island that holds a unit is solved with its own reference bus.
 pub fn runpf(case: &Case, o: &Opts) -> Result<Solved, String> {
     let mut off = vec![false; case.bus.len()];
     let mut net = ext2int(case, &off)?;
     let mut sets = bustypes(&net)?;
     if o.deenergize {
-        (net, sets) = drop_unreachable(case, &mut off, net, sets)?;
+        let isls = energized_islands(&net, &sets, o.prefer);
+        if isls.len() > 1 {
+            return solve_islands(case, &net, &isls, o);
+        }
+        (net, sets) = drop_unreachable(case, &mut off, net, sets, isls.first())?;
     }
-    let success = if o.dc {
-        dc(&mut net, (&sets.0, &sets.1, &sets.2))?;
-        true
-    } else {
-        solve_ac(&mut net, sets, o)?
-    };
+    let success = solve_net(&mut net, sets, o)?;
+    let mut island = vec![0; case.bus.len()];
+    net.bus_ext.iter().for_each(|&r| island[r] = 1);
     Ok(Solved {
         case: int2ext(case, &net, &off, o.deenergize),
         success,
+        island,
     })
 }

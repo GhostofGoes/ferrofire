@@ -22,7 +22,19 @@ pub enum Node {
     Bin(BinFn, Box<Node>, Box<Node>),
     Tern(Box<Node>, Box<Node>, Box<Node>),
     Call(Func, Vec<Node>),
+    /// Sum over `units` (member slot, weight, value slot) of those whose member slot equals `island`'s value:
+    /// weight (mode 0), the value (mode 1), or weight * (value - reference) (mode 2), in unit order.
+    Island {
+        mode: u8,
+        island: usize,
+        reference: usize,
+        units: Vec<(usize, f64, usize)>,
+    },
 }
+
+/// Internal name of `Node::Island` in lowered text: `__island_sum(mode, island, reference, (member, weight, value)...)`
+/// with the triples flattened. The model parser rejects it in user-written text.
+pub const ISLAND_SUM: &str = "__island_sum";
 
 fn b(x: bool) -> f64 {
     x as u8 as f64
@@ -334,6 +346,9 @@ impl P<'_> {
                 .map_err(|_| err_at(pos, "if() takes 3 arguments"))?;
             return Ok(Node::Tern(c.into(), x.into(), y.into()));
         }
+        if name == ISLAND_SUM {
+            return island_node(args).ok_or_else(|| err_at(pos, "bad island sum"));
+        }
         let &(_, n, f) = FUNCS
             .iter()
             .find(|f| f.0 == name)
@@ -363,6 +378,39 @@ pub fn compile(src: &str, syms: &HashMap<String, usize>) -> Result<Node, ParseEr
     Ok(n)
 }
 
+fn slot_of(n: &Node) -> Option<usize> {
+    if let Node::Var(i) = n {
+        return Some(*i);
+    }
+    None
+}
+
+fn const_of(n: &Node) -> Option<f64> {
+    match n {
+        Node::Num(x) => Some(*x),
+        Node::Neg(a) => const_of(a).map(|x| -x),
+        _ => None,
+    }
+}
+
+fn island_node(args: Vec<Node>) -> Option<Node> {
+    let [mode, island, reference, rest @ ..] = &args[..] else {
+        return None;
+    };
+    let (chunks, tail) = rest.as_chunks::<3>();
+    tail.is_empty().then_some(())?;
+    let units = chunks
+        .iter()
+        .map(|u| Some((slot_of(&u[0])?, const_of(&u[1])?, slot_of(&u[2])?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Node::Island {
+        mode: const_of(mode)? as u8,
+        island: slot_of(island)?,
+        reference: slot_of(reference)?,
+        units,
+    })
+}
+
 /// Argument values in call order; unused slots stay 0.
 fn eval_args(a: &[Node], v: &[f64]) -> [f64; 3] {
     let mut xs = [0.0; 3];
@@ -372,6 +420,18 @@ fn eval_args(a: &[Node], v: &[f64]) -> [f64; 3] {
     xs
 }
 
+fn island_sum(mode: u8, g: f64, r: f64, units: &[(usize, f64, usize)], v: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &(_, w, x) in units.iter().filter(|u| v[u.0] == g) {
+        sum += match mode {
+            0 => w,
+            1 => v[x],
+            _ => w * (v[x] - r),
+        };
+    }
+    sum
+}
+
 impl Node {
     pub fn eval(&self, v: &[f64]) -> f64 {
         match self {
@@ -379,15 +439,15 @@ impl Node {
             Node::Var(i) => v[*i],
             Node::Neg(a) => -a.eval(v),
             Node::Not(a) => b(a.eval(v) == 0.0),
-            Node::Tern(c, x, y) => {
-                if c.eval(v) != 0.0 {
-                    x.eval(v)
-                } else {
-                    y.eval(v)
-                }
-            }
+            Node::Tern(c, x, y) => [y, x][(c.eval(v) != 0.0) as usize].eval(v),
             Node::Bin(op, l, r) => op(l.eval(v), r.eval(v)),
             Node::Call(f, a) => f(&eval_args(a, v)),
+            Node::Island {
+                mode,
+                island,
+                reference,
+                units,
+            } => island_sum(*mode, v[*island], v[*reference], units, v),
         }
     }
 
@@ -407,6 +467,15 @@ impl Node {
                 y.vars(out);
             }
             Node::Call(_, a) => a.iter().for_each(|n| n.vars(out)),
+            Node::Island {
+                island,
+                reference,
+                units,
+                ..
+            } => {
+                out.extend([*island, *reference]);
+                out.extend(units.iter().flat_map(|u| [u.0, u.2]));
+            }
         }
     }
 }
@@ -423,6 +492,43 @@ mod tests {
         ]
         .into();
         compile(src, &syms).unwrap().eval(&[3.0, 0.95, 4.0])
+    }
+
+    #[test]
+    fn island_sum_adds_the_members_of_the_island_in_order() {
+        let syms: HashMap<String, usize> = ["g", "e1", "e2", "e3", "v1", "v2", "v3", "r"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), i))
+            .collect();
+        let v = [2.0, 2.0, 0.0, 2.0, 10.0, 20.0, 30.0, 4.0];
+        let sum = |mode: u8| {
+            let src = format!("{ISLAND_SUM}({mode}, g, r, e1, 1.5, v1, e2, 7, v2, e3, -0.5, v3)");
+            compile(&src, &syms).unwrap().eval(&v)
+        };
+        assert_eq!(sum(0), 1.5 - 0.5);
+        assert_eq!(sum(1), 10.0 + 30.0);
+        assert_eq!(sum(2), 1.5 * (10.0 - 4.0) + -0.5 * (30.0 - 4.0));
+        let n = compile(
+            &format!("{ISLAND_SUM}(0, g, r, e1, 1, v1, e3, 1, v3)"),
+            &syms,
+        )
+        .unwrap();
+        let mut slots = vec![];
+        n.vars(&mut slots);
+        slots.sort();
+        assert_eq!(slots, [0, 1, 3, 4, 6, 7]);
+        for bad in [
+            "(0, g, r, e1, 1)",
+            "(0, g, r, 1, 1, v1)",
+            "(0, g, r, e1, g, v1)",
+            "(0, g, r, e1, 1, 2)",
+        ] {
+            assert!(
+                compile(&format!("{ISLAND_SUM}{bad}"), &syms).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
