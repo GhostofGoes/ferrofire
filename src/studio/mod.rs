@@ -112,7 +112,11 @@ fn rescan(st: &AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            ws.lock().unwrap().rescan();
+            // reads the directory and parses files: not on a runtime worker, and no lock held across the await
+            let ws = ws.clone();
+            tokio::task::spawn_blocking(move || ws.lock().unwrap().rescan())
+                .await
+                .ok();
         }
     });
 }

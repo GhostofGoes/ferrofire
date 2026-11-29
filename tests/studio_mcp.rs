@@ -573,3 +573,71 @@ async fn arrange_diagram_tool() {
         assert!(err && msg.contains(want), "{msg}");
     }
 }
+
+#[tokio::test]
+async fn conflict_errors_carry_the_current_revision_as_json() {
+    let c = client(state(&dir("conflict"), None)).await;
+    ok(&c, "create_diagram", json!({"name": "a"})).await;
+    let add = |id: &str| json!([{"op": "add_block", "id": id, "type": "constant", "params": {"value": 1}}]);
+    ok(&c, "edit_diagram", json!({"name": "a", "ops": add("x")})).await;
+    let (err, msg) = tool(
+        &c,
+        "edit_diagram",
+        json!({"name": "a", "ops": add("y"), "base_rev": 1}),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&msg).unwrap_or_else(|_| panic!("not JSON: {msg}"));
+    assert!(
+        err && v["current"] == 2 && v["error"].as_str().unwrap().contains("stale"),
+        "{msg}"
+    );
+    let (_, msg) = tool(
+        &c,
+        "arrange_diagram",
+        json!({"name": "a", "layout": "layered", "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(serde_json::from_str::<Value>(&msg).unwrap()["current"], 2);
+    let (_, msg) = tool(
+        &c,
+        "replace_diagram",
+        json!({"name": "a", "diagram": {"version": 2, "dt": 0.1}, "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(serde_json::from_str::<Value>(&msg).unwrap()["current"], 2);
+    // other errors stay plain text
+    let (_, msg) = tool(&c, "get_diagram", json!({"name": "ghost"})).await;
+    assert_eq!(msg, "no diagram `ghost`");
+}
+
+#[tokio::test]
+async fn explain_tool_works_off_the_async_worker() {
+    let c = client(state(&dir("explain"), None)).await;
+    let d = json!({"version": 2, "dt": 0.1, "blocks": [
+        {"id": "c", "type": "constant", "params": {"value": 1}},
+        {"id": "o", "type": "output", "params": {"tag": "o"}},
+    ], "wires": [{"from": "c.out", "to": "o.in"}]});
+    ok(&c, "create_diagram", json!({"name": "a", "diagram": d})).await;
+    let r = ok(&c, "explain", json!({"name": "a", "tag": "o"})).await;
+    assert!(r["text"].as_str().unwrap().contains('o'));
+    let (err, _) = tool(&c, "explain", json!({"name": "a", "tag": "nope"})).await;
+    assert!(err);
+}
+
+#[test]
+fn instructions_say_where_tags_and_writes_come_from() {
+    use rmcp::ServerHandler;
+    let i = StudioMcp::new(state(&dir("instr"), None))
+        .get_info()
+        .instructions
+        .unwrap();
+    for want in [
+        "output",
+        "input",
+        "set_model publish",
+        "host architecture",
+        "--base-x86-64",
+    ] {
+        assert!(i.contains(want), "{want}");
+    }
+}
