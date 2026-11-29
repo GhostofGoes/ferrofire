@@ -198,7 +198,7 @@ fn doctor_against_a_running_provider_and_against_nothing() {
     );
     let (ok, out) = doctor(&ep, &listen, &[]);
     assert!(
-        ok && out.contains("ok    provider: REP answers QUERY: 15 tags"),
+        ok && out.contains("ok    provider: REP answers QUERY: 19 tags"),
         "{out}"
     );
     assert!(out.contains("ok    datagrams: "), "{out}");

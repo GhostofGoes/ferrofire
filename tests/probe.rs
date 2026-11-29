@@ -209,7 +209,8 @@ fn query_read_write_against_a_running_provider() {
     let (_srv, ep) = server("udp://*;127.0.0.1:9");
     let (ok, out, _) = probe(&ep, &["query"], "");
     assert!(
-        ok && out.lines().count() == 15 && out.contains("lowervalve.open\n"),
+        ok && out.lines().count() == 19 && // 15 model tags + 4 health tags
+         out.contains("lowervalve.open\n"),
         "{out}"
     );
     let (_, out, _) = probe(&ep, &["--json", "query"], "");

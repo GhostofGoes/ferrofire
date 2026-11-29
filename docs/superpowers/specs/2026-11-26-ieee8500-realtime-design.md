@@ -6,7 +6,8 @@ and where it came from, is in `2026-11-26-ieee8500-panel.md` next to this file.
 ## Intent
 
 ferrofire should run the IEEE 8500-node test feeder, an unbalanced three-phase distribution feeder, as a provider in
-real time. It should publish every tag at a 0.05 s step, and its results should match OpenDSS. The user's purpose is a
+real time. It should step at 0.05 s, publish the tags field devices read every step and the full tag set on a slow
+clock (amended 2026-11-27, below), and its results should match OpenDSS. The user's purpose is a
 **scale benchmark**: show that ferrofire handles a big distribution feeder on ordinary range VMs, with no special
 hardware. There is no range event date and no existing bennu configuration whose tag names must be matched.
 
@@ -35,7 +36,9 @@ EMT, IEC 61850 Sampled Values, waveforms and hardware in the loop are out of sco
 2. Static agreement with OpenDSS: every node is within 1e-3 pu of an OpenDSS run at tolerance 1e-8.
 3. Dynamic agreement: with regulator and capacitor controls in time mode, trajectories match OpenDSS within one tap
    position and one control delay, and final tap and capacitor states are identical.
-4. Every tag is published every step. The skeptic counted about 103,000 tags under pybennu's bus and line scheme, which
+4. **Amended 2026-11-27:** the tags field devices read are published every step; the full set is published on a slow
+   clock (see "Amendment after the baseline"). Originally: every tag published every step. The skeptic counted about
+   103,000 tags under pybennu's bus and line scheme (the baseline measured 368,756), which
    is about 80 MB/s of datagram text at 20 Hz as published today. A stock bennu field device receives them unchanged.
 5. `ferrofire bench MODEL` exists and works for every model, not only the 8500. Every running provider publishes
    overrun, lag, worst-tick and converged tags.
@@ -133,7 +136,8 @@ EMT, IEC 61850 Sampled Values, waveforms and hardware in the loop are out of sco
 - Names follow pybennu's OpenDSS provider scheme for buses, lines, transformers, regulators, capacitors and switches.
   This is the scheme the skeptic counted at about 103,000 tags. The builder confirms it against pybennu's source and
   records any departure.
-- Every tag is published every step (user's choice). The publish path must sustain that inside the bench pass rule
+- **Superseded 2026-11-27** by "Amendment after the baseline". Originally: every tag is published every step (user's
+  choice). The publish path must sustain that inside the bench pass rule
   without changing the wire format. The builder measures the current cost first (`engine_tick` snapshots and formats
   every tag as text), then optimises inside the format: for example, reuse buffers and avoid re-formatting unchanged
   values. Whether stock bennu field devices accept datagrams carrying only changed tags is unverified. If they do, that
@@ -188,7 +192,7 @@ EMT, IEC 61850 Sampled Values, waveforms and hardware in the loop are out of sco
    - the 8500 then runs with operator-driven taps and capacitors.
 5. **Controls (time-boxed):** regulator and capacitor controls with delays, auto/manual tags and dead-bus hold, checked
    against OpenDSS time mode.
-6. **Publish path:** sustain every tag at 20 Hz.
+6. **Publish path (amended 2026-11-27):** device tags every step, the full set spread over a slow clock.
 7. **Range VM benchmark:** on x86_64 and aarch64 range VMs under contention. If it fails: a worker-thread solve, then
    low-rank updates.
 
@@ -196,7 +200,8 @@ EMT, IEC 61850 Sampled Values, waveforms and hardware in the loop are out of sco
 
 1. Static: every node within 1e-3 pu of OpenDSS at 1e-8, for the base case and every one of the 60 panel events.
 2. Dynamic: time-mode trajectories within one tap and one control delay, with identical final states.
-3. `ferrofire bench` passes at `dt = 0.05 s`, publishing every tag:
+3. `ferrofire bench` passes at `dt = 0.05 s`, publishing as amended 2026-11-27 (device slices every step, the full set
+   spread over its slow clock):
    - on one arm64 core;
    - on an x86_64 and an aarch64 range VM under contention, or with a reported number when the VM class cannot pass,
      together with the next step from Parallelism.
@@ -208,7 +213,8 @@ EMT, IEC 61850 Sampled Values, waveforms and hardware in the loop are out of sco
 
 Calls marked "my call" were made by the orchestrator, not the user; check them.
 
-1. **Every tag at 20 Hz is the user's target, and the result is measured, not assumed.**
+1. **Every tag at 20 Hz is the user's target, and the result is measured, not assumed.** (Superseded 2026-11-27 by
+   "Amendment after the baseline"; the receipt test stays, run against a device's slice and the slow full set.)
    - Acceptance gains a receipt test: a stock bennu field device subscribed to the full set for 10 minutes. It reports
      datagrams lost and the age of the newest value per tag.
    - Because this is a scale benchmark, a measured shortfall on a VM class is an acceptable result when it comes with
@@ -256,3 +262,40 @@ Calls marked "my call" were made by the orchestrator, not the user; check them.
 - Publish optimisations within the wire format.
 - Thread layout, if a worker thread turns out to be needed.
 - Calibrating the static estimate's constants.
+
+## Amendment after the baseline (2026-11-27)
+
+The baseline (`docs/bench/results/ieee8500-baseline.md`) measured 368,756 tags under pybennu's scheme, 16.6 MB and
+11,485 datagrams per full publish, and stock bennu losing part of 21 % of its publishes at one publish every 2.5 s.
+Every tag at 20 Hz would be about 7.4 million tag values, about 330 MB/s, which every listening field device would also
+have to parse. Ferrofire's measured publish ceiling is about 3.2 million tag values a second on one core (8,112 tags at
+398 Hz, `docs/bench/max-rate.md`).
+
+**The user's decision:** publish the tags field devices read every step (20 Hz), and the full set on a slow clock.
+
+**What this rests on (read, not assumed).** A stock bennu field device applies each point of each datagram on its own:
+`InputModule.cpp` splits a datagram into points, applies the ones it knows and counts the rest as unknown. A multi-
+datagram cycle is already a run of partial messages (8,112 tags, about 160 datagrams a cycle, lost nothing on stock), and
+the live range ran per-RTU groups to stock RTUs (`datagram-v1-bench.md`, section G). So a message carrying only some
+tags is safe, and the wire format does not change.
+
+**My calls (check them):**
+- **Device tags are the existing slices.** `publish_slices` in the model and `--publish-tags ENDPOINT=a,b,c` or
+  `ENDPOINT=@config.xml` (a bennu field-device config) already give each RTU an endpoint carrying only its tags. They
+  publish every publish period, which for the 8500 is every step.
+- **The full set gets its own period**, `publish_full_rate` in the model and `--full-rate SECONDS` on `run`. Unset, it
+  is the publish period, so every existing model publishes exactly as before; the 8500 model sets 2 s (pybennu's own
+  clock).
+- **The full set is spread, not burst.** With a full period N times the publish period, each publish tick sends the next
+  1/N of the full set's tags, in snapshot order, wrapping round. The whole set refreshes every full period and each
+  tick's cost stays flat (368,756 / 40 is about 9,200 tags a tick, inside the measured 8,112-tag envelope). Sending it in
+  one tick cannot meet max < 50 % of dt.
+- **REP reads stay exact:** every tag's value is current at every step, so a READ of any tag sees the latest solve. The
+  phase 4 bench decides whether computing every tag every step fits; if it does not, the fallback is computing element
+  quantities only for tags a slice, this tick's share of the full set, or a REP read needs.
+- **String-valued pybennu fields** (`name`, `bus`, `phases`, `source_bus`, `dest_bus`, `winding*_bus`,
+  `winding_pattern_*`) are not published: ferrofire tags are analog or binary. Values are not rounded to 3 decimals as
+  pybennu does.
+- **Plans.** Phases 4 and 6 are one plan (exporter, network solve, tags, writes, dead sections, event parity, the full-set
+  clock). Controls (phase 5, time-boxed) and the range VM run (phase 7, live rig, arm64 now, x86 when a VM class exists)
+  are separate plans, each approved on its own. The v2 diagram "Feeder" block is a follow-up bead.

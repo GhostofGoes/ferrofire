@@ -147,11 +147,11 @@ fn number(v: Value) -> f64 {
 }
 
 /// Remember what was just published (one lock per publish cycle).
-pub fn publish(snap: &[(String, Value)], now: Instant) {
+pub fn publish<'a>(points: impl IntoIterator<Item = &'a (String, Value)>, now: Instant) {
     let mut st = lock(&TAGS);
     st.seq += 1;
     let seq = st.seq;
-    for (name, v) in snap {
+    for (name, v) in points {
         let entry = (number(*v), seq, now);
         match st.map.get_mut(name) {
             Some(e) => *e = entry,

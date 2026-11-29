@@ -46,7 +46,7 @@ def start_provider(n, pargs, pid1=True):
     """Provider container on the bench bridge. pid1: ferrofire is PID 1 (the monitor samples its CPU); else it is exec'd
     so it can be killed and restarted without the container (and the shared network namespace) going away."""
     base = ["docker", "run", "-d", "--name", "ffb-prov", "--network", R.NET, "--cap-add", "NET_ADMIN", *R.MNT, R.IMG]
-    cmd = [R.FF, "run", f"/src/bench/models/m{n}.yaml", *pargs]
+    cmd = [R.FF, "run", f"/src/bench/models/m{n}.yaml", "--no-health-tags", *pargs]
     if pid1:
         R.sh(*base, *cmd, stdout=subprocess.DEVNULL)
     else:
@@ -204,7 +204,7 @@ def scen_misspell():
     bridge = run_in(R.FF, "pull-bridge", "--server", "tcp://ffb-prov:5555", "--publish", "udp://127.0.0.1:42000", "--tags", "sim.t,bench.t0001,bench.t0002x", "--rate", "100")
     res.append(("pull-bridge --tags sim.t,bench.t0001,bench.t0002x", bridge.returncode, bridge.stdout + bridge.stderr))
     clean()
-    pub = run_in(R.FF, "run", "/src/bench/models/m100.yaml", "--publish-tags", "udp://*;239.0.0.1:41000=sim.t,bench.t0001x")
+    pub = run_in(R.FF, "run", "/src/bench/models/m100.yaml", "--no-health-tags", "--publish-tags", "udp://*;239.0.0.1:41000=sim.t,bench.t0001x")
     res.append(("run --publish-tags ...=sim.t,bench.t0001x", pub.returncode, pub.stdout + pub.stderr))
     pathlib.Path(f"{out}.txt").write_text("".join(f"## {what}\nexit {rc}\n{text.strip()}\n\n" for what, rc, text in res))
 

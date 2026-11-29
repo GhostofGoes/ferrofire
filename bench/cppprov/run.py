@@ -52,7 +52,7 @@ def start(prov, fd, n, r, pub):
               f"--publish-endpoint 'udp://*;{GROUP[prov]}:40000' --publish-rate {pub}")
     else:
         (CFG / f"N{n}_R{r}/model-{pub}.yaml").write_text((CFG / f"N{n}_R{r}/model.yaml").read_text().replace("__RATE__", pub))
-        run_c("ffc-prov", "provider", FF_IMG, FF, "run", f"{c}/model-{pub}.yaml", "--stamp-writes")
+        run_c("ffc-prov", "provider", FF_IMG, FF, "run", f"{c}/model-{pub}.yaml", "--stamp-writes", "--no-health-tags")
     for k in range(1, r + 1):
         xml = f"{c}/rtu-{k}-{GROUP[prov].format(n=k)}.xml"
         if fd == "ferrofire":

@@ -32,8 +32,8 @@ rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 prost = { version = "0.14", default-features = false, features = ["derive", "std"], optional = true }
 
-# Elasticsearch / OpenSearch export (src/elastic, src/groundtruth): a small HTTP/1.1 client over rustls (ring); roots from a CA file or the OS store.
-serde_json = { version = "1", optional = true }
+# `ferrofire bench --json`, ffmod/1 and the Elasticsearch export (src/elastic, src/groundtruth: a small HTTP/1.1 client over rustls (ring); roots from a CA file or the OS store).
+serde_json = "1"
 rustls-native-certs = { version = "0.8", optional = true }
 base64 = { version = "0.23", optional = true }
 # studio HTTP API (src/studio/http.rs): no default features, so no ws/multipart/tracing/form
@@ -58,13 +58,13 @@ proto-mqtt = ["dep:rumqttc", "dep:prost", "dep:rustls"]
 # default-on like proto-mqtt: the crap and mutate gates build the default features only
 proto-scpi = []
 # ffmod/1: external protocol modules (src/fd/proto/external); default-on for the same reason
-external = ["dep:serde_json"]
+external = []
 # default-on for the same reason: groundtruth monitor and the provider [elastic] export
-elastic = ["dep:rustls", "dep:rustls-native-certs", "dep:serde_json", "dep:base64"]
+elastic = ["dep:rustls", "dep:rustls-native-certs", "dep:base64"]
 # default-on for the same reason: `ferrofire run` as a HELICS federate (src/helics). No crate: libhelics is dlopen'd at run time.
 helics = []
 # default-on for the same reason: `ferrofire studio` (src/studio), the diagram workspace, JSON API and MCP server
-studio = ["dep:serde_json", "dep:axum", "dep:tokio-stream", "dep:rmcp"]
+studio = ["dep:axum", "dep:tokio-stream", "dep:rmcp"]
 all-protocols = ["default", "proto-iec61850", "proto-iccp"]
 
 [profile.release]

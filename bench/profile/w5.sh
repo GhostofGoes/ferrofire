@@ -3,7 +3,7 @@
 source /var/tmp/ff-prof/scripts/lib.sh
 IMG=ffprof-perf:22.04
 guard && cleanup
-dr --name ffp-prov --network-alias provider $IMG $FF run /out/m8112.yaml --rate 0.1 >/dev/null; sleep 3
+dr --name ffp-prov --network-alias provider $IMG $FF run /out/m8112.yaml --no-health-tags --rate 0.1 >/dev/null; sleep 3
 dr --name ffp-fd --network-alias rtu $IMG $FF field-device --file /out/rtu8112-iccp.xml >/dev/null; sleep 8
 docker logs ffp-fd 2>&1 | grep -iE "iccp|error|warn" | head -3 | cut -c1-200
 dr --name ffp-iccp $IMG /src/target-prof/release/iccpload rtu:102 60 100 >/dev/null; sleep 6

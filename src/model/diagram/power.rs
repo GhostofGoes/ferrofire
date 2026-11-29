@@ -519,6 +519,7 @@ pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<Vec<Str
     doc.driven = drive.1;
     doc.power = Some(PowerDef {
         case: None,
+        feeder: None,
         tags: Some("pypower".into()),
         resolve: None,
         max_interval: None,

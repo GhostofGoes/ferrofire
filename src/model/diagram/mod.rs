@@ -1028,6 +1028,7 @@ fn empty_doc(d: &Diagram) -> Doc {
         dt: d.dt,
         substeps: d.substeps.unwrap_or(1),
         publish_rate: None,
+        publish_full_rate: None,
         publish_slices: vec![],
         params: Ordered(d.params.clone()),
         inputs: Ordered::default(),

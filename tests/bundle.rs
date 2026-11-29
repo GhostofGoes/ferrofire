@@ -1,6 +1,7 @@
 //! `ferrofire bundle`: round trip, a bundled provider that serves its model, subcommands still win, wrong architecture and
 //! a tampered payload refused.
 use ferrofire::bundle::{embedded, write, Arch};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -291,4 +292,134 @@ fn tampered_bundle_refuses_to_start() {
     bad[n - 48..n - 40].copy_from_slice(&u64::MAX.to_le_bytes());
     std::fs::write(&p, &bad).unwrap();
     assert!(embedded(&p).unwrap_err().contains("payload bytes"));
+}
+
+#[test]
+fn bundle_carries_bench_and_warns_on_another_host() {
+    let d = tmp("bench");
+    let mut r = ferrofire::bench::Report {
+        model: "ieee9".into(),
+        host: ferrofire::bench::Host {
+            arch: "elsewhere-arch".into(),
+            cpu: "elsewhere".into(),
+            cores: 7,
+        },
+        dt: 100.0,
+        load_ms: 1.0,
+        pass: true,
+        classes: vec![],
+        lag_ms: 0.0,
+        refused_writes: vec![],
+        max_iterations: None,
+    };
+    let rp = d.join("report.json");
+    std::fs::write(&rp, serde_json::to_vec(&r).unwrap()).unwrap();
+    let out = d.join("provider");
+    ferrofire::bundle::write_with(
+        Path::new(BIN),
+        &model("ieee9.yaml"),
+        host(),
+        &out,
+        Some(&rp),
+    )
+    .unwrap();
+    let b = embedded(&out).unwrap().unwrap();
+    assert_eq!(b.bench(), Some(r.clone()));
+    assert!(embedded(&bundle("nobench", &model("ieee9.yaml")))
+        .unwrap()
+        .unwrap()
+        .bench()
+        .is_none());
+
+    let serve = |exe: &Path| {
+        let server = format!("tcp://127.0.0.1:{}", free_port());
+        let mut c = Command::new(exe)
+            .args(["--server", &server, "--publish", "udp://*;127.0.0.1:45998"])
+            .args(["--rate", "0.05"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut up = false;
+        for _ in 0..50 {
+            if req(&server, "READ=freq.hz").is_some() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+        let mut s = String::new();
+        c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
+        c.wait().unwrap();
+        (up, s)
+    };
+    let (up, text) = serve(&out);
+    assert!(up, "still serves: {text}");
+    assert!(
+        text.contains(
+            "Warn: bench result is from elsewhere (7 cores, elsewhere-arch); this host is "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("; run ferrofire bench here"), "{text}");
+    // a result from this very host is not warned about
+    r.host = ferrofire::bench::host();
+    std::fs::write(&rp, serde_json::to_vec(&r).unwrap()).unwrap();
+    let same = d.join("same");
+    ferrofire::bundle::write_with(
+        Path::new(BIN),
+        &model("ieee9.yaml"),
+        host(),
+        &same,
+        Some(&rp),
+    )
+    .unwrap();
+    let (up, text) = serve(&same);
+    assert!(up && !text.contains("bench result"), "{text}");
+    // a report that is not a report is refused at bundle time
+    std::fs::write(&rp, b"{}").unwrap();
+    let e = ferrofire::bundle::write_with(
+        Path::new(BIN),
+        &model("ieee9.yaml"),
+        host(),
+        &d.join("x"),
+        Some(&rp),
+    )
+    .unwrap_err();
+    assert!(e.contains("report.json"), "{e}");
+}
+
+#[test]
+fn bundle_carries_the_feeder() {
+    let d = tmp("feeder");
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/feeder/ieee13.feeder.json");
+    std::fs::create_dir_all(d.join("net")).unwrap();
+    std::fs::copy(&fx, d.join("net/f.feeder.json")).unwrap();
+    std::fs::write(
+        d.join("m.yaml"),
+        "version: 1\ndt: 0.05\npower:\n  feeder: net/f.feeder.json\n",
+    )
+    .unwrap();
+    let out = d.join("out");
+    write(Path::new(BIN), &d.join("m.yaml"), host(), &out).unwrap();
+    let b = embedded(&out).unwrap().unwrap();
+    let names: Vec<_> = b.files.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(names, ["m.yaml", "net/f.feeder.json"]);
+    assert_eq!(b.files[1].1, std::fs::read(&fx).unwrap());
+    // the bundle's model runs from its own directory, with the original gone
+    std::fs::remove_dir_all(d.join("net")).unwrap();
+    let at = b.extract().unwrap();
+    let yaml = std::fs::read_to_string(&at).unwrap();
+    let mut m = ferrofire::model::Model::load_in(&yaml, at.parent()).unwrap();
+    m.step(0.05);
+    assert!(m.tags().any(|(t, _)| t == "bus_634.voltage_mag_p1"));
+    // a missing feeder file is refused, nothing written
+    std::fs::write(
+        d.join("bad.yaml"),
+        "version: 1\ndt: 0.05\npower:\n  feeder: gone.json\n",
+    )
+    .unwrap();
+    let e = write(Path::new(BIN), &d.join("bad.yaml"), host(), &d.join("o2")).unwrap_err();
+    assert!(e.contains("gone.json"), "{e}");
+    assert!(!d.join("o2").exists());
 }

@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)] // allowed only in `sys`, `simulink::ipc` and `helics::ffi`
 
+pub mod bench;
 pub mod bennu;
 pub mod bundle;
 pub mod datagram;
@@ -15,6 +16,7 @@ pub mod fd;
 #[cfg(feature = "elastic")]
 pub mod groundtruth;
 pub mod gt;
+pub mod health;
 pub mod helics;
 pub mod hint;
 pub mod hw;

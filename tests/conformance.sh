@@ -7,7 +7,7 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 docker run --rm --name ff-conf-$$ -v "$D/dist:/sim:ro" -v "$D/tests/conformance:/conf:ro" -v "$D/models:/models:ro" bennu:arm64 bash -c '
 mkdir -p /tmp/w && cd /tmp/w && cp /sim/ferrofire . && cp /conf/rtu-1.xml .
 echo "ldd libzmq: $(ldd ./ferrofire | grep -c zmq) (0 = statically linked)"
-./ferrofire run /models/waterway.yaml >rb.log 2>&1 &
+./ferrofire run /models/waterway.yaml --no-health-tags >rb.log 2>&1 &
 sleep 1
 python3 /conf/dish.py >sub.log 2>&1 &
 bennu-field-device --file rtu-1.xml >fd.log 2>&1 &

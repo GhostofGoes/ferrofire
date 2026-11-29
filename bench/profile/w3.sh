@@ -4,7 +4,7 @@ source /var/tmp/ff-prof/scripts/lib.sh
 IMG=ffprof-perf:22.04
 RATE=${RATE:-0.05}; W=${W:-w3-fd-8112-20hz-modbus}
 guard && cleanup
-dr --name ffp-prov --network-alias provider $IMG $FF run /out/m8112.yaml --rate $RATE >/dev/null
+dr --name ffp-prov --network-alias provider $IMG $FF run /out/m8112.yaml --no-health-tags --rate $RATE >/dev/null
 sleep 3
 dr --name ffp-fd --network-alias rtu $IMG $FF field-device --file /out/rtu8112.xml >/dev/null
 sleep 8; docker logs ffp-fd 2>&1 | tail -3 | cut -c1-200

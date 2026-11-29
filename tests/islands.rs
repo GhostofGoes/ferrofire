@@ -783,3 +783,28 @@ fn promoted_island_reference_mw_write_is_acked_then_overridden() {
     m.step(m.dt);
     assert!(matches!(m.get(tag), Some(Value::Analog(x)) if x > 100.0));
 }
+
+/// A unit alone in its island overspeeds and its governor backs it off; once the grid is whole again and the 7-8 tie is
+/// opened and closed, the warm start across that tie sits ~35 degrees apart and Newton diverged from it, for good: the
+/// failed solve kept the last solution, so every later tick started from the same bad point.
+#[test]
+fn a_tie_closed_after_a_split_and_merge_still_converges_every_tick() {
+    let mut m = Model::load(IEEE9).unwrap();
+    for _ in 0..31 {
+        m.step(m.dt);
+    }
+    for (tag, on) in [
+        ("bus-6.active", false),
+        ("bus-6.active", true),
+        ("branch-1_7-8.active", false),
+        ("branch-1_7-8.active", true),
+    ] {
+        write(&mut m, tag, on);
+        m.step(m.dt);
+        assert!(m.converged(), "{tag} = {on}");
+    }
+    for k in 0..30 {
+        m.step(m.dt);
+        assert!(m.converged(), "tick {k} after the 7-8 tie closed");
+    }
+}

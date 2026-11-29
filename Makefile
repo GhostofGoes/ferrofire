@@ -24,9 +24,9 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake
+.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake
 help:    # list targets
-	@grep -E '^[a-z-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):[^#]*#/\1\t/'
+	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
 	@if [ -e $(MUTATE_LOCK) ] && kill -0 "$$(cat $(MUTATE_LOCK))" 2>/dev/null; then \
 	  echo "make mutate (pid $$(cat $(MUTATE_LOCK))) is rewriting src/; wait for it to finish" >&2; exit 1; fi
@@ -117,6 +117,14 @@ conformance: dut   # acceptance harness for one protocol vs the stock oracle: ma
 	$(TP) conformance/run.sh $(PROTO)
 helics: dut   # ferrofire run as a HELICS federate next to a Python controller federate (bench/helics, ww-7mw.4); needs the ff-physics image
 	sh bench/helics/run.sh
+feeder-fixtures:   # regenerate tests/fixtures/feeder/{ieee13,ieee123}.{feeder,events}.json with OpenDSS in ff-physics:22.04 (tools/dss-export/README.md)
+	sh tools/dss-export/export.sh fixtures
+ieee8500-export:   # the IEEE 8500 feeder and events files into target/ieee8500/ (git-ignored; about a minute)
+	sh tools/dss-export/export.sh 8500
+ieee8500: image src-free ieee8500-export   # the IEEE 8500 as a ferrofire model: the #[ignore] 8500 tests, ferrofire check and bench models/ieee8500.yaml --seconds 30 -> docs/bench/results/ieee8500-feeder.md (manual gate, not CI; needs make ieee8500-baseline's json for the side by side)
+	sh bench/ieee8500/feeder.sh
+ieee8500-baseline:   # bennu's OpenDSS provider on the IEEE 8500: solve and publish times, bytes, tags (bench/ieee8500/README.md); SECONDS_RUN=60 for a smoke run
+	sh bench/ieee8500/run.sh
 physics: src-free   # bennu's OpenDSS and HELICS providers drive our field device and stock's, same registers (ww-82n; bench/physics/README.md)
 	$(IN) cargo build --release --bin ferrofire
 	sh bench/physics/run.sh $(SCENARIO)

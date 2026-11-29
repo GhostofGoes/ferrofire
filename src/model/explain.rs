@@ -150,7 +150,7 @@ impl Ctx<'_> {
             .collect()
     }
 
-    fn power(&self, doc: &Doc, p: &Power) -> Result<Vec<Fact>, String> {
+    fn power(&self, doc: &Doc, p: &dyn Grid) -> Result<Vec<Fact>, String> {
         let drive = |n: &str| {
             let hit = doc.power.as_ref()?.drive.0.iter().find(|(k, _)| k == n);
             hit.map(|(_, e)| e.text())
@@ -251,10 +251,10 @@ pub fn explain(yaml: &str, dir: Option<&Path>, tag: &str) -> Result<String, Stri
     let mut names = vec![""; syms.n];
     syms.map.iter().for_each(|(n, &s)| names[s] = n);
     let cx = Ctx { syms: &syms, names };
-    render(&all_facts(&cx, &doc, power.as_ref().map(|p| &p.0))?, tag)
+    render(&all_facts(&cx, &doc, power.as_ref().map(|p| &*p.0))?, tag)
 }
 
-fn all_facts(cx: &Ctx, doc: &Doc, power: Option<&Power>) -> Result<Vec<Fact>, String> {
+fn all_facts(cx: &Ctx, doc: &Doc, power: Option<&dyn Grid>) -> Result<Vec<Fact>, String> {
     let groups = [
         cx.params(doc),
         cx.inputs(doc),

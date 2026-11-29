@@ -3,7 +3,7 @@
 source /var/tmp/ff-prof/scripts/lib.sh
 IMG=ffprof-perf:22.04
 guard && cleanup; D=/src/target-linux/control-grid/R10
-dr --name ffp-prov --network-alias provider $IMG $FF run $D/model.yaml --stamp-writes >/dev/null
+dr --name ffp-prov --network-alias provider $IMG $FF run $D/model.yaml --no-health-tags --stamp-writes >/dev/null
 for n in 1 2 3 4 5 6 7 8 9 10; do dr --name ffp-rtu-$n --network-alias rtu-$n $IMG $FF field-device --file $D/ferrofire/rtu-$n.xml >/dev/null; done
 sleep 8
 CELLS=$(python3 -c "print(','.join(['breaker:sim:1000']*400))")

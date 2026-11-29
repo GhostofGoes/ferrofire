@@ -240,6 +240,52 @@ fn publish_period_prefers_rate_then_model_then_a_tenth() {
 }
 
 #[test]
+fn model_key_publish_full_rate_and_the_flag() {
+    use clap::Parser;
+    let m = Model::load("version: 1\ndt: 0.1\npublish_full_rate: 2\n").unwrap();
+    assert_eq!(m.publish_full_rate, Some(2.0));
+    assert_eq!(
+        Model::load("version: 1\ndt: 0.1\n")
+            .unwrap()
+            .publish_full_rate,
+        None
+    );
+    let a = |s: &[&str]| RunArgs::try_parse_from(std::iter::once("run").chain(s.iter().copied()));
+    assert_eq!(a(&["--full-rate", "2"]).unwrap().full_rate, Some(2.0));
+    assert_eq!(a(&[]).unwrap().full_rate, None);
+    assert!(a(&["--full-rate", "slow"]).is_err());
+    // the flag beats the model's key; either alone is used; neither is one chunk
+    assert_eq!(full_period(Some(1.0), &m), Some(1.0));
+    assert_eq!(full_period(None, &m), Some(2.0));
+    let plain = Model::load("version: 1\ndt: 0.1\n").unwrap();
+    assert_eq!(full_period(None, &plain), None);
+}
+
+#[test]
+fn top_receives_only_the_points_sent_this_tick() {
+    let outs: String = (0..10)
+        .map(|i| format!("  fsc.a{i}: {{type: analog, expr: \"{i}\"}}\n"))
+        .collect();
+    let mut m = Model::load(&format!("version: 1\ndt: 0.1\noutputs:\n{outs}")).unwrap();
+    let sh = Mutex::new(Shared::default());
+    let log = Arc::new(Mutex::new(vec![]));
+    let spread = Target::all_spread(Box::new(Sink(log.clone())), 5);
+    let mut snap = vec![];
+    let mut seen = vec![];
+    for k in 0..5 {
+        tick_and_publish(&mut m, &sh, std::slice::from_ref(&spread), &mut snap, k, 1);
+        let n = ferrofire::top::tags(std::time::Instant::now())
+            .iter()
+            .filter(|(t, _, _)| t.starts_with("fsc."))
+            .count();
+        seen.push(n);
+    }
+    // ten points in chunks of two: top holds only what has gone out so far
+    assert_eq!(seen, [2, 4, 6, 8, 10]);
+    assert_eq!(log.lock().unwrap().len(), 5);
+}
+
+#[test]
 fn udp_endpoints_and_senders() {
     let (iface, dest) = parse_udp("udp://10.1.1.2;239.0.0.1:40000").unwrap();
     assert_eq!(
@@ -387,13 +433,120 @@ fn slices_get_their_own_tags_and_may_overlap() {
     let (a, la) = sink(Some(&["bus-3.voltage", "sim.t"]), &order);
     let (b, lb) = sink(Some(&["bus-3.voltage", "bus-9.voltage"]), &order);
     let (all, lall) = sink(None, &order);
-    publish_all(&[a, b, all], &snap);
+    publish_all(&[a, b, all], &snap, 0, &mut vec![]);
     // snapshot order, not slice order; the overlapping tag goes to both
     assert!(la.lock().unwrap()[0].starts_with("sim.t:0.5,bus-3.voltage:"));
     assert_eq!(la.lock().unwrap()[0].matches(',').count(), 2);
     assert_eq!(lb.lock().unwrap()[0].matches(',').count(), 2);
     assert!(lb.lock().unwrap()[0].contains("bus-9.voltage:"));
     assert_eq!(lall.lock().unwrap()[0].matches(',').count(), 10);
+}
+
+#[test]
+fn full_every_rounds_and_refuses() {
+    assert_eq!(full_every(0.05, None), Ok(1));
+    assert_eq!(full_every(0.05, Some(2.0)), Ok(40));
+    assert_eq!(full_every(0.1, Some(0.1)), Ok(1));
+    assert_eq!(full_every(0.1, Some(0.26)), Ok(3));
+    assert!(full_every(0.1, Some(f64::INFINITY)).is_err());
+    let short = full_every(0.1, Some(0.05)).unwrap_err();
+    assert!(
+        short.contains("publish_full_rate 0.05 is shorter than the publish period 0.1"),
+        "{short}"
+    );
+    for bad in [0.0, -1.0, f64::NAN] {
+        let e = full_every(0.1, Some(bad)).unwrap_err();
+        assert!(
+            e.contains("publish_full_rate must be greater than 0"),
+            "{e}"
+        );
+    }
+}
+
+/// The names of a published message, in order.
+fn sent_names(msg: &str) -> Vec<String> {
+    msg.split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split(':').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn full_set_spreads_every_tag_once_per_period() {
+    let snap = big_snap(10);
+    let order = names(&snap);
+    for n in [3u64, 4, 12] {
+        let log = Arc::new(Mutex::new(vec![]));
+        let spread = Target::all_spread(Box::new(Sink(log.clone())), n);
+        let (slice, slog) = sink(Some(&["bus-3.voltage", "sim.t"]), &order);
+        let targets = [spread, slice];
+        for j in 0..n {
+            publish_all(&targets, &snap, j, &mut vec![]);
+        }
+        let msgs = log.lock().unwrap().clone();
+        // no empty message: with n 12 over 10 tags only 10 are sent
+        assert_eq!(msgs.len() as u64, n.min(10), "n {n}");
+        let sent: Vec<String> = msgs.iter().flat_map(|m| sent_names(m)).collect();
+        assert_eq!(sent, order, "n {n}: each tag once, in snapshot order");
+        for m in &msgs {
+            let got = sent_names(m);
+            let at: Vec<usize> = got
+                .iter()
+                .map(|t| order.iter().position(|o| o == t).unwrap())
+                .collect();
+            assert!(
+                at.windows(2).all(|w| w[1] == w[0] + 1),
+                "contiguous: {got:?}"
+            );
+        }
+        // the slice is unaffected: its tags on every publish
+        let s = slog.lock().unwrap().clone();
+        assert_eq!(s.len() as u64, n, "n {n}");
+        assert!(s.iter().all(|m| m.starts_with("sim.t:0.5,bus-3.voltage:")));
+        // and the cycle repeats: the next period sends the same chunks
+        for j in n..2 * n {
+            publish_all(&targets, &snap, j, &mut vec![]);
+        }
+        let msgs2 = log.lock().unwrap().clone();
+        assert_eq!(msgs2.len(), 2 * msgs.len(), "n {n}");
+        assert_eq!(msgs2[msgs.len()..], msgs[..], "n {n}");
+    }
+}
+
+#[test]
+fn spread_chunks_are_the_floor_ranges() {
+    // 10 tags over 4: [0,2) [2,5) [5,7) [7,10)
+    let snap = big_snap(10);
+    let log = Arc::new(Mutex::new(vec![]));
+    let t = [Target::all_spread(Box::new(Sink(log.clone())), 4)];
+    for j in 0..4 {
+        publish_all(&t, &snap, j, &mut vec![]);
+    }
+    let sizes: Vec<usize> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| sent_names(m).len())
+        .collect();
+    assert_eq!(sizes, [2, 3, 2, 3]);
+}
+
+#[test]
+fn n_one_is_byte_for_byte_today() {
+    let mut snap = big_snap(40);
+    let order = names(&snap);
+    let (all, la) = sink(None, &order);
+    let lb = Arc::new(Mutex::new(vec![]));
+    let one = Target::all_spread(Box::new(Sink(lb.clone())), 1);
+    for round in 0..3u64 {
+        for (i, (_, v)) in snap.iter_mut().enumerate() {
+            *v = Value::Analog(i as f64 / 3.0 + round as f64);
+        }
+        publish_all(std::slice::from_ref(&all), &snap, round, &mut vec![]);
+        publish_all(std::slice::from_ref(&one), &snap, round, &mut vec![]);
+    }
+    assert_eq!(la.lock().unwrap().len(), 3);
+    assert_eq!(*la.lock().unwrap(), *lb.lock().unwrap());
 }
 
 /// The publish path before ww-1df.38: a `HashSet` filter that clones points, text from `format!`.
@@ -456,7 +609,7 @@ fn publish_slices_and_all_are_byte_for_byte_what_they_were() {
         for l in &logs {
             l.lock().unwrap().clear();
         }
-        publish_all(&targets, &snap);
+        publish_all(&targets, &snap, 0, &mut vec![]);
         for (i, s) in slices.iter().enumerate() {
             assert_eq!(
                 logs[i].lock().unwrap().as_slice(),
@@ -476,7 +629,7 @@ fn publish_slices_and_all_are_byte_for_byte_what_they_were() {
     for l in &logs {
         l.lock().unwrap().clear();
     }
-    publish_all(&targets, short);
+    publish_all(&targets, short, 0, &mut vec![]);
     for (i, s) in slices.iter().enumerate() {
         assert_eq!(
             logs[i].lock().unwrap().as_slice(),
@@ -944,4 +1097,126 @@ fn v1_drive_unchanged() {
     let meta = Meta::of(&m);
     assert_eq!(meta.writable.contains("load-1_bus-3.mw"), before);
     assert!(before, "v1 drive tags stay writable, as before");
+}
+
+// ---- provider health tags (`ferrofire run`) ----------------------------------------------------------------------
+
+#[path = "common/ports.rs"]
+mod ports;
+
+mod health_run {
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+
+    use super::ports;
+    const BIN: &str = env!("CARGO_BIN_EXE_ferrofire");
+    const DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+    fn req(ep: &str, m: &str) -> String {
+        let s = zmq::Context::new().socket(zmq::REQ).unwrap();
+        s.set_rcvtimeo(5000).unwrap();
+        s.connect(ep).unwrap();
+        s.send(m, 0).unwrap();
+        String::from_utf8_lossy(&s.recv_bytes(0).unwrap())
+            .trim_end_matches('\0')
+            .into()
+    }
+    fn start(model: &str, extra: &[&str]) -> (Child, String) {
+        let server = format!("tcp://127.0.0.1:{}", ports::free_port());
+        let c = Command::new(BIN)
+            .args(["run", model, "--server", &server, "--rate", "0.05"])
+            .args(["--publish", "udp://*;127.0.0.1:45998"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (c, server)
+    }
+    fn stop(mut c: Child) {
+        unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+        c.wait().unwrap();
+    }
+
+    #[test]
+    fn run_serves_health_tags() {
+        let (c, server) = start(&format!("{DIR}/models/ieee9.yaml"), &[]);
+        let q = req(&server, "QUERY=");
+        let tags: Vec<&str> = q.trim_start_matches("ACK=").split(',').collect();
+        let n = tags.len();
+        assert_eq!(
+            tags[n - 5..n - 1],
+            [
+                "ferrofire.overruns",
+                "ferrofire.lag_ms",
+                "ferrofire.worst_tick_ms",
+                "ferrofire.converged"
+            ]
+        );
+        let mut got = String::new();
+        for _ in 0..50 {
+            got = req(&server, "READ=ferrofire.converged");
+            if got == "ACK=true" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(got, "ACK=true");
+        assert!(req(&server, "READ=ferrofire.overruns").starts_with("ACK="));
+        assert!(req(&server, "WRITE=ferrofire.overruns:1").starts_with("ERR="));
+        stop(c);
+    }
+
+    #[test]
+    fn no_health_tags_restores_the_stock_set() {
+        let model = format!("{DIR}/models/waterway.yaml");
+        let (c, server) = start(&model, &["--no-health-tags"]);
+        let q = req(&server, "QUERY=");
+        assert_eq!(q.matches(',').count(), 15, "{q}");
+        assert!(!q.contains("ferrofire."), "{q}");
+        assert!(req(&server, "READ=ferrofire.converged").starts_with("ERR="));
+        stop(c);
+        let (c, server) = start(&model, &[]);
+        assert_eq!(req(&server, "QUERY=").matches(',').count(), 19);
+        stop(c);
+    }
+
+    #[test]
+    fn reserved_health_prefix_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ff-reserved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = dir.join("m.yaml");
+        let src = std::fs::read_to_string(format!("{DIR}/models/waterway.yaml")).unwrap();
+        std::fs::write(
+            &yaml,
+            src.replace("  lock.height:           {type: analog}\n", "  ferrofire.overruns:    {type: analog, expr: lowerpool}\n  lock.height:           {type: analog}\n"),
+        )
+        .unwrap();
+        let mut c = Command::new(BIN)
+            .args(["run", yaml.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = c.wait().unwrap();
+        let (mut out, mut err) = (String::new(), String::new());
+        c.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        assert!(!status.success());
+        assert!((out + &err).contains("tag ferrofire.overruns is reserved for provider health"));
+        // with the health tags off nothing is reserved: the model runs
+        let (c, server) = start(yaml.to_str().unwrap(), &["--no-health-tags"]);
+        assert!(req(&server, "QUERY=").contains("ferrofire.overruns"));
+        stop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn publish_all_reports_the_points_sent_and_clears_the_buffer() {
+    let snap = big_snap(10);
+    let spread = Target::all_spread(Box::new(Sink(Arc::default())), 2);
+    let mut sent = vec![99];
+    publish_all(std::slice::from_ref(&spread), &snap, 1, &mut sent);
+    assert_eq!(sent, (snap.len() / 2..snap.len()).collect::<Vec<_>>());
 }

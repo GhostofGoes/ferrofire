@@ -7,7 +7,8 @@
 //! - `islands: deenergize` publishes VM = 0 for buses no reference generator can reach.
 
 pub mod case;
-mod lu;
+pub mod feeder;
+pub mod lu;
 pub mod pf;
 
 use crate::model::Kind;
@@ -18,6 +19,124 @@ use std::collections::HashMap;
 pub enum Islands {
     Fail,
     Deenergize,
+}
+
+/// What a power model offers the engine: tags, writes, one solve a tick. Implemented by the balanced `Power` and by
+/// `feeder::Feeder`; the engine holds one of them behind this trait.
+pub trait Grid: Send {
+    fn n_tags(&self) -> usize;
+    fn tag_name(&self, i: usize) -> &str;
+    fn tag_kind(&self, i: usize) -> Kind;
+    fn tag_index(&self, name: &str) -> Option<usize>;
+    fn writable(&self, i: usize) -> bool;
+    /// Whether `x` may be written to tag `i`; the error is the refusal's message.
+    fn check(&self, i: usize, x: f64) -> Result<(), String>;
+    fn get(&self, i: usize) -> f64;
+    fn set(&mut self, i: usize, x: f64);
+    fn solve(&mut self);
+    /// Advance by `dt`; true when the next tick must solve again.
+    fn advance(&mut self, dt: f64) -> bool;
+    fn converged(&self) -> bool;
+    /// The `(min, max)` a write to tag `i` is judged by on the wire (none by default).
+    fn limits(&self, _i: usize) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+    /// Tags of the slack generators' `mw`, which the solver sets (none for a model without a swing generator concept).
+    fn slack_mw_tags(&self) -> Vec<String> {
+        vec![]
+    }
+    /// Internal island symbols (not published).
+    fn island_symbols(&self) -> Vec<String> {
+        vec![]
+    }
+    /// Island number behind `island_symbols()[i]`.
+    fn island_value(&self, _i: usize) -> f64 {
+        0.0
+    }
+    /// Index of the generator of device `dev`.
+    fn gen_index(&self, _dev: &str) -> Option<usize> {
+        None
+    }
+    /// Set generator `g`'s rotor angle in degrees; true when the bus angles moved.
+    fn set_gen_angle(&mut self, _g: usize, _deg: f64) -> bool {
+        false
+    }
+    /// Iterations the last `solve` took, for a solver that iterates.
+    fn iterations(&self) -> Option<usize> {
+        None
+    }
+    /// Time one refactor, one solve and one derive on the live state, for `ferrofire check`.
+    fn cost(&mut self) -> Result<Option<Cost>, String> {
+        Ok(None)
+    }
+}
+
+/// Seconds spent on one tick's parts of a feeder, as `Grid::cost` measures them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cost {
+    pub refactor: f64,
+    /// A whole `solve_step` that took `iterations` iterations.
+    pub solve: f64,
+    pub iterations: usize,
+    pub derive: f64,
+}
+
+impl Cost {
+    /// The worst tick: a refactor, a capped step of 20 iterations, a derive and the publish.
+    pub fn worst(&self, publish: f64) -> f64 {
+        self.refactor + 20.0 * self.solve / self.iterations as f64 + self.derive + publish
+    }
+}
+
+impl Grid for Power {
+    fn slack_mw_tags(&self) -> Vec<String> {
+        Power::slack_mw_tags(self)
+    }
+    fn island_symbols(&self) -> Vec<String> {
+        Power::island_symbols(self)
+    }
+    fn island_value(&self, i: usize) -> f64 {
+        Power::island_value(self, i)
+    }
+    fn gen_index(&self, dev: &str) -> Option<usize> {
+        Power::gen_index(self, dev)
+    }
+    fn set_gen_angle(&mut self, g: usize, deg: f64) -> bool {
+        Power::set_gen_angle(self, g, deg)
+    }
+    fn n_tags(&self) -> usize {
+        Power::n_tags(self)
+    }
+    fn tag_name(&self, i: usize) -> &str {
+        Power::tag_name(self, i)
+    }
+    fn tag_kind(&self, i: usize) -> Kind {
+        Power::tag_kind(self, i)
+    }
+    fn tag_index(&self, name: &str) -> Option<usize> {
+        Power::tag_index(self, name)
+    }
+    fn writable(&self, i: usize) -> bool {
+        Power::writable(self, i)
+    }
+    fn check(&self, _i: usize, _x: f64) -> Result<(), String> {
+        Ok(())
+    }
+    fn get(&self, i: usize) -> f64 {
+        Power::get(self, i)
+    }
+    fn set(&mut self, i: usize, x: f64) {
+        Power::set(self, i, x)
+    }
+    fn solve(&mut self) {
+        Power::solve(self)
+    }
+    fn advance(&mut self, dt: f64) -> bool {
+        Power::advance(self, dt)
+    }
+    fn converged(&self) -> bool {
+        !self.alert
+    }
 }
 
 /// Which case array a tag's row indexes.
@@ -145,6 +264,8 @@ pub struct Power {
     /// PYPOWER's ENFORCE_Q_LIMS (off in sceptre's PyPower, hence off unless the model asks).
     pub enforce_q_lims: bool,
     pub alert: bool,
+    /// The grid has split into islands at some point (see `solve`).
+    split: bool,
     ramp: Option<Ramp>,
     gen_dev: Vec<String>,
     tags: Vec<Tag>,
@@ -212,6 +333,27 @@ fn pv_types(case: &Case, rows: &HashMap<i64, usize>) -> Vec<f64> {
         .collect()
 }
 
+/// The dense solver's memory limit: `Power::new_with` refuses a case needing more.
+pub const DENSE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What the dense solver holds for `nb` buses: the `nb` x `nb` complex admittance and the `2nb` x `2nb` real Jacobian.
+pub fn dense_bytes(nb: usize) -> u64 {
+    let n = nb as u64;
+    16 * n * n + 8 * (2 * n) * (2 * n)
+}
+
+/// `Err` naming the size when `nb` buses would not fit in [`DENSE_LIMIT_BYTES`].
+pub fn dense_guard(nb: usize) -> Result<(), String> {
+    if dense_bytes(nb) > DENSE_LIMIT_BYTES {
+        return Err(format!(
+            "power: {nb} buses need about {:.1} GB in the dense solver (limit {:.1} GB)",
+            dense_bytes(nb) as f64 / 1e9,
+            DENSE_LIMIT_BYTES as f64 / 1e9
+        ));
+    }
+    Ok(())
+}
+
 impl Power {
     /// `extra_loads` / `extra_shunts`: bus numbers that need a `load-1_bus-N` / `shunt-1_bus-N` device even though
     /// the case has none (a `power.drive` target must never be silently dropped).
@@ -240,6 +382,7 @@ impl Power {
         extra_shunts: &[i64],
     ) -> Result<Power, String> {
         let nb = case.bus.len();
+        dense_guard(nb)?;
         let rows = bus_rows(&case);
         check_extras(&rows, extra_loads, extra_shunts)?;
         let mut p = Power {
@@ -247,6 +390,7 @@ impl Power {
             dc_fallback,
             enforce_q_lims,
             alert: false,
+            split: false,
             ramp: None,
             gen_dev: vec![],
             tags: vec![],
@@ -690,6 +834,7 @@ impl Power {
 
     fn apply(&mut self, s: &pf::Solved) {
         self.bus_isl.clone_from(&s.island);
+        self.split |= self.n_islands() > 1;
         for g in 0..self.gen_isl.len() {
             let live = self.case.gen[g][GEN_STATUS] > 0.0;
             self.gen_isl[g] = if live {
@@ -720,6 +865,23 @@ impl Power {
         }
     }
 
+    /// `pf::runpf`, retried from a flat start when it fails on a grid that has split.
+    fn runpf(&self, eff: &Case, o: &pf::Opts) -> Result<pf::Solved, String> {
+        let r = pf::runpf(eff, o);
+        if !self.split || o.dc || matches!(&r, Ok(s) if s.success) {
+            return r;
+        }
+        // After islands split and merge the warm start can sit a long way from the network (a tie closed across a
+        // large angle), where Newton diverges; a failed solve keeps the last solution, so it would diverge from the
+        // same point every tick until a flat start is tried.
+        // ponytail: only once split, so unsplit models publish exactly as before; drop `split` to try flat starts everywhere.
+        let mut flat = eff.clone();
+        flat.bus
+            .iter_mut()
+            .for_each(|b| (b[VM], b[VA]) = (1.0, 0.0));
+        pf::runpf(&flat, o)
+    }
+
     /// Solve from the stored (warm) voltages. On failure keep the last good results, raise `bus-alert`
     /// (publishing the DC solution instead when `dc_fallback`).
     pub fn solve(&mut self) {
@@ -733,7 +895,7 @@ impl Power {
                 .flatten(),
             ..Default::default()
         };
-        let r = pf::runpf(&eff, &o);
+        let r = self.runpf(&eff, &o);
         let why = match r {
             Ok(s) if s.success => {
                 self.apply(&s);
