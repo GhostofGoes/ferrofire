@@ -1,0 +1,118 @@
+//! `ferrofire studio`: a workspace of v2 diagrams served to a canvas and to AI agents.
+
+pub mod actions;
+pub mod assets;
+pub mod http;
+pub mod mcp;
+pub mod run;
+pub mod workspace;
+
+use actions::Bases;
+use clap::Args;
+use http::{AppState, Config};
+use run::Runs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use workspace::Workspace;
+
+#[derive(Args, Debug, Clone)]
+pub struct StudioArgs {
+    /// Directory of diagram files (`<name>.yaml`) and generated bundles
+    #[arg(long, default_value = ".")]
+    pub dir: PathBuf,
+    /// Address to serve on; anything but a loopback address needs --token
+    #[arg(long, default_value = "127.0.0.1:7654")]
+    pub listen: SocketAddr,
+    /// Bearer token required on every request (`?token=` is accepted on /api/events)
+    #[arg(long)]
+    pub token: Option<String>,
+    /// ferrofire executable to bundle into for x86_64 (default: this one, when it is x86_64)
+    #[arg(long = "base-x86-64")]
+    pub base_x86_64: Option<PathBuf>,
+    /// ferrofire executable to bundle into for aarch64 (default: this one, when it is aarch64)
+    #[arg(long = "base-aarch64")]
+    pub base_aarch64: Option<PathBuf>,
+    /// Serve MCP on stdin/stdout instead of HTTP
+    #[arg(long)]
+    pub mcp_stdio: bool,
+}
+
+/// The workspace and settings for `args`; refuses a public listen address without a token.
+pub fn state(args: &StudioArgs) -> Result<AppState, String> {
+    if args.token.as_deref() == Some("") {
+        return Err("--token must not be empty".into());
+    }
+    if !args.listen.ip().is_loopback() && args.token.is_none() {
+        return Err(format!(
+            "--listen {} is not a loopback address: pass --token",
+            args.listen
+        ));
+    }
+    let hosts = if args.listen.ip().is_unspecified() {
+        "*".to_string()
+    } else {
+        args.listen.to_string()
+    };
+    let bases = Bases {
+        x86_64: args.base_x86_64.clone(),
+        aarch64: args.base_aarch64.clone(),
+    };
+    let ws = Arc::new(Mutex::new(Workspace::open(&args.dir)?));
+    let runs = Arc::new(Runs::new(tokio::sync::broadcast::channel(256).0));
+    // a run ends with its diagram; the thread ends when the workspace (and so its event channel) is dropped
+    let (events, weak, stopper) = (
+        ws.lock().unwrap().subscribe(),
+        Arc::downgrade(&ws),
+        runs.clone(),
+    );
+    std::thread::spawn(move || {
+        let exists = |n: &str| {
+            weak.upgrade()
+                .is_none_or(|w| w.lock().unwrap().get(n).is_ok())
+        };
+        run::watch_deleted(events, stopper, exists)
+    });
+    Ok(AppState {
+        ws,
+        runs,
+        cfg: Arc::new(Config {
+            dir: args.dir.clone(),
+            token: args.token.clone(),
+            hosts: vec![hosts],
+            bases: bases.with_host(),
+        }),
+    })
+}
+
+pub fn run(args: StudioArgs) -> Result<(), String> {
+    let st = state(&args)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        if args.mcp_stdio {
+            rescan(&st);
+            return mcp::serve_stdio(st).await;
+        }
+        let listener = tokio::net::TcpListener::bind(args.listen)
+            .await
+            .map_err(|e| format!("{}: {e}", args.listen))?;
+        eprintln!("ferrofire studio on http://{}", args.listen);
+        rescan(&st);
+        // no graceful shutdown: /api/events streams never end, so it would hang Ctrl-C; every edit is already on disk
+        axum::serve(listener, http::router_with(st.clone(), mcp::route(st)))
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Poll the directory for edits made outside this process, once a second.
+fn rescan(st: &AppState) {
+    let ws = st.ws.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ws.lock().unwrap().rescan();
+        }
+    });
+}

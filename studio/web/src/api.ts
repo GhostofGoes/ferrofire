@@ -1,0 +1,121 @@
+// The JSON API as the server sends it (docs/studio.md). The editor holds no block semantics: everything it shows
+// about types, ports, tags and issues comes from these replies.
+
+export type Param = number | string | number[];
+export interface Block { id: string; type: string; params?: Record<string, Param>; at?: [number, number] }
+export interface Wire { from: string; to: string }
+export interface Diagram {
+  version: number;
+  dt: number;
+  substeps?: number;
+  params?: Record<string, number>;
+  blocks: Block[];
+  wires: Wire[];
+  publish?: string[];
+}
+export interface PortInfo { name: string; dir: "In" | "Out" | "Terminal"; kind: "Signal" | "Electrical" | "Fluid"; optional: boolean }
+export type Ports = Record<string, PortInfo[]>;
+export interface Issue { block: string | null; port: string | null; message: string }
+export interface ParamSpec { name: string; required: boolean; kind: "Num" | "Const" | "Text" | "Expr" | "List" }
+export interface BlockType { name: string; group: string; doc: string; ports: PortInfo[]; params: ParamSpec[]; /** a drawing hint: `bar` for a bus */ shape?: "bar" }
+export type Layout = "one_line" | "layered" | "flow" | "geographic" | "subsystem" | "force";
+export interface ArrangeReq { layout: Layout; ids?: string[]; direction?: "lr" | "tb"; coords?: Record<string, [number, number]> }
+/** A block an arrange moved; `from` is null when it had no stored position. */
+export interface Moved { id: string; from: [number, number] | null; to: [number, number] }
+/** One edit operation (docs/studio.md, "Edit operations"). */
+export type Op =
+  | { op: "add_block"; id: string; type: string; params?: Record<string, Param>; at?: [number, number] }
+  | { op: "remove_block"; id: string }
+  | { op: "set_params"; id: string; params: Record<string, Param | null> }
+  | { op: "move"; id: string; at: [number, number] }
+  | { op: "connect"; from: string; to: string }
+  | { op: "disconnect"; from: string; to: string }
+  | ({ op: "arrange" } & ArrangeReq);
+export interface TagInfo { tag: string; kind: "analog" | "binary"; writable: boolean; min: number | null; max: number | null; refused: string | null }
+export interface Trace { t: number[]; series: Record<string, number[]>; refused: string[] }
+export interface Summary { name: string; rev: number; blocks: number }
+/** A diagram change as `/api/events` sends it (`change`, `deleted` and `error`). */
+export interface WsEvent {
+  name: string;
+  rev: number;
+  kind: "changed" | "deleted" | "error";
+  diagram: Diagram | null;
+  ports: Ports | null;
+  error: string | null;
+}
+export interface RunEvent {
+  name: string;
+  rev: number;
+  t: number;
+  step_ms: number;
+  overruns: number;
+  values: Record<string, number>;
+  ports: Record<string, number>;
+  stopped: string | null;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public error: string,
+    public current?: number,
+    /** the parsed reply, for the parts of it beyond `error` (a 422 carries `issues`) */
+    public body?: unknown,
+  ) {
+    super(error);
+  }
+}
+
+const KEY = "ff-token";
+
+/** The token: `?token=` is read once, kept in sessionStorage and removed from the address bar. */
+export function token(): string | null {
+  const url = new URL(window.location.href);
+  const q = url.searchParams.get("token");
+  if (q !== null) {
+    sessionStorage.setItem(KEY, q);
+    url.searchParams.delete("token");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+  return sessionStorage.getItem(KEY);
+}
+
+export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  const t = token();
+  if (t !== null) headers["Authorization"] = `Bearer ${t}`;
+  // the server wants JSON on every write, even one without a body
+  if (method !== "GET") headers["Content-Type"] = "application/json";
+  const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  let data: unknown = null;
+  try {
+    data = text === "" ? null : JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!r.ok) {
+    const e = (data ?? {}) as { error?: string; current?: number };
+    throw new ApiError(r.status, e.error ?? r.statusText ?? `HTTP ${r.status}`, e.current, data);
+  }
+  return data as T;
+}
+
+/** EventSource cannot set headers, so the token goes in the query. */
+export function eventsUrl(): string {
+  const t = token();
+  return t === null ? "/api/events" : `/api/events?token=${encodeURIComponent(t)}`;
+}
+
+/** Fetch a file with the token (a plain link cannot send the header) and save it under `filename`. */
+export async function download(url: string, filename: string): Promise<void> {
+  const t = token();
+  const r = await fetch(url, { headers: t === null ? {} : { Authorization: `Bearer ${t}` } });
+  if (!r.ok) throw new ApiError(r.status, r.statusText || `HTTP ${r.status}`);
+  const href = URL.createObjectURL(await r.blob());
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(href);
+}

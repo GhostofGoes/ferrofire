@@ -1,0 +1,465 @@
+//! The MCP server: the same workspace and actions as the JSON API, as tools for an AI agent. Served over streamable
+//! HTTP at `/mcp` (behind the API's Host, Origin and token checks) and over stdio.
+
+use super::actions::{self, CaseFormat, SimError, SimRequest, TimedWrite};
+use super::http::{edited, AppState};
+use super::run::{publish_interval, RunError};
+use super::workspace::{name_ok, Op, WsError};
+use crate::bundle::Arch;
+use crate::model::diagram::layout::{self, ArrangeRequest};
+use crate::model::diagram::{registry, Diagram};
+use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct StudioMcp {
+    state: AppState,
+    tool_router: ToolRouter<Self>,
+}
+
+impl StudioMcp {
+    pub fn new(state: AppState) -> Self {
+        StudioMcp {
+            state,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Name {
+    /// Diagram name
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateArgs {
+    /// Diagram name
+    name: String,
+    /// A whole diagram (version 2) to start from; empty when omitted
+    diagram: Option<Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EditArgs {
+    /// Diagram name
+    name: String,
+    /// Edit operations, applied in order and atomically. Each is an object with an `op` field: \
+    /// add_block {id, type, params?, at?}, remove_block {id}, set_params {id, params} (null removes a param), \
+    /// move {id, at: [x, y]}, connect {from: "block.port", to: "block.port"}, disconnect {from, to}, \
+    /// set_model {dt?, substeps?, params?: [[name, value]], publish?: [tag]}, \
+    /// arrange {layout, ids?, direction?, coords?} (as arrange_diagram)
+    ops: Vec<Value>,
+    /// Refuse the edit when the diagram is no longer at this revision
+    base_rev: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ArrangeArgs {
+    /// Diagram name
+    name: String,
+    /// `one_line`, `layered`, `flow`, `geographic`, `subsystem` or `force`
+    layout: String,
+    /// Arrange only these block ids; the rest stay where they are
+    ids: Option<Vec<String>>,
+    /// `lr` (default) or `tb`, for `layered`
+    direction: Option<String>,
+    /// For `geographic`: block id or bus number to [x, y]
+    coords: Option<std::collections::BTreeMap<String, [f64; 2]>>,
+    /// Refuse the arrange when the diagram is no longer at this revision
+    base_rev: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReplaceArgs {
+    /// Diagram name
+    name: String,
+    /// The whole new diagram (version 2)
+    diagram: Value,
+    /// Refuse the replacement when the diagram is no longer at this revision
+    base_rev: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WriteArg {
+    /// Simulated time in seconds
+    t: f64,
+    /// Published tag to write
+    tag: String,
+    /// A number or a bool
+    value: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SimArgs {
+    /// Diagram name
+    name: String,
+    /// Simulated seconds to run
+    seconds: f64,
+    /// Timed writes to published input tags
+    #[serde(default)]
+    writes: Vec<WriteArg>,
+    /// Tags to record; every published tag when empty
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ExplainArgs {
+    /// Diagram name
+    name: String,
+    /// Published tag to explain
+    tag: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ImportArgs {
+    /// Name of the new diagram
+    name: String,
+    /// `py` (PYPOWER) or `m` (MATPOWER)
+    format: String,
+    /// The case file text
+    text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BundleArgs {
+    /// Diagram name
+    name: String,
+    /// `x86_64` or `aarch64`
+    arch: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RunStartArgs {
+    /// Diagram name
+    name: String,
+    /// Milliseconds between published values (50 to 1000, default 100)
+    publish_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RunWriteArg {
+    /// Tag to write
+    tag: String,
+    /// A number or a bool
+    value: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RunWriteArgs {
+    /// Diagram name
+    name: String,
+    /// Writes to apply before the next step; each is checked on its own
+    writes: Vec<RunWriteArg>,
+}
+
+type Out = Result<String, String>;
+
+fn text(v: Value) -> Out {
+    Ok(v.to_string())
+}
+
+fn ws(e: WsError) -> String {
+    e.to_string()
+}
+
+fn run_err(e: RunError) -> String {
+    match e {
+        RunError::Load(i) => json!({ "issues": [i] }).to_string(),
+        e => e.to_string(),
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Run `f` on a blocking thread, outside the workspace lock.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+impl StudioMcp {
+    fn snapshot(&self, name: &str) -> Result<Diagram, String> {
+        Ok(self.state.ws.lock().unwrap().get(name).map_err(ws)?.0)
+    }
+}
+
+#[tool_router]
+impl StudioMcp {
+    #[tool(
+        description = "List every block type with its ports (name, direction, kind) and params. Port and param names for edit_diagram come from here."
+    )]
+    async fn list_block_types(&self) -> Out {
+        text(json!(registry()))
+    }
+
+    #[tool(description = "List the diagrams in the workspace with their revision and block count.")]
+    async fn list_diagrams(&self) -> Out {
+        text(json!(self.state.ws.lock().unwrap().list()))
+    }
+
+    #[tool(description = "Get a diagram and its current revision.")]
+    async fn get_diagram(&self, Parameters(a): Parameters<Name>) -> Out {
+        let (diagram, rev) = self.state.ws.lock().unwrap().get(&a.name).map_err(ws)?;
+        text(json!({ "ports": actions::ports(&diagram), "diagram": diagram, "rev": rev }))
+    }
+
+    #[tool(
+        description = "Create a diagram (empty unless a whole diagram is given). Returns its revision."
+    )]
+    async fn create_diagram(&self, Parameters(a): Parameters<CreateArgs>) -> Out {
+        let d = a.diagram.map(parse::<Diagram>).transpose()?;
+        let rev = self
+            .state
+            .ws
+            .lock()
+            .unwrap()
+            .create(&a.name, d)
+            .map_err(ws)?;
+        text(json!({ "rev": rev }))
+    }
+
+    #[tool(
+        description = "Apply a list of edit operations to a diagram, atomically. Checks structure only (a half-built diagram is fine); use validate to check it fully. Returns the new revision."
+    )]
+    async fn edit_diagram(&self, Parameters(a): Parameters<EditArgs>) -> Out {
+        if let Some(m) = super::http::unknown_layout_in(&a.ops) {
+            return Err(m);
+        }
+        let ops = a
+            .ops
+            .into_iter()
+            .map(parse::<Op>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let e = (self.state.ws.lock().unwrap())
+            .edit(&a.name, a.base_rev, &ops)
+            .map_err(ws)?;
+        text(edited(&e))
+    }
+
+    #[tool(
+        description = "Lay out a diagram's blocks automatically (one revision): one_line (power: buses as bars, generators above, loads below), layered (control: inputs left to outputs right, or direction tb), flow, geographic (needs coords: {block id or bus number: [x, y]}), subsystem, force. ids limits it to those blocks; the others stay put. Returns the new revision and `moved`: [{id, from, to}], from null for a block that had no position."
+    )]
+    async fn arrange_diagram(&self, Parameters(a): Parameters<ArrangeArgs>) -> Out {
+        if let Some(m) = layout::unknown_layout(&a.layout) {
+            return Err(m);
+        }
+        let req = parse::<ArrangeRequest>(json!({
+            "layout": a.layout, "ids": a.ids, "direction": a.direction, "coords": a.coords,
+        }))?;
+        let e = (self.state.ws.lock().unwrap())
+            .edit(&a.name, a.base_rev, &[Op::Arrange(req)])
+            .map_err(ws)?;
+        text(edited(&e))
+    }
+
+    #[tool(
+        description = "Replace a whole diagram with a new version 2 diagram. Returns the new revision."
+    )]
+    async fn replace_diagram(&self, Parameters(a): Parameters<ReplaceArgs>) -> Out {
+        let d = parse::<Diagram>(a.diagram)?;
+        let rev = self
+            .state
+            .ws
+            .lock()
+            .unwrap()
+            .replace(&a.name, a.base_rev, d)
+            .map_err(ws)?;
+        text(json!({ "rev": rev }))
+    }
+
+    #[tool(description = "Delete a diagram and its file.")]
+    async fn delete_diagram(&self, Parameters(a): Parameters<Name>) -> Out {
+        self.state.ws.lock().unwrap().delete(&a.name).map_err(ws)?;
+        text(json!({}))
+    }
+
+    #[tool(
+        description = "List a diagram's published tags in publish order: kind (analog or binary), whether it is writable, its min and max (null when unlimited) and, when not writable, why. Fails with the issues when the diagram does not load."
+    )]
+    async fn list_tags(&self, Parameters(a): Parameters<Name>) -> Out {
+        let d = self.snapshot(&a.name)?;
+        let dir = self.state.cfg.dir.clone();
+        match blocking(move || actions::tags(&d, &dir)).await? {
+            Ok(tags) => text(json!({ "tags": tags })),
+            Err(i) => Err(json!({ "issues": [i] }).to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Start a live run of a diagram: the model steps in real time (1.0x) on the server, whatever else is connected, until run_stop, the diagram's deletion or the server exits. One run per diagram, four at a time. Uses the diagram as it is now. Returns the tags (kind, writable, min, max) that run_write accepts."
+    )]
+    async fn run_start(&self, Parameters(a): Parameters<RunStartArgs>) -> Out {
+        let (d, rev) = self.state.ws.lock().unwrap().get(&a.name).map_err(ws)?;
+        let (runs, dir) = (self.state.runs.clone(), self.state.cfg.dir.clone());
+        let publish = publish_interval(a.publish_ms);
+        let ws = self.state.ws.clone();
+        let tags = blocking(move || {
+            let alive = || ws.lock().unwrap().get(&a.name).is_ok();
+            runs.start(&a.name, &d, rev, &dir, publish, alive)
+        })
+        .await?
+        .map_err(run_err)?;
+        text(json!({ "tags": tags }))
+    }
+
+    #[tool(
+        description = "Write tags of a running diagram (switch a breaker, move a setpoint). Each write is checked on its own against the tag's kind, writability and limits; the refused ones come back as `refused` with their reasons, and the run goes on."
+    )]
+    async fn run_write(&self, Parameters(a): Parameters<RunWriteArgs>) -> Out {
+        let writes: Vec<_> = a.writes.into_iter().map(|w| (w.tag, w.value)).collect();
+        let refused = self.state.runs.write(&a.name, &writes).map_err(run_err)?;
+        text(json!({ "refused": refused }))
+    }
+
+    #[tool(description = "Stop the live run of a diagram.")]
+    async fn run_stop(&self, Parameters(a): Parameters<Name>) -> Out {
+        let runs = self.state.runs.clone();
+        blocking(move || runs.stop(&a.name, "stopped"))
+            .await?
+            .map_err(run_err)?;
+        text(json!({}))
+    }
+
+    #[tool(
+        description = "The latest values of a running diagram: simulated time `t`, every tag in `values`, every block output port in `ports` (keyed block.port), step time and overruns. Fails when the diagram is not running."
+    )]
+    async fn run_status(&self, Parameters(a): Parameters<Name>) -> Out {
+        match self.state.runs.status(&a.name) {
+            Some(e) => text(json!(e)),
+            None => Err(RunError::NotRunning.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Check that a diagram loads. Returns issues (empty when valid), each naming the block and port at fault when it can."
+    )]
+    async fn validate(&self, Parameters(a): Parameters<Name>) -> Out {
+        let d = self.snapshot(&a.name)?;
+        let dir = self.state.cfg.dir.clone();
+        text(json!({ "issues": blocking(move || actions::validate(&d, &dir)).await? }))
+    }
+
+    #[tool(
+        description = "Simulate a diagram for some seconds and return the time axis and one series per tag. Refused writes are listed in `refused`."
+    )]
+    async fn simulate(&self, Parameters(a): Parameters<SimArgs>) -> Out {
+        let d = self.snapshot(&a.name)?;
+        let dir = self.state.cfg.dir.clone();
+        let req = SimRequest {
+            seconds: a.seconds,
+            writes: a
+                .writes
+                .into_iter()
+                .map(|w| TimedWrite {
+                    t: w.t,
+                    tag: w.tag,
+                    value: w.value,
+                })
+                .collect(),
+            tags: a.tags,
+        };
+        match blocking(move || actions::simulate(&d, &dir, &req)).await? {
+            Ok(trace) => text(json!(trace)),
+            Err(SimError::Load(issues)) => Err(json!({ "issues": issues }).to_string()),
+            Err(SimError::Bad(m)) => Err(m),
+        }
+    }
+
+    #[tool(
+        description = "Explain how a published tag is computed: the blocks and wires behind it."
+    )]
+    async fn explain(&self, Parameters(a): Parameters<ExplainArgs>) -> Out {
+        let d = self.snapshot(&a.name)?;
+        text(json!({ "text": actions::explain(&d, &self.state.cfg.dir, &a.tag)? }))
+    }
+
+    #[tool(
+        description = "Import a MATPOWER (.m) or PYPOWER (.py) case as a new diagram. Returns its revision and what the import left out."
+    )]
+    async fn import_case(&self, Parameters(a): Parameters<ImportArgs>) -> Out {
+        if !name_ok(&a.name) {
+            return Err(ws(WsError::BadName(a.name)));
+        }
+        let fmt = parse::<CaseFormat>(json!(a.format))?;
+        let (d, warnings) = blocking(move || actions::import(&a.text, fmt)).await??;
+        let rev = self
+            .state
+            .ws
+            .lock()
+            .unwrap()
+            .create(&a.name, Some(d))
+            .map_err(ws)?;
+        text(json!({ "rev": rev, "warnings": warnings }))
+    }
+
+    #[tool(
+        description = "Bundle a diagram into a standalone executable for x86_64 or aarch64. Returns the file's path and its download url."
+    )]
+    async fn bundle(&self, Parameters(a): Parameters<BundleArgs>) -> Out {
+        let arch = match a.arch.as_str() {
+            "x86_64" => Arch::X86_64,
+            "aarch64" => Arch::Aarch64,
+            _ => return Err("arch is x86_64 or aarch64".into()),
+        };
+        self.snapshot(&a.name)?;
+        let (dir, bases, name) = (
+            self.state.cfg.dir.clone(),
+            self.state.cfg.bases.clone(),
+            a.name,
+        );
+        let out = blocking(move || actions::bundle(&name, &dir, arch, &bases)).await??;
+        let file = out.file_name().unwrap_or_default().to_string_lossy();
+        text(json!({ "path": format!("bundles/{file}"), "url": format!("/api/bundles/{file}") }))
+    }
+}
+
+#[tool_handler(
+    router = self.tool_router,
+    instructions = "Edit block diagrams (the ferrofire v2 model format) and simulate them. Workflow: \
+call list_block_types first (block type names, port names and params come from it; never guess them); \
+create_diagram; edit_diagram with a list of ops (add_block, connect, set_params, ...); validate until it returns \
+no issues; simulate to see signals over time; bundle for a standalone executable; run_start steps a diagram in real time, run_write changes its tags while it runs. An edit is atomic: all its ops \
+apply or none do. Pass base_rev (from get_diagram) to avoid overwriting a person's concurrent edit. Wire ends are \
+\"block.port\"; block and diagram ids match ^[a-z0-9][a-z0-9_-]{0,63}$."
+)]
+impl ServerHandler for StudioMcp {}
+
+/// The `/mcp` route, to merge into `http::router_with`. Stateless, one JSON reply per request. rmcp's own Host and
+/// Origin checks are off because the router's guard has already applied ours.
+pub fn route(state: AppState) -> axum::Router {
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .disable_allowed_hosts()
+        .disable_allowed_origins();
+    let service = StreamableHttpService::new(
+        move || Ok(StudioMcp::new(state.clone())),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+    axum::Router::new().nest_service("/mcp", service)
+}
+
+/// Serve MCP on stdin/stdout until the client closes it. Nothing else may write to stdout.
+pub async fn serve_stdio(state: AppState) -> Result<(), String> {
+    let running = StudioMcp::new(state)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|e| e.to_string())?;
+    running
+        .waiting()
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}

@@ -1,0 +1,79 @@
+import { Handle, Position, useUpdateNodeInternals, type NodeProps } from "@xyflow/react";
+import { useEffect } from "react";
+import { groupColor, type BlockNode as BlockNodeT } from "./graph";
+import { useBlockLabel } from "./LivePanel";
+import { useStore } from "./store";
+
+const SIDE = { In: Position.Left, Out: Position.Right, Terminal: Position.Top } as const;
+
+export function BlockNode({ id, data, selected }: NodeProps<BlockNodeT>) {
+  const { state } = useStore();
+  const update = useUpdateNodeInternals();
+  const group = state.registry.find((b) => b.name === data.type)?.group ?? "";
+  const by = (dir: keyof typeof SIDE) => data.ports.filter((p) => p.dir === dir);
+  // a variadic block gains handles without changing size, so tell React Flow to measure again
+  const shape = data.ports.map((p) => p.name + p.dir).join();
+  useEffect(() => update(id), [id, shape, update]);
+  const label = useBlockLabel(id);
+  if (data.bar !== undefined) {
+    // a bus: a bar with its one terminal on both faces, so a wire leaves toward whichever side the other end is on
+    const handle = (suffix: string, position: Position) => (
+      <Handle key={suffix} id={"t" + suffix} type="source" position={position} title="t · terminal" className={`h-terminal${data.badPorts.includes("t") ? " bad" : ""}`} />
+    );
+    return (
+      <div className={`node bar${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}`} style={{ "--c": groupColor(group), width: data.bar } as React.CSSProperties} title={`${id} · ${data.type}`}>
+        <span className="id">{id}</span>
+        {handle("", Position.Top)}
+        {handle("#b", Position.Bottom)}
+        {/* the bus's other ports (voltage, angle) leave by the ends of the bar */}
+        {data.ports
+          .filter((p) => p.name !== "t")
+          .map((p, i, all) => (
+            <Handle key={p.name} id={p.name} type={p.dir === "In" ? "target" : "source"} position={p.dir === "In" ? Position.Left : Position.Right} title={`${p.name} · ${p.dir.toLowerCase()}`} className={`h-${p.dir.toLowerCase()}${data.badPorts.includes(p.name) ? " bad" : ""}`} style={{ top: `${((i + 1) / (all.length + 1)) * 100}%` }} />
+          ))}
+        {data.messages.map((m, i) => (
+          <div key={i} className="msg">
+            ⚠ {m}
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={`node${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}`}
+      style={{ "--c": groupColor(group), height: 64 } as React.CSSProperties}
+    >
+      <div className="id">{id}</div>
+      <div className="ty">{data.type.replaceAll("_", " ")}</div>
+      {(["In", "Out", "Terminal"] as const).flatMap((dir) =>
+        by(dir).map((p, i, all) => {
+          const at = `${((i + 1) / (all.length + 1)) * 100}%`;
+          return (
+            <Handle
+              key={p.name}
+              id={p.name}
+              type={dir === "In" ? "target" : "source"}
+              position={SIDE[dir]}
+              title={`${p.name} · ${dir.toLowerCase()}${p.optional ? " · optional" : ""}`}
+              className={`h-${dir.toLowerCase()}${p.kind === "Fluid" ? " fluid" : ""}${data.badPorts.includes(p.name) ? " bad" : ""}`}
+              style={dir === "Terminal" ? { left: at } : { top: at }}
+            />
+          );
+        }),
+      )}
+      {label.length > 0 && (
+        <div className="vals">
+          {label.map((l) => (
+            <div key={l}>{l}</div>
+          ))}
+        </div>
+      )}
+      {data.messages.map((m, i) => (
+        <div key={i} className="msg">
+          ⚠ {m}
+        </div>
+      ))}
+    </div>
+  );
+}

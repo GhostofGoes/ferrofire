@@ -3,7 +3,7 @@
 //!
 //! numbers, identifiers `[A-Za-z_][A-Za-z0-9_.]*` or back-quoted tags (`` `bus-3`.voltage ``), `+ - * / % ^`,
 //! unary `- !`, `< <= > >= == !=` (1/0), `&& ||`, `c ? a : b`, `if(c,a,b)`,
-//! functions `min max abs sqrt exp ln pow clamp sign step floor`.
+//! functions `min max abs sqrt exp ln pow clamp sign step floor sin cos`.
 
 use crate::hint::did_you_mean;
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ fn b(x: bool) -> f64 {
 }
 
 /// Functions by name: (name, arity, implementation).
-const FUNCS: [(&str, usize, Func); 11] = [
+const FUNCS: [(&str, usize, Func); 13] = [
     ("min", 2, |a| a[0].min(a[1])),
     ("max", 2, |a| a[0].max(a[1])),
     ("abs", 1, |a| a[0].abs()),
@@ -41,6 +41,8 @@ const FUNCS: [(&str, usize, Func); 11] = [
     ("sign", 1, |a| b(a[0] > 0.0) - b(a[0] < 0.0)),
     ("step", 1, |a| b(a[0] >= 0.0)),
     ("floor", 1, |a| a[0].floor()),
+    ("sin", 1, |a| a[0].sin()),
+    ("cos", 1, |a| a[0].cos()),
 ];
 
 /// Binary operators: (symbol, precedence, right-associative, implementation).
@@ -501,6 +503,10 @@ mod tests {
         assert_eq!(ev("0 || 0"), 0.0);
         assert_eq!(ev("clamp(-5, 0, 2) + clamp(9, 0, 2)"), 2.0);
         assert_eq!(ev("min(4, 2) + pow(2, 2) + floor(-0.5)"), 5.0);
+        assert_eq!(ev("sin(0) + cos(0) * 2"), 2.0);
+        assert!(
+            (ev("sin(1)") - 1f64.sin()).abs() < 1e-15 && (ev("cos(1)") - 1f64.cos()).abs() < 1e-15
+        );
     }
 
     #[test]

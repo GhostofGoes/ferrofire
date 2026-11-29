@@ -1,0 +1,472 @@
+use ferrofire::bundle::{embedded, Arch};
+use ferrofire::model::diagram::{parse, registry, to_yaml, Diagram};
+use ferrofire::studio::actions::*;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn dir(t: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ff-actions-{}-{t}", std::process::id()));
+    std::fs::remove_dir_all(&d).ok();
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn dg(y: &str) -> Diagram {
+    parse(y).unwrap()
+}
+
+const LAG: &str = "version: 2\ndt: 0.05\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\n  - {id: l, type: lag, params: {k: 1, t: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: c.out, to: l.in}\n  - {from: l.out, to: o.in}\n";
+const PASS: &str = "version: 2\ndt: 0.05\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: o.in}\n";
+
+fn req(seconds: f64) -> SimRequest {
+    SimRequest {
+        seconds,
+        writes: vec![],
+        tags: vec![],
+    }
+}
+
+fn sim(y: &str, r: &SimRequest) -> Result<Trace, SimError> {
+    simulate(&dg(y), Path::new("."), r)
+}
+
+fn host() -> Arch {
+    if cfg!(target_arch = "x86_64") {
+        Arch::X86_64
+    } else {
+        Arch::Aarch64
+    }
+}
+
+#[test]
+fn validate_ok_is_empty() {
+    assert!(validate(&dg(LAG), Path::new(".")).is_empty());
+}
+
+#[test]
+fn validate_names_block_and_port() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].block.as_deref(), Some("g"));
+    assert!(v[0].message.contains("not connected"), "{}", v[0].message);
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2, bogus: 1}}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!((v.len(), v[0].block.as_deref()), (1, Some("g")));
+    // wire: the `to` end gives block and port
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\n  - {id: g, type: gain, params: {gain: 2}}\nwires:\n  - {from: c.out, to: g.out}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(
+        (v[0].block.as_deref(), v[0].port.as_deref()),
+        (Some("g"), Some("out"))
+    );
+    // a bare `<id>.<port>` token
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: c.out, to: o.in}\n  - {from: c.out, to: o.in}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(v.len(), 1);
+    // a bare `<id>.<port>` in the text
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\npublish: [c.out]\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(
+        (v[0].block.as_deref(), v[0].port.as_deref()),
+        (Some("c"), Some("out"))
+    );
+    // unknown block types name the block with backticks or not
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: q, type: nonesuch}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(v[0].block.as_deref(), Some("q"));
+    assert_eq!(v[0].port, None);
+}
+
+#[test]
+fn simulate_lag_trace() {
+    let t = sim(LAG, &req(2.0)).unwrap();
+    assert_eq!(t.t.len(), 41);
+    assert_eq!(t.t[0], 0.0);
+    assert!((t.t[40] - 2.0).abs() < 1e-9);
+    let o = &t.series["o"];
+    assert_eq!(o.len(), 41);
+    assert!((o[40] - (1.0 - (-2.0f64).exp())).abs() < 1e-3, "{}", o[40]);
+    assert_eq!(t.series.keys().collect::<Vec<_>>(), ["o"]);
+    assert!(t.refused.is_empty());
+}
+
+#[test]
+fn simulate_applies_timed_writes() {
+    let mut r = req(2.0);
+    r.writes = vec![TimedWrite {
+        t: 1.0,
+        tag: "i".into(),
+        value: json!(5),
+    }];
+    r.tags = vec!["o".into()];
+    let t = sim(PASS, &r).unwrap();
+    assert_eq!(t.series.len(), 1);
+    for (tt, v) in t.t.iter().zip(&t.series["o"]) {
+        assert_eq!(*v, if *tt >= 1.0 - 1e-9 { 5.0 } else { 0.0 }, "t={tt}");
+    }
+    assert!(t.t.iter().any(|x| *x > 1.5));
+}
+
+#[test]
+fn simulate_refuses_bad_writes_and_tags() {
+    let w = |tag: &str, v: serde_json::Value| TimedWrite {
+        t: 0.0,
+        tag: tag.into(),
+        value: v,
+    };
+    let mut r = req(0.1);
+    r.writes = vec![w("o", json!(1)), w("i", json!(99)), w("i", json!(2))];
+    let t = sim(PASS, &r).unwrap();
+    assert_eq!(t.refused.len(), 2, "{:?}", t.refused);
+    assert_eq!(*t.series["o"].last().unwrap(), 2.0);
+    r.writes = vec![w("i", json!("x"))];
+    assert!(matches!(sim(PASS, &r), Err(SimError::Bad(_))));
+    r.writes = vec![w("i", json!(true))];
+    assert!(sim(PASS, &r).is_ok());
+    let mut r = req(0.1);
+    r.tags = vec!["nope".into()];
+    assert!(matches!(sim(PASS, &r), Err(SimError::Bad(_))));
+    for s in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(matches!(sim(PASS, &req(s)), Err(SimError::Bad(_))), "{s}");
+    }
+    for t in [f64::NAN, f64::INFINITY, -0.5] {
+        let mut r = req(0.1);
+        r.writes = vec![TimedWrite {
+            t,
+            ..w("i", json!(1))
+        }];
+        assert!(matches!(sim(PASS, &r), Err(SimError::Bad(_))), "{t}");
+    }
+}
+
+#[test]
+fn simulate_binary_plots_as_01() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, kind: binary}}\n  - {id: o, type: output, params: {tag: o, kind: binary}}\nwires:\n  - {from: i.out, to: o.in}\n";
+    let d = dg(y);
+    {
+        let mut r = req(0.3);
+        r.writes = vec![TimedWrite {
+            t: 0.1,
+            tag: "i".into(),
+            value: json!(true),
+        }];
+        let t = simulate(&d, Path::new("."), &r).unwrap();
+        assert!(t.series["o"].iter().all(|v| *v == 0.0 || *v == 1.0));
+    }
+}
+
+#[test]
+fn simulate_is_capped_and_reports_load_errors() {
+    let t0 = Instant::now();
+    assert!(matches!(sim(LAG, &req(1e9)), Err(SimError::Bad(_))));
+    assert!(t0.elapsed().as_millis() < 100);
+    // exactly 200_000 steps is allowed, one more is not
+    assert!(matches!(sim(LAG, &req(10_000.05)), Err(SimError::Bad(_))));
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    match sim(y, &req(1.0)) {
+        Err(SimError::Load(v)) => assert_eq!(v.len(), 1),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn simulate_caps_steps_times_substeps() {
+    let with = |n: usize| LAG.replace("dt: 0.05\n", &format!("dt: 0.05\nsubsteps: {n}\n"));
+    let t0 = Instant::now();
+    assert!(matches!(
+        sim(&with(4_000_000_000), &req(1.0)),
+        Err(SimError::Bad(_))
+    ));
+    assert!(t0.elapsed().as_millis() < 100);
+    // 100 steps: 20_000 substeps is exactly the limit, one more is not
+    assert!(sim(&with(20_000), &req(5.0)).is_ok());
+    assert!(matches!(
+        sim(&with(20_001), &req(5.0)),
+        Err(SimError::Bad(_))
+    ));
+}
+
+#[test]
+fn simulate_decimates_to_5000() {
+    let t = sim(LAG, &req(1000.0)).unwrap();
+    assert!(t.t.len() <= 5001, "{}", t.t.len());
+    assert!((t.t.last().unwrap() - 1000.0).abs() < 1e-6);
+    assert_eq!(t.t.len(), t.series["o"].len());
+    // 5000 steps need no decimation; 5001 steps do not fit in 5001 samples with k=1
+    assert_eq!(sim(LAG, &req(250.0)).unwrap().t.len(), 5001);
+    // not a multiple of k: the last step is still kept
+    let t = sim(LAG, &req(250.05)).unwrap();
+    assert!((t.t.last().unwrap() - 250.05).abs() < 1e-6);
+    assert!(t.t.len() <= 5001);
+    assert_eq!(t.t[1], 0.1);
+}
+
+#[test]
+fn explain_names_block() {
+    let s = explain(&dg(LAG), Path::new("."), "o").unwrap();
+    assert!(s.contains("o"), "{s}");
+    assert!(explain(&dg(LAG), Path::new("."), "zzz").is_err());
+}
+
+#[test]
+fn import_case9_round_trips() {
+    let text = std::fs::read_to_string("target/golden/case9.py").unwrap();
+    let (d, warnings) = import(&text, CaseFormat::Py).unwrap();
+    assert_eq!(d.blocks.iter().filter(|b| b.ty == "bus").count(), 9);
+    assert!(validate(&d, Path::new(".")).is_empty());
+    assert!(warnings.is_empty() || warnings.iter().all(|w| w.starts_with("warning")));
+    assert!(import("nonsense", CaseFormat::Py).is_err());
+    assert!(import("nonsense", CaseFormat::M).is_err());
+    let m = "function mpc = c\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n 1 3 0 0 0 0 1 1 0 345 1 1.1 0.9;\n];\nmpc.gen = [\n 1 0 0 300 -300 1 100 1 250 10 0 0 0 0 0 0 0 0 0 0 0;\n];\nmpc.branch = [\n];\n";
+    let (d, _) = import(m, CaseFormat::M).unwrap();
+    assert_eq!(d.blocks.iter().filter(|b| b.ty == "bus").count(), 1);
+}
+
+#[test]
+fn case_format_is_lowercase() {
+    assert!(matches!(
+        serde_json::from_str::<CaseFormat>("\"py\"").unwrap(),
+        CaseFormat::Py
+    ));
+    assert!(matches!(
+        serde_json::from_str::<CaseFormat>("\"m\"").unwrap(),
+        CaseFormat::M
+    ));
+}
+
+fn base() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ferrofire"))
+}
+
+fn bases_for_host() -> Bases {
+    let mut b = Bases::default();
+    if host() == Arch::X86_64 {
+        b.x86_64 = Some(base());
+    } else {
+        b.aarch64 = Some(base());
+    }
+    b
+}
+
+#[test]
+fn bundle_writes_into_dir() {
+    let d = dir("bundle");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    let out = bundle("a", &d, host(), &bases_for_host()).unwrap();
+    assert_eq!(out, d.join("bundles").join(format!("a-{}", host())));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let b = embedded(&out).unwrap().unwrap();
+    assert_eq!(b.files[0].0, "a.yaml");
+    assert_eq!(b.files[0].1, std::fs::read(d.join("a.yaml")).unwrap());
+}
+
+#[test]
+fn bundle_rejects_bad_names_and_missing_models() {
+    let d = dir("bundle-bad");
+    for n in ["../x", "a/b", "", "X", "a.yaml"] {
+        assert!(bundle(n, &d, host(), &bases_for_host()).is_err(), "{n}");
+    }
+    assert!(bundle("nope", &d, host(), &bases_for_host()).is_err());
+    assert!(!d.join("bundles").join(format!("nope-{}", host())).exists());
+}
+
+#[test]
+fn bundle_leaves_no_temp_files_and_cleans_up_failures() {
+    let d = dir("bundle-tmp");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    let out = bundle("a", &d, host(), &bases_for_host()).unwrap();
+    let names = |d: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(d.join("bundles"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into())
+            .collect()
+    };
+    assert_eq!(
+        names(&d),
+        vec![out.file_name().unwrap().to_string_lossy().to_string()]
+    );
+    let d = dir("bundle-tmp-fail");
+    std::fs::write(d.join("a.yaml"), "not: [a model").unwrap();
+    assert!(bundle("a", &d, host(), &bases_for_host()).is_err());
+    assert!(names(&d).is_empty(), "{:?}", names(&d));
+}
+
+#[test]
+fn bundle_missing_base_names_flag() {
+    let d = dir("bundle-nobase");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    let e = bundle("a", &d, Arch::X86_64, &Bases::default()).unwrap_err();
+    assert!(e.contains("--base-x86-64"), "{e}");
+    let e = bundle("a", &d, Arch::Aarch64, &Bases::default()).unwrap_err();
+    assert!(e.contains("--base-aarch64"), "{e}");
+}
+
+#[test]
+fn bundle_picks_the_base_of_the_arch() {
+    let d = dir("bundle-slot");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    // a base set only for the other arch must not satisfy this one
+    let mut b = Bases::default();
+    if host() == Arch::X86_64 {
+        b.aarch64 = Some(base());
+    } else {
+        b.x86_64 = Some(base());
+    }
+    assert!(bundle("a", &d, host(), &b).is_err());
+}
+
+#[test]
+fn host_base_is_the_running_executable() {
+    let b = Bases::default().with_host();
+    let (mine, other) = if cfg!(target_arch = "x86_64") {
+        (b.x86_64, b.aarch64)
+    } else {
+        (b.aarch64, b.x86_64)
+    };
+    assert_eq!(mine, Some(std::env::current_exe().unwrap()));
+    assert_eq!(other, None);
+    // an explicit flag wins
+    let b = Bases {
+        x86_64: Some("/x".into()),
+        aarch64: Some("/x".into()),
+    }
+    .with_host();
+    assert_eq!(b.x86_64, Some("/x".into()));
+    assert_eq!(b.aarch64, Some("/x".into()));
+}
+
+#[test]
+fn registry_serializes() {
+    let v = serde_json::to_value(registry()).unwrap();
+    let pid = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "pid")
+        .unwrap();
+    assert!(pid["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "kp"));
+    assert!(pid["ports"][0]["dir"].is_string());
+}
+
+#[test]
+fn bundle_errors_name_no_server_paths() {
+    let d = dir("bundle-leak");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    let base = d.join("no-such-base");
+    let bases = Bases {
+        x86_64: Some(base.clone()),
+        aarch64: Some(base),
+    };
+    let e = bundle("a", &d, host(), &bases).unwrap_err();
+    assert!(e.contains("base executable"), "{e}");
+    assert!(!e.contains(d.to_str().unwrap()), "{e}");
+    // a broken model: the model path is shortened to the diagram file name
+    std::fs::write(d.join("b.yaml"), "not: [a model").unwrap();
+    let e = bundle("b", &d, host(), &bases_for_host()).unwrap_err();
+    assert!(
+        e.contains("b.yaml") && !e.contains(d.to_str().unwrap()),
+        "{e}"
+    );
+    // DIR/bundles cannot be created
+    let d = dir("bundle-leak-dir");
+    std::fs::write(d.join("a.yaml"), to_yaml(&dg(LAG))).unwrap();
+    std::fs::write(d.join("bundles"), "x").unwrap();
+    let e = bundle("a", &d, host(), &bases_for_host()).unwrap_err();
+    assert!(
+        e.starts_with("bundles:") && !e.contains(d.to_str().unwrap()),
+        "{e}"
+    );
+}
+
+fn ieee9() -> (Diagram, PathBuf) {
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+    (
+        dg(&std::fs::read_to_string(m.join("ieee9.yaml")).unwrap()),
+        m,
+    )
+}
+
+#[test]
+fn ports_expand_variadic_inputs() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: s, type: sum, params: {signs: '+-+'}}\n  - {id: g, type: gain, params: {gain: 2}}\n  - {id: z, type: nope}\n";
+    let p = ports(&dg(y));
+    let names = |id: &str| -> Vec<String> { p[id].iter().map(|x| x.name.clone()).collect() };
+    assert_eq!(names("s"), ["in1", "in2", "in3", "out"]);
+    assert_eq!(names("g"), ["in", "out"]);
+    assert!(!p.contains_key("z"), "an unknown type has no ports");
+    let v = serde_json::to_value(&p["s"][0]).unwrap();
+    assert_eq!(v["dir"], "In");
+    assert_eq!(v["kind"], "Signal");
+    assert_eq!(v["optional"], false);
+}
+
+#[test]
+fn tags_of_ieee9() {
+    let (d, m) = ieee9();
+    let t = tags(&d, &m).unwrap();
+    let get = |n: &str| t.iter().find(|x| x.tag == n).unwrap();
+    let a = get("branch-1_3-6.active");
+    assert_eq!(
+        (a.kind.as_str(), a.writable, a.refused.clone()),
+        ("binary", true, None)
+    );
+    let g = get("generator-1_bus-2.mw");
+    assert!(!g.writable);
+    assert!(g.refused.as_deref().unwrap().contains("driven by wire"));
+    let f = get("freq.hz");
+    assert_eq!((f.kind.as_str(), f.writable), ("analog", false));
+    assert_eq!(f.refused, None);
+    assert_eq!((f.min, f.max), (None, None));
+    let v = serde_json::to_value(f).unwrap();
+    assert!(v["min"].is_null() && v["max"].is_null());
+}
+
+#[test]
+fn tags_list_in_publish_order_and_fail_on_a_broken_diagram() {
+    let t = tags(&dg(PASS), Path::new(".")).unwrap();
+    let names: Vec<&str> = t.iter().map(|x| x.tag.as_str()).collect();
+    assert_eq!(names, ["o", "i"], "published first, then inputs");
+    assert_eq!((t[0].writable, t[0].refused.clone()), (false, None));
+    assert_eq!((t[0].min, t[0].max), (None, None));
+    assert_eq!((t[1].kind.as_str(), t[1].writable), ("analog", true));
+    assert_eq!((t[1].min, t[1].max), (Some(0.0), Some(10.0)));
+    let b = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, kind: binary}}\n  - {id: o, type: output, params: {tag: o, kind: binary}}\nwires:\n  - {from: i.out, to: o.in}\n";
+    let t = tags(&dg(b), Path::new(".")).unwrap();
+    assert_eq!((t[1].kind.as_str(), t[1].writable), ("binary", true));
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    let e = tags(&dg(y), Path::new(".")).unwrap_err();
+    assert_eq!(e.block.as_deref(), Some("g"));
+}
+
+#[test]
+fn peek_reads_lowered_ports() {
+    let (d, m) = ieee9();
+    let model = ferrofire::model::Model::load_in(&to_yaml(&d), Some(&m)).unwrap();
+    assert_eq!(model.peek("sf.hz"), Some(60.0));
+    assert_eq!(model.peek("nope"), None);
+    assert_eq!(
+        model.peek("branch-1_3-6.active"),
+        Some(1.0),
+        "binary reads 1"
+    );
+    assert_eq!(model.peek("freq.hz"), Some(60.0));
+}
+
+#[test]
+fn peek_reads_inputs_and_binary_values() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, default: 3}}\n  - {id: b, type: input, params: {tag: b, kind: binary, default: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: o.in}\n";
+    let model = ferrofire::model::Model::load_in(&to_yaml(&dg(y)), None).unwrap();
+    assert_eq!(model.peek("i"), Some(3.0));
+    assert_eq!(model.peek("b"), Some(1.0));
+    assert_eq!(model.peek("o"), Some(3.0));
+}

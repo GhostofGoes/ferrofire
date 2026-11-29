@@ -1,0 +1,437 @@
+//! Lowering of the power blocks: every bus, line, transformer, generator and load of a diagram becomes one inline
+//! case (`power:` of the lowered doc). A wired input becomes a `power.drive` entry on the bennu tag; each output
+//! port is an expression over the bennu tags, so the lowered signal `block.port` reads like any other.
+
+use super::{end, num, signal, text, Block, Diagram, Dir, Doc, Drivers, PortKind, Wire};
+use crate::model::{Kind, Ordered, PowerDef, Src};
+use crate::power::case::{BusType, IBranch, IBus, IGen, Inline};
+use crate::power::{Islands, Power};
+use std::collections::HashMap;
+
+const BASE_MVA: f64 = 100.0;
+const DEG: f64 = std::f64::consts::PI / 180.0;
+
+pub(super) fn is_power(ty: &str) -> bool {
+    matches!(
+        ty,
+        "bus" | "line" | "transformer" | "breaker" | "generator" | "load"
+    )
+}
+
+fn opt(b: &Block, k: &str, default: f64) -> f64 {
+    num(b, k).unwrap_or(default)
+}
+
+/// Block-specific parameter checks that need no other block.
+pub(super) fn check(b: &Block) -> Result<(), String> {
+    let err = |m: String| Err(format!("block {}: {m}", b.id));
+    match b.ty.as_str() {
+        "bus" => {
+            let n = opt(b, "number", 0.0);
+            if n.fract() != 0.0 || n < 1.0 {
+                return err("param `number` must be a whole number from 1".into());
+            }
+            match text(b, "type") {
+                Some("slack" | "pv" | "pq") => Ok(()),
+                o => err(format!(
+                    "param `type` is `{}` (expected slack | pv | pq)",
+                    o.unwrap_or("")
+                )),
+            }
+        }
+        "line" | "transformer" if opt(b, "r", 0.0).hypot(opt(b, "x", 0.0)) == 0.0 => {
+            err("params `r` and `x` cannot both be 0".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The bus each terminal `block.port` of a device is wired to, from the diagram's electrical wires.
+fn attachments(d: &Diagram) -> Result<HashMap<String, &Block>, String> {
+    let mut at: HashMap<String, &Block> = HashMap::new();
+    for w in d.wires.iter().filter(|w| elec(d, w)) {
+        let err = |m: &str| Err(format!("wire {} -> {}: {m}", w.from, w.to));
+        let (a, an, _) = end(d, w, &w.from, true)?;
+        let (b, bn, _) = end(d, w, &w.to, false)?;
+        let (bus, dev, port) = match (a.ty == "bus", b.ty == "bus") {
+            (true, false) => (a, b, bn),
+            (false, true) => (b, a, an),
+            (true, true) => return err("joins two buses; wire a line or transformer between them"),
+            _ => return err("joins two devices; wire each device terminal to a bus"),
+        };
+        if let Some(old) = at.insert(format!("{}.{port}", dev.id), bus) {
+            return Err(format!(
+                "block {}: terminal `{port}` is wired to both {} and {}",
+                dev.id, old.id, bus.id
+            ));
+        }
+    }
+    Ok(at)
+}
+
+/// A wire between two electrical terminals.
+fn elec(d: &Diagram, w: &Wire) -> bool {
+    end(d, w, &w.from, true)
+        .is_ok_and(|e| e.2.dir == Dir::Terminal && e.2.kind == PortKind::Electrical)
+}
+
+struct Net<'a> {
+    d: &'a Diagram,
+    at: HashMap<String, &'a Block>,
+    numbers: HashMap<&'a str, i64>,
+}
+
+impl<'a> Net<'a> {
+    /// The bus a terminal is wired to.
+    fn bus(&self, b: &Block, port: &str) -> Result<&'a Block, String> {
+        (self.at.get(&format!("{}.{port}", b.id)).copied())
+            .ok_or_else(|| format!("block {}: terminal `{port}` is not connected", b.id))
+    }
+    fn number(&self, b: &Block, port: &str) -> Result<i64, String> {
+        Ok(self.numbers[self.bus(b, port)?.id.as_str()])
+    }
+    fn blocks(&self, tys: &'static [&'static str]) -> impl Iterator<Item = &'a Block> {
+        self.d
+            .blocks
+            .iter()
+            .filter(move |b| tys.contains(&b.ty.as_str()))
+    }
+}
+
+fn numbers(d: &Diagram) -> Result<HashMap<&str, i64>, String> {
+    let mut seen: Vec<(i64, &str)> = vec![];
+    for b in d.blocks.iter().filter(|b| b.ty == "bus") {
+        let n = opt(b, "number", 0.0) as i64;
+        if let Some((_, old)) = seen.iter().find(|s| s.0 == n) {
+            return Err(format!(
+                "block {}: bus number {n} is already used by block {old}",
+                b.id
+            ));
+        }
+        seen.push((n, &b.id));
+    }
+    Ok(seen.into_iter().map(|(n, id)| (id, n)).collect())
+}
+
+fn bus_row(b: &Block, load: Option<&Block>) -> IBus {
+    let (pd, qd) = load.map_or((0.0, 0.0), |l| (opt(l, "p_mw", 0.0), opt(l, "q_mvar", 0.0)));
+    IBus {
+        id: opt(b, "number", 0.0),
+        ty: BusType::S(text(b, "type").unwrap_or("pq").to_string()),
+        vm: opt(b, "vm", 1.0),
+        va: opt(b, "va", 0.0),
+        pd,
+        qd,
+        gs: 0.0,
+        bs: 0.0,
+        base_kv: opt(b, "base_kv", 0.0),
+        area: 1.0,
+        zone: 1.0,
+        vmax: opt(b, "vmax", 1.1),
+        vmin: opt(b, "vmin", 0.9),
+    }
+}
+
+fn branch_row(b: &Block, f: i64, t: i64) -> IBranch {
+    IBranch {
+        from: f as f64,
+        to: t as f64,
+        r: opt(b, "r", 0.0),
+        x: opt(b, "x", 0.0),
+        b: opt(b, "b", 0.0),
+        rate: opt(b, "rate", 0.0),
+        tap: opt(b, "tap", 0.0),
+        shift: opt(b, "shift", 0.0),
+        status: 1.0,
+    }
+}
+
+fn gen_row(b: &Block, bus: i64) -> IGen {
+    IGen {
+        bus: bus as f64,
+        pg: opt(b, "pg", 0.0),
+        qg: opt(b, "qg", 0.0),
+        vg: opt(b, "vg", 1.0),
+        qmax: opt(b, "qmax", 0.0),
+        qmin: opt(b, "qmin", 0.0),
+        pmax: opt(b, "pmax", 0.0),
+        pmin: opt(b, "pmin", 0.0),
+        status: 1.0,
+    }
+}
+
+/// Bennu device names of the case, by block id.
+#[derive(Default)]
+struct Devices {
+    branch: HashMap<String, (i64, i64, String)>,
+    gen: HashMap<String, (i64, String)>,
+    load: HashMap<i64, String>,
+}
+
+/// One load per bus, as bennu has one `load-1_bus-N` device there.
+fn loads<'a>(net: &Net<'a>) -> Result<HashMap<i64, &'a Block>, String> {
+    let mut at: HashMap<i64, &Block> = HashMap::new();
+    for l in net.blocks(&["load"]) {
+        let n = net.number(l, "t")?;
+        if let Some(old) = at.insert(n, l) {
+            return Err(format!(
+                "block {}: bus {n} already has load {}",
+                l.id, old.id
+            ));
+        }
+    }
+    Ok(at)
+}
+
+fn case_of(net: &Net) -> Result<(Inline, Devices), String> {
+    let ld = loads(net)?;
+    let mut dev = Devices::default();
+    let mut inline = Inline {
+        base_mva: BASE_MVA,
+        buses: vec![],
+        branches: vec![],
+        gens: vec![],
+    };
+    for b in net.blocks(&["bus"]) {
+        let n = net.numbers[b.id.as_str()];
+        inline.buses.push(bus_row(b, ld.get(&n).copied()));
+    }
+    let mut count: HashMap<(i64, i64), usize> = HashMap::new();
+    for b in net.blocks(&["line", "transformer"]) {
+        let (f, t) = (net.number(b, "a")?, net.number(b, "b")?);
+        if f == t {
+            return Err(format!(
+                "block {}: both terminals are on the same bus ({f})",
+                b.id
+            ));
+        }
+        let c = count.entry((f, t)).and_modify(|c| *c += 1).or_insert(1);
+        dev.branch
+            .insert(b.id.clone(), (f, t, format!("branch-{c}_{f}-{t}")));
+        inline.branches.push(branch_row(b, f, t));
+    }
+    let mut count: HashMap<i64, usize> = HashMap::new();
+    for g in net.blocks(&["generator"]) {
+        let n = net.number(g, "t")?;
+        let c = count.entry(n).and_modify(|c| *c += 1).or_insert(1);
+        dev.gen
+            .insert(g.id.clone(), (n, format!("generator-{c}_bus-{n}")));
+        inline.gens.push(gen_row(g, n));
+    }
+    dev.load = ld.iter().map(|(n, l)| (*n, l.id.clone())).collect();
+    Ok((inline, dev))
+}
+
+/// A literal as expression text (parenthesised so a minus sign binds).
+fn lit(x: f64) -> String {
+    format!("({x:?})")
+}
+
+/// Real and reactive power into a branch at its `from` end, in MW and Mvar (MATPOWER's pi model).
+// ponytail: built from the block's r, x, b, tap and shift as written, so a write to the matching tag changes the
+// network but not these two outputs; read the tags directly if that matters.
+fn flows(b: &Block, (vf, vt, af, at): (&str, &str, &str, &str)) -> (String, String) {
+    let (r, x) = (opt(b, "r", 0.0), opt(b, "x", 0.0));
+    let z2 = r * r + x * x;
+    let (g, bs) = (r / z2, -x / z2);
+    let tap = Some(opt(b, "tap", 0.0))
+        .filter(|t| *t != 0.0)
+        .unwrap_or(1.0);
+    let phi = format!("(({af} - {at}) - {}) * {DEG:?}", lit(opt(b, "shift", 0.0)));
+    let (g, bs, tap, half) = (lit(g), lit(bs), lit(tap), lit(opt(b, "b", 0.0) / 2.0));
+    let mag = format!("{vf} * {vt} / {tap}");
+    let p = format!(
+        "{BASE_MVA:?} * ({vf} * {vf} * {g} / ({tap} * {tap}) - {mag} * ({g} * cos({phi}) + {bs} * sin({phi})))"
+    );
+    let q = format!(
+        "{BASE_MVA:?} * (-{vf} * {vf} * ({bs} + {half}) / ({tap} * {tap}) - {mag} * ({g} * sin({phi}) - {bs} * cos({phi})))"
+    );
+    (p, q)
+}
+
+fn bus_tag(n: i64, field: &str) -> String {
+    format!("`bus-{n}`.{field}")
+}
+
+type Ports = Vec<(&'static str, String)>;
+
+fn branch_outputs(b: &Block, dev: &Devices) -> Ports {
+    let (f, t, name) = &dev.branch[&b.id];
+    let on = format!("`{name}`.active");
+    let (p, q) = flows(
+        b,
+        (
+            &bus_tag(*f, "voltage"),
+            &bus_tag(*t, "voltage"),
+            &bus_tag(*f, "angle"),
+            &bus_tag(*t, "angle"),
+        ),
+    );
+    let live = format!(
+        "{on} && {} > 0 && {} > 0",
+        bus_tag(*f, "voltage"),
+        bus_tag(*t, "voltage")
+    );
+    vec![
+        ("p_from", format!("(({live}) ? {p} : 0)")),
+        ("q_from", format!("(({live}) ? {q} : 0)")),
+        ("active", on),
+    ]
+}
+
+/// The output ports of one power block as (port, expression).
+fn outputs(b: &Block, net: &Net, dev: &Devices, drv: &Drivers) -> Result<Ports, String> {
+    Ok(match b.ty.as_str() {
+        "bus" => {
+            let n = net.numbers[b.id.as_str()];
+            vec![
+                ("voltage", bus_tag(n, "voltage")),
+                ("angle", bus_tag(n, "angle")),
+            ]
+        }
+        "line" | "transformer" => branch_outputs(b, dev),
+        "breaker" => vec![("closed", format!("`{}`.active", breaker_branch(b, dev)?.2))],
+        "generator" => {
+            let (n, name) = &dev.gen[&b.id];
+            vec![
+                ("p", format!("`{name}`.mw")),
+                ("q", format!("`{name}`.mvar")),
+                (
+                    "online",
+                    format!("`{name}`.active && {} > 0", bus_tag(*n, "voltage")),
+                ),
+            ]
+        }
+        _ => load_outputs(b, net, drv)?,
+    })
+}
+
+fn load_outputs(b: &Block, net: &Net, drv: &Drivers) -> Result<Ports, String> {
+    let n = net.number(b, "t")?;
+    let name = format!("load-1_bus-{n}");
+    let live = opt(b, "p_mw", 0.0) != 0.0 || opt(b, "q_mvar", 0.0) != 0.0;
+    // a load of 0 with nothing wired has no bennu device, so nothing to read
+    let rd = |port: &str, f: &str| match live || drv.contains_key(&format!("{}.{port}", b.id)) {
+        true => format!("`{name}`.{f}"),
+        false => "0".into(),
+    };
+    Ok(vec![("p", rd("p", "mw")), ("q", rd("q", "mvar"))])
+}
+
+/// The branch a breaker's `on` names.
+fn breaker_branch<'a>(b: &Block, dev: &'a Devices) -> Result<&'a (i64, i64, String), String> {
+    let on = text(b, "on").unwrap_or("");
+    dev.branch.get(on).ok_or_else(|| {
+        format!(
+            "block {}: param `on` is `{on}`, which is not a line or transformer",
+            b.id
+        )
+    })
+}
+
+/// `power.drive` entries, one per tag; a second driver of the same tag is an error.
+#[derive(Default)]
+struct Drive(Vec<(String, Src)>, Vec<(String, String)>);
+
+impl Drive {
+    /// `wire` is the wire text (`from -> to`) kept so a write to the tag can be refused by name.
+    fn put(&mut self, tag: String, sym: &str, wire: String, b: &Block) -> Result<(), String> {
+        if self.0.iter().any(|o| o.0 == tag) {
+            return Err(format!(
+                "block {}: `{tag}` is already driven by another block",
+                b.id
+            ));
+        }
+        self.1.push((tag.clone(), wire));
+        self.0.push((tag, Src::S(format!("({sym})"))));
+        Ok(())
+    }
+}
+
+fn drive_block(
+    net: &Net,
+    dev: &Devices,
+    drv: &Drivers,
+    b: &Block,
+    out: &mut Drive,
+) -> Result<(), String> {
+    let mut put = |tag: String, port: &str| {
+        let to = format!("{}.{port}", b.id);
+        drv.get(&to).map_or(Ok(()), |d| {
+            out.put(tag, &d.1, format!("{} -> {to}", d.0), b)
+        })
+    };
+    match b.ty.as_str() {
+        "breaker" => put(format!("{}.active", breaker_branch(b, dev)?.2), "closed"),
+        // the slack's output is the solver's balance; its set point only reaches the frequency block
+        "generator" if text(net.bus(b, "t")?, "type") == Some("slack") => Ok(()),
+        "generator" => put(format!("{}.mw", dev.gen[&b.id].1), "p_set"),
+        _ => {
+            let n = net.number(b, "t")?;
+            put(format!("load-1_bus-{n}.mw"), "p")?;
+            put(format!("load-1_bus-{n}.mvar"), "q")
+        }
+    }
+}
+
+fn drives(net: &Net, dev: &Devices, drv: &Drivers) -> Result<Drive, String> {
+    let mut out = Drive::default();
+    for b in net.blocks(&["breaker", "generator", "load"]) {
+        drive_block(net, dev, drv, b, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The tag names a case publishes, in bennu order.
+fn tag_names(inline: &Inline, drive: &[(String, Src)]) -> Result<Vec<String>, String> {
+    let case = inline.to_case()?;
+    let num = |p: &str, k: &str| {
+        let dev = k.rsplit_once('.').map_or(k, |x| x.0);
+        dev.strip_prefix(p).and_then(|n| n.parse::<i64>().ok())
+    };
+    let loads: Vec<i64> = drive
+        .iter()
+        .filter_map(|d| num("load-1_bus-", &d.0))
+        .collect();
+    let p = Power::new_with(case, Islands::Deenergize, (false, false), &loads, &[])
+        .map_err(|e| format!("power: {e}"))?;
+    Ok((0..p.n_tags()).map(|i| p.tag_name(i).to_string()).collect())
+}
+
+/// Lower every power block into `doc`; returns the power tags to publish after the Output-block tags.
+pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<Vec<String>, String> {
+    if !d.blocks.iter().any(|b| is_power(&b.ty)) {
+        return Ok(vec![]);
+    }
+    let net = Net {
+        d,
+        at: attachments(d)?,
+        numbers: numbers(d)?,
+    };
+    let (inline, dev) = case_of(&net)?;
+    for b in d.blocks.iter().filter(|b| is_power(&b.ty)) {
+        let ports = outputs(b, &net, &dev, drv)?;
+        doc.outputs.0.extend(
+            ports
+                .into_iter()
+                .map(|(port, e)| (format!("{}.{port}", b.id), signal::out_def(Kind::Analog, e))),
+        );
+    }
+    let drive = drives(&net, &dev, drv)?;
+    let tags = tag_names(&inline, &drive.0)?;
+    doc.driven = drive.1;
+    doc.power = Some(PowerDef {
+        case: None,
+        tags: Some("pypower".into()),
+        resolve: None,
+        max_interval: None,
+        dc_fallback: false,
+        enforce_q_lims: false,
+        islands: Some("deenergize".into()),
+        ramp: None,
+        noise: None,
+        drive: Ordered(drive.0),
+        inline: Some(inline),
+    });
+    Ok(tags)
+}

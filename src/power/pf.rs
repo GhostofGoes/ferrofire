@@ -684,6 +684,48 @@ fn solve_ac(net: &mut Net, sets: BusSets, o: &Opts) -> Result<bool, String> {
     }
 }
 
+/// Connected components over the in-service branches, as bus flags, lowest bus first.
+fn islands(n: &Net) -> Vec<Vec<bool>> {
+    let mut out: Vec<Vec<bool>> = vec![];
+    for i in 0..n.bus.len() {
+        if !out.iter().any(|isl| isl[i]) {
+            out.push(reachable(n, &[i]));
+        }
+    }
+    out
+}
+
+/// Where the energized network grows from: the reference buses, unless the slack's island is not the most-loaded one
+/// that has a unit (ties: most capacity, then lowest bus index), in which case that island's first PV bus.
+fn seeds(n: &Net, sets: &BusSets) -> Vec<usize> {
+    let units: Vec<bool> = (0..n.bus.len())
+        .map(|k| sets.0.contains(&k) || sets.1.contains(&k))
+        .collect();
+    let load_cap = |isl: &[bool]| {
+        let at = |k: &usize| isl[*k];
+        let load = (0..n.bus.len())
+            .filter(at)
+            .map(|k| n.bus[k][PD])
+            .sum::<f64>();
+        let cap = (0..n.gen.len()).filter(|&g| isl[n.gbus[g]] && on(&n.gen[g]));
+        (load, cap.map(|g| n.gen[g][PMAX]).sum::<f64>())
+    };
+    let mut best: Option<((f64, f64), Vec<bool>)> = None;
+    for isl in islands(n) {
+        let key = load_cap(&isl);
+        if units.iter().zip(&isl).any(|(u, i)| *u && *i) && best.as_ref().is_none_or(|b| key > b.0)
+        {
+            best = Some((key, isl));
+        }
+    }
+    match best {
+        Some((_, isl)) if !sets.0.iter().any(|&r| isl[r]) => {
+            sets.1.iter().copied().filter(|&p| isl[p]).take(1).collect()
+        }
+        _ => sets.0.clone(),
+    }
+}
+
 /// Switch off the buses the reference buses cannot reach and rebuild the network without them.
 fn drop_unreachable(
     case: &Case,
@@ -691,7 +733,7 @@ fn drop_unreachable(
     net: Net,
     sets: BusSets,
 ) -> Result<(Net, BusSets), String> {
-    let seen = reachable(&net, &sets.0);
+    let seen = reachable(&net, &seeds(&net, &sets));
     if seen.iter().all(|s| *s) {
         return Ok((net, sets));
     }

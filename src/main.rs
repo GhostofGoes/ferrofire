@@ -55,10 +55,34 @@ enum Cmd {
         path: String,
         tag: String,
     },
+    /// Print a MATPOWER/PYPOWER case (.py or .m) as a version 2 block diagram of power blocks
+    ImportCase {
+        /// Case file
+        #[arg(value_name = "CASE")]
+        path: String,
+    },
+    /// Pack a model into a copy of a ferrofire executable: one file that is a provider
+    Bundle {
+        /// Model file
+        #[arg(value_name = "MODEL.YAML")]
+        model: String,
+        /// Architecture of the output
+        #[arg(long)]
+        target: ferrofire::bundle::Arch,
+        /// Executable to copy (default: this one)
+        #[arg(long, value_name = "PATH")]
+        base: Option<String>,
+        /// Output file
+        #[arg(short, value_name = "OUT")]
+        o: String,
+    },
     /// Stand-in for bennu-field-device: reads a sceptre config.xml, serves protocols over the provider's data
     FieldDevice(ferrofire::fd::Cli),
     /// Supervise a pushable firmware executable as the field device; restart it when the firmware or config changes
     Watch(ferrofire::watch::Cli),
+    /// Serve a directory of block diagrams over a JSON API and live events
+    #[cfg(feature = "studio")]
+    Studio(ferrofire::studio::StudioArgs),
     /// Print a shell completion script
     Completions { shell: clap_complete::Shell },
 }
@@ -79,7 +103,28 @@ fn main() {
     if by_install_name(prog, rest) {
         return;
     }
-    dispatch(Cli::parse().cmd);
+    dispatch(Cli::parse_from(bundled_args(&args)).cmd);
+}
+
+/// A bundled executable started without a subcommand runs its model; anything else is argv as given.
+fn bundled_args(args: &[String]) -> Vec<String> {
+    let Ok(exe) = std::env::current_exe() else {
+        return args.to_vec(); // no path to look for a bundle in: behave as an unbundled executable
+    };
+    let Some(bundle) = ferrofire::bundle::embedded(&exe).unwrap_or_else(|e| fail(e)) else {
+        return args.to_vec();
+    };
+    let top = |a: &String| {
+        !a.starts_with('-') || matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")
+    };
+    if args.get(1).is_some_and(top) {
+        return args.to_vec();
+    }
+    let model = bundle.extract().unwrap_or_else(|e| fail(e));
+    let mut run = vec![args[0].clone(), "run".into(), "--model".into()];
+    run.push(model.to_string_lossy().into());
+    run.extend_from_slice(&args[1..]);
+    run
 }
 
 /// The subcommands that only read files or print; any other command is handed back.
@@ -88,6 +133,13 @@ fn offline(cmd: Cmd) -> Option<Cmd> {
         Cmd::Check(a) => check(a),
         Cmd::Explain { path, tag } => explain(&path, &tag),
         Cmd::Completions { shell } => completions(shell),
+        Cmd::ImportCase { path } => import_case(&path),
+        Cmd::Bundle {
+            model,
+            target,
+            base,
+            o,
+        } => bundle(&model, target, base, &o),
         other => return Some(other),
     }
     None
@@ -126,6 +178,8 @@ fn dispatch(cmd: Cmd) {
         Cmd::Log { args } => ferrofire::log::main(&args),
         #[cfg(feature = "elastic")]
         Cmd::Groundtruth(a) => ferrofire::groundtruth::run_cli(a),
+        #[cfg(feature = "studio")]
+        Cmd::Studio(a) => ferrofire::studio::run(a).unwrap_or_else(|e| fail(e)),
         _ => {}
     }
 }
@@ -188,6 +242,30 @@ fn explain(path: &str, tag: &str) {
         Ok(s) => print!("{s}"),
         Err(e) => fail(e),
     }
+}
+
+/// Print the case at `path` as a diagram.
+fn import_case(path: &str) {
+    let case =
+        ferrofire::power::case::load_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
+    use ferrofire::model::diagram::import;
+    for w in import::warnings(&case) {
+        eprintln!("{w}");
+    }
+    print!(
+        "{}",
+        ferrofire::model::diagram::to_yaml(&import::import_case(&case))
+    );
+}
+
+/// Pack `model` into a copy of `base` (default: this executable).
+fn bundle(model: &str, target: ferrofire::bundle::Arch, base: Option<String>, out: &str) {
+    let base = base.map_or_else(
+        || std::env::current_exe().unwrap_or_else(|e| fail(e)),
+        Into::into,
+    );
+    ferrofire::bundle::write(&base, model.as_ref(), target, out.as_ref())
+        .unwrap_or_else(|e| fail(e));
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {

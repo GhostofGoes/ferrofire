@@ -107,7 +107,7 @@ flowchart LR
 | Area | What you get |
 |---|---|
 | Process models | `states` integrated with RK4 (`ode:`) or a rate-limited approach (`toward:`); `min`/`max` clamps |
-| Moving things | `bodies`: 1-D movers with gate `barriers` and end `bounce` (the waterway boat) |
+| Moving things | `bodies`: 1-D movers with gate `barriers` and end `bounce` (the waterway boat); the `water` blocks (tank, valve, gates, weir, turbine, vessel) on a fluid port kind, as in `models/lock-and-dam.yaml` |
 | Expressions | `+ - * / % ^`, comparisons (1/0), `&& \|\|`, `c ? a : b`, `if()`, `min max abs sqrt exp ln pow clamp sign step floor` |
 | Power | AC Newton-Raphson and DC power flow, ported from PYPOWER 5.1.19 |
 | Power cases | PYPOWER `.py` (literal subset), MATPOWER `.m`, or `inline:` in the model |
@@ -127,6 +127,8 @@ flowchart LR
 | PyPower drop-in | `pybennu-power-solver start -c config.ini` (or `ferrofire pypower`) | same INI, pidfile, logs and ZMQ as pybennu | `pybennu-power-solver` |
 | HELICS federate | `ferrofire run model.yaml` with a `helics:` section | HELICS 3 value federate (zmq, tcp, ...) in lock-step with the engine, REP and datagrams as usual | a pybennu HELICS provider process, for value exchange |
 | Ground truth monitor | `ferrofire groundtruth -c config.ini start` | the provider's UDP datagrams in, Elasticsearch/OpenSearch `bennu-YYYY.MM.DD` out | `pybennu-groundtruth-monitor` |
+| Bundled provider | `ferrofire bundle model.yaml --target aarch64 -o provider`, then `./provider` | one executable with the model appended (checksummed); runs as `ferrofire run`, any subcommand still works | a provider install plus its model files |
+| Block-diagram studio | `ferrofire studio --dir models/` | JSON API, live event stream and an MCP server (streamable HTTP at `/mcp`, or `--mcp-stdio`) over a directory of v2 diagrams, and a browser editor with live run at `/` (`make web` builds it, then rebuild ferrofire; `make web-e2e` tests it); see [docs/studio.md](docs/studio.md) | editing a model by hand, or an AI agent doing it blind |
 
 ## Transports
 

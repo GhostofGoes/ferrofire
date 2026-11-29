@@ -1,0 +1,464 @@
+//! The live run: `Runs` driven directly, with a broadcast receiver standing in for the event stream.
+
+use ferrofire::model::diagram::{parse, Diagram};
+use ferrofire::studio::run::{guarded, publish_interval, watch_deleted, RunError, RunEvent, Runs};
+use ferrofire::studio::workspace::{Event, EventKind};
+use ferrofire::studio::{state, StudioArgs};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+const CONST: &str = "version: 2\ndt: 0.1\nblocks:\n  - {id: c, type: constant, params: {value: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: c.out, to: o.in}\n";
+const INV: &str = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, default: 1}}\n  - {id: e, type: expression, params: {expr: 'if(in1 == 0, 1 / in1, in1)', n: 1}}\n  - {id: o, type: output, params: {tag: o}}\nwires:\n  - {from: i.out, to: e.in1}\n  - {from: e.out, to: o.in}\n";
+
+fn dg(y: &str) -> Diagram {
+    parse(y).unwrap()
+}
+
+fn ieee9() -> (Diagram, PathBuf) {
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+    (
+        dg(&std::fs::read_to_string(m.join("ieee9.yaml")).unwrap()),
+        m,
+    )
+}
+
+fn runs() -> (Arc<Runs>, broadcast::Receiver<RunEvent>) {
+    let (tx, rx) = broadcast::channel(4096);
+    (Arc::new(Runs::new(tx)), rx)
+}
+
+fn pub100() -> Duration {
+    Duration::from_millis(100)
+}
+
+fn nap(s: f64) {
+    std::thread::sleep(Duration::from_secs_f64(s));
+}
+
+fn drain(rx: &mut broadcast::Receiver<RunEvent>) -> Vec<RunEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn dot() -> PathBuf {
+    PathBuf::from(".")
+}
+
+#[test]
+fn run_steps_in_real_time() {
+    let (r, mut rx) = runs();
+    r.start("a", &dg(CONST), 7, &dot(), pub100(), || true)
+        .unwrap();
+    nap(1.0);
+    let evs = drain(&mut rx);
+    assert!(evs.len() >= 8, "{} events", evs.len());
+    let last = r.status("a").unwrap();
+    assert!((0.8..=1.2).contains(&last.t), "t = {}", last.t);
+    assert_eq!((last.name.as_str(), last.rev), ("a", 7));
+    assert_eq!(last.stopped, None);
+    assert_eq!(last.values["o"], 1.0);
+    assert_eq!(last.ports["c.out"], 1.0);
+    assert!(!last.ports.contains_key("o.in"), "only output ports");
+    assert!(evs.iter().all(|e| e.stopped.is_none()));
+    assert!(evs.windows(2).all(|w| w[1].t > w[0].t), "t only moves on");
+    assert_eq!(r.list(), ["a"]);
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn publish_every_rounds_to_whole_steps() {
+    let (r, mut rx) = runs();
+    // dt 0.1 and a 500 ms publish: one event per 5 steps, 0.5 s of simulated time apart
+    r.start(
+        "a",
+        &dg(CONST),
+        1,
+        &dot(),
+        Duration::from_millis(500),
+        || true,
+    )
+    .unwrap();
+    nap(1.3);
+    let ts: Vec<f64> = drain(&mut rx).iter().map(|e| e.t).collect();
+    assert!((2..=4).contains(&ts.len()), "{ts:?}");
+    assert!(
+        ts.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 1e-9),
+        "{ts:?}"
+    );
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn publish_interval_defaults_and_clamps() {
+    assert_eq!(publish_interval(None), Duration::from_millis(100));
+    assert_eq!(publish_interval(Some(10)), Duration::from_millis(50));
+    assert_eq!(publish_interval(Some(50)), Duration::from_millis(50));
+    assert_eq!(publish_interval(Some(300)), Duration::from_millis(300));
+    assert_eq!(publish_interval(Some(1000)), Duration::from_millis(1000));
+    assert_eq!(publish_interval(Some(9999)), Duration::from_millis(1000));
+}
+
+#[test]
+fn run_trips_a_breaker() {
+    let (d, m) = ieee9();
+    let (r, mut rx) = runs();
+    let tags = r.start("g", &d, 1, &m, pub100(), || true).unwrap();
+    assert!(tags
+        .iter()
+        .any(|t| t.tag == "branch-1_3-6.active" && t.writable));
+    nap(0.3);
+    let w = [("branch-1_3-6.active".to_string(), json!(false))];
+    assert!(r.write("g", &w).unwrap().is_empty());
+    let t0 = Instant::now();
+    let mut dipped = false;
+    while !dipped && t0.elapsed() < Duration::from_secs(2) {
+        nap(0.1);
+        dipped = drain(&mut rx).iter().any(|e| e.values["freq.hz"] < 59.9);
+    }
+    assert!(dipped, "the frequency never fell");
+    let before = drain(&mut rx).len();
+    nap(0.3);
+    assert!(before + drain(&mut rx).len() > 0, "still stepping");
+    r.stop("g", "stopped").unwrap();
+}
+
+#[test]
+fn run_writes_are_checked_one_by_one() {
+    let (d, m) = ieee9();
+    let (r, _rx) = runs();
+    r.start("g", &d, 1, &m, pub100(), || true).unwrap();
+    let w = [
+        ("freq.hz", json!(1)),
+        ("branch-1_3-6.active", json!(2)),
+        ("nope", json!(1)),
+        ("branch-1_3-6.active", json!(false)),
+        ("branch-1_3-6.active", json!("x")),
+    ]
+    .map(|(t, v)| (t.to_string(), v));
+    let refused = r.write("g", &w).unwrap();
+    let tags: Vec<&str> = refused.iter().map(|x| x.tag.as_str()).collect();
+    assert_eq!(
+        tags,
+        [
+            "freq.hz",
+            "branch-1_3-6.active",
+            "nope",
+            "branch-1_3-6.active"
+        ]
+    );
+    assert!(refused.iter().all(|x| !x.reason.is_empty()));
+    assert!(
+        refused[1].reason.contains("not true/false/0/1"),
+        "{:?}",
+        refused[1]
+    );
+    assert!(
+        refused[3].reason.contains("number or a bool"),
+        "{:?}",
+        refused[3]
+    );
+    let t = r.status("g").unwrap().t;
+    nap(0.5);
+    assert!(r.status("g").unwrap().t > t + 0.3, "the run keeps stepping");
+    r.stop("g", "stopped").unwrap();
+    assert_eq!(r.write("g", &w).unwrap_err(), RunError::NotRunning);
+}
+
+#[test]
+fn analog_writes_respect_the_limits_and_binary_takes_numbers() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: i, type: input, params: {tag: i, min: 0, max: 10}}\n  - {id: b, type: input, params: {tag: b, kind: binary}}\n  - {id: o, type: output, params: {tag: o}}\n  - {id: p, type: output, params: {tag: p, kind: binary}}\nwires:\n  - {from: i.out, to: o.in}\n  - {from: b.out, to: p.in}\n";
+    let (r, _rx) = runs();
+    r.start("a", &dg(y), 1, &dot(), pub100(), || true).unwrap();
+    let w = |t: &str, v: serde_json::Value| vec![(t.to_string(), v)];
+    for (t, v, ok) in [
+        ("i", json!(0), true),
+        ("i", json!(10), true),
+        ("i", json!(-0.5), false),
+        ("i", json!(10.5), false),
+        ("i", json!(true), false),
+        ("b", json!(1), true),
+        ("b", json!(0), true),
+        ("b", json!(true), true),
+        ("b", json!(0.5), false),
+        ("b", json!(null), false),
+    ] {
+        assert_eq!(
+            r.write("a", &w(t, v.clone())).unwrap().is_empty(),
+            ok,
+            "{t}={v}"
+        );
+    }
+    r.write("a", &w("i", json!(7))).unwrap();
+    r.write("a", &w("b", json!(true))).unwrap();
+    nap(0.35);
+    let s = r.status("a").unwrap();
+    assert_eq!((s.values["o"], s.values["p"]), (7.0, 1.0));
+    assert_eq!(s.ports["i.out"], 7.0, "an input block's port is its tag");
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn one_run_per_diagram_and_at_most_four() {
+    let (r, _rx) = runs();
+    let d = dg(CONST);
+    for n in ["a", "b", "c", "d"] {
+        r.start(n, &d, 1, &dot(), pub100(), || true).unwrap();
+    }
+    assert_eq!(
+        r.start("a", &d, 1, &dot(), pub100(), || true).unwrap_err(),
+        RunError::AlreadyRunning
+    );
+    assert_eq!(
+        r.start("e", &d, 1, &dot(), pub100(), || true).unwrap_err(),
+        RunError::TooMany
+    );
+    assert_eq!(r.list(), ["a", "b", "c", "d"]);
+    r.stop("b", "stopped").unwrap();
+    r.start("e", &d, 1, &dot(), pub100(), || true).unwrap();
+    assert_eq!(r.list(), ["a", "c", "d", "e"]);
+    for n in r.list() {
+        r.stop(&n, "stopped").unwrap();
+    }
+    assert!(r.list().is_empty());
+}
+
+#[test]
+fn run_survives_without_subscribers() {
+    let (r, rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .unwrap();
+    drop(rx);
+    nap(0.2);
+    let t = r.status("a").unwrap().t;
+    nap(0.5);
+    assert!(r.status("a").unwrap().t > t + 0.3);
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn stop_sends_a_final_event() {
+    let (r, mut rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .unwrap();
+    nap(0.35);
+    r.stop("a", "stopped").unwrap();
+    let evs = drain(&mut rx);
+    let (last, rest) = evs.split_last().unwrap();
+    assert_eq!(last.stopped.as_deref(), Some("stopped"));
+    assert!(rest.iter().all(|e| e.stopped.is_none()));
+    assert!(last.t >= 0.2, "the final event keeps the last values");
+    assert!(r.status("a").is_none());
+    assert_eq!(r.stop("a", "stopped").unwrap_err(), RunError::NotRunning);
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .expect("a stopped run can start again");
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn stop_is_prompt_even_with_a_slow_dt() {
+    let y = CONST.replace("dt: 0.1", "dt: 30");
+    let (r, _rx) = runs();
+    r.start("a", &dg(&y), 1, &dot(), pub100(), || true).unwrap();
+    nap(0.1);
+    let t0 = Instant::now();
+    r.stop("a", "stopped").unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn stop_reason_is_passed_on() {
+    let (r, mut rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .unwrap();
+    r.stop("a", "deleted").unwrap();
+    assert_eq!(
+        drain(&mut rx).last().unwrap().stopped.as_deref(),
+        Some("deleted")
+    );
+}
+
+#[test]
+fn a_diagram_that_does_not_load_is_refused() {
+    let (r, _rx) = runs();
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    match r
+        .start("a", &dg(y), 1, &dot(), pub100(), || true)
+        .unwrap_err()
+    {
+        RunError::Load(i) => assert_eq!(i.block.as_deref(), Some("g")),
+        e => panic!("{e:?}"),
+    }
+    assert!(r.list().is_empty());
+}
+
+#[test]
+fn a_non_finite_value_ends_the_run_with_an_error() {
+    let (r, mut rx) = runs();
+    r.start("a", &dg(INV), 1, &dot(), pub100(), || true)
+        .unwrap();
+    nap(0.25);
+    assert!(r.write("a", &[("i".into(), json!(0))]).unwrap().is_empty());
+    let t0 = Instant::now();
+    while r.status("a").is_some() && t0.elapsed() < Duration::from_secs(3) {
+        nap(0.05);
+    }
+    assert!(r.status("a").is_none(), "the run ended");
+    let evs = drain(&mut rx);
+    let stopped = evs.last().unwrap().stopped.clone().unwrap();
+    assert!(stopped.starts_with("error: "), "{stopped}");
+    assert!(stopped.contains("not finite"), "{stopped}");
+    assert!(r.list().is_empty());
+}
+
+#[test]
+fn guarded_turns_a_panic_into_text() {
+    assert_eq!(guarded(|| 5), Ok(5));
+    assert_eq!(
+        guarded(|| -> i32 { panic!("boom") }),
+        Err("boom".to_string())
+    );
+    let n = 3;
+    assert_eq!(
+        guarded(|| -> i32 { panic!("no {n}") }),
+        Err("no 3".to_string())
+    );
+    assert_eq!(
+        guarded(|| -> i32 { std::panic::panic_any(7u8) }),
+        Err("panicked".to_string())
+    );
+}
+
+#[test]
+fn step_time_and_overruns_are_reported() {
+    // a model whose step costs more than its dt: every step misses its deadline
+    let y = CONST.replace("dt: 0.1", "dt: 0.0001\nsubsteps: 400000");
+    let (r, _rx) = runs();
+    r.start("a", &dg(&y), 1, &dot(), Duration::from_millis(50), || true)
+        .unwrap();
+    // the first status comes after 500 steps (50 ms of model time); wait for it, since a coverage build on a slow runner
+    // takes well over the 1.5 s this used to nap
+    let end = Instant::now() + Duration::from_secs(10);
+    let s = loop {
+        let s = r.status("a").unwrap();
+        if s.t > 0.0 || Instant::now() > end {
+            break s;
+        }
+        nap(0.05);
+    };
+    assert!(s.overruns >= 1, "{s:?}");
+    assert!(s.step_ms > 0.1, "{s:?}");
+    r.stop("a", "stopped").unwrap();
+    // an easy model never does
+    let (r, _rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .unwrap();
+    nap(0.6);
+    let s = r.status("a").unwrap();
+    assert_eq!(s.overruns, 0, "{s:?}");
+    assert!(s.step_ms < 50.0, "{s:?}");
+    r.stop("a", "stopped").unwrap();
+}
+
+fn args(dir: &std::path::Path) -> StudioArgs {
+    StudioArgs {
+        dir: dir.to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: None,
+        base_x86_64: None,
+        base_aarch64: None,
+        mcp_stdio: false,
+    }
+}
+
+#[test]
+fn deleting_a_diagram_stops_its_run() {
+    let d = std::env::temp_dir().join(format!("ff-run-{}-del", std::process::id()));
+    std::fs::remove_dir_all(&d).ok();
+    std::fs::create_dir_all(&d).unwrap();
+    let st = state(&args(&d)).unwrap();
+    let mut rx = st.runs.subscribe();
+    for n in ["a", "b"] {
+        let rev = st.ws.lock().unwrap().create(n, Some(dg(CONST))).unwrap();
+        st.runs
+            .start(n, &dg(CONST), rev, &d, pub100(), || true)
+            .unwrap();
+    }
+    nap(0.2);
+    st.ws.lock().unwrap().delete("a").unwrap();
+    let t0 = Instant::now();
+    while st.runs.status("a").is_some() && t0.elapsed() < Duration::from_secs(3) {
+        nap(0.02);
+    }
+    assert!(st.runs.status("a").is_none());
+    let finals: Vec<RunEvent> = drain(&mut rx)
+        .into_iter()
+        .filter(|e| e.stopped.is_some())
+        .collect();
+    assert_eq!(finals.len(), 1);
+    assert_eq!(
+        (finals[0].name.as_str(), finals[0].stopped.as_deref()),
+        ("a", Some("deleted"))
+    );
+    assert!(
+        st.runs.status("b").is_some(),
+        "another diagram's run goes on"
+    );
+    st.runs.stop("b", "stopped").unwrap();
+}
+
+fn change(name: &str, kind: EventKind) -> Event {
+    Event {
+        name: name.into(),
+        rev: 1,
+        kind,
+        diagram: None,
+        ports: None,
+        error: None,
+    }
+}
+
+#[test]
+fn a_lagging_watcher_checks_which_diagrams_still_exist() {
+    let (r, _rx) = runs();
+    for n in ["gone", "kept"] {
+        r.start(n, &dg(CONST), 1, &dot(), pub100(), || true)
+            .unwrap();
+    }
+    let (tx, ev) = broadcast::channel(2);
+    for _ in 0..6 {
+        tx.send(change("x", EventKind::Changed)).unwrap();
+    }
+    let rr = r.clone();
+    let w = std::thread::spawn(move || watch_deleted(ev, rr, |n| n != "gone"));
+    drop(tx); // the stream closing ends the watcher
+    w.join().unwrap();
+    assert_eq!(r.list(), ["kept"]);
+    r.stop("kept", "stopped").unwrap();
+}
+
+#[test]
+fn a_change_event_does_not_stop_a_run() {
+    let (r, _rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), || true)
+        .unwrap();
+    let (tx, ev) = broadcast::channel(8);
+    tx.send(change("a", EventKind::Changed)).unwrap();
+    tx.send(change("a", EventKind::Error)).unwrap();
+    drop(tx);
+    watch_deleted(ev, r.clone(), |_| false);
+    assert_eq!(r.list(), ["a"]);
+    r.stop("a", "stopped").unwrap();
+}
+
+#[test]
+fn a_diagram_deleted_while_starting_leaves_no_run() {
+    let (r, mut rx) = runs();
+    let e = r.start("a", &dg(CONST), 1, &dot(), pub100(), || false);
+    assert_eq!(e.unwrap_err(), RunError::Gone);
+    assert!(r.list().is_empty());
+    assert!(r.status("a").is_none());
+    let last = drain(&mut rx).pop().unwrap();
+    assert_eq!(last.stopped.as_deref(), Some("deleted"));
+}

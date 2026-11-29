@@ -706,3 +706,83 @@ fn a_write_batch_equals_the_same_writes_one_by_one() {
     let idle = Model::load(MESH).unwrap();
     assert_ne!(bits(&idle), bits(&all).into_iter().collect::<Vec<_>>());
 }
+
+// ---- the reference moves to the most-loaded island when the slack is islanded (ferrofire-bvg) ---------------------
+
+/// Buses are (type, PD); gens are (bus, PMAX); branches are (from, to) in service. Returns which buses stay energized.
+fn energized(buses: &[(u8, f64)], gens: &[(usize, f64)], branches: &[(usize, usize)]) -> Vec<bool> {
+    let mut m =
+        String::from("function mpc = c\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n");
+    for (i, (t, pd)) in buses.iter().enumerate() {
+        m += &format!(" {} {t} {pd} 0 0 0 1 1 0 13.8 1 1.1 0.9;\n", i + 1);
+    }
+    m += "];\nmpc.gen = [\n";
+    for (b, pmax) in gens {
+        m += &format!(" {b} 0 0 50 -50 1 100 1 {pmax} 0;\n");
+    }
+    m += "];\nmpc.gencost = [ 2 0 0 2 1 0; ];\nmpc.branch = [\n";
+    for (f, t) in branches {
+        m += &format!(" {f} {t} 0.01 0.05 0 100 100 100 0 0 1 -360 360;\n");
+    }
+    m += "];\n";
+    let o = pf::Opts {
+        deenergize: true,
+        ..pf::Opts::default()
+    };
+    let s = pf::runpf(&parse_m(&m).unwrap(), &o).unwrap();
+    assert!(s.success);
+    s.case.bus.iter().map(|b| b[VM] > 0.9).collect()
+}
+
+#[test]
+fn islanded_slack_hands_the_reference_to_the_most_loaded_island() {
+    let (r, v, q) = (3, 2, 1);
+    // slack alone with its unit; PV unit and the load stay up with the PV bus as reference
+    assert_eq!(
+        energized(
+            &[(r, 0.0), (v, 0.0), (q, 40.0)],
+            &[(1, 50.0), (2, 100.0)],
+            &[(2, 3)]
+        ),
+        [false, true, true]
+    );
+    // a heavier slack island keeps the reference, the lighter island goes dark
+    assert_eq!(
+        energized(
+            &[(r, 40.0), (v, 0.0), (q, 10.0)],
+            &[(1, 50.0), (2, 100.0)],
+            &[(2, 3)]
+        ),
+        [true, false, false]
+    );
+    // a loaded island with no generator never becomes the reference island
+    assert_eq!(
+        energized(
+            &[(r, 10.0), (v, 0.0), (q, 40.0), (q, 500.0)],
+            &[(1, 50.0), (2, 100.0)],
+            &[(2, 3)]
+        ),
+        [false, true, true, false]
+    );
+    // equal load: more generation capacity wins, in either direction
+    let load = [(r, 0.0), (q, 20.0), (v, 0.0), (q, 20.0)];
+    assert_eq!(
+        energized(&load, &[(1, 50.0), (3, 100.0)], &[(1, 2), (3, 4)]),
+        [false, false, true, true]
+    );
+    assert_eq!(
+        energized(&load, &[(1, 100.0), (3, 50.0)], &[(1, 2), (3, 4)]),
+        [true, true, false, false]
+    );
+    // equal load and capacity: the island with the lowest bus index wins
+    let both = [(v, 0.0), (q, 20.0), (r, 0.0), (q, 20.0)];
+    assert_eq!(
+        energized(&both, &[(1, 50.0), (3, 50.0)], &[(1, 2), (3, 4)]),
+        [true, true, false, false]
+    );
+    let both = [(r, 0.0), (q, 20.0), (v, 0.0), (q, 20.0)];
+    assert_eq!(
+        energized(&both, &[(1, 50.0), (3, 50.0)], &[(1, 2), (3, 4)]),
+        [true, true, false, false]
+    );
+}

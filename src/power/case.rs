@@ -283,7 +283,7 @@ pub fn parse_m(src: &str) -> Result<Case, String> {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum BusType {
+pub(crate) enum BusType {
     N(f64),
     S(String),
 }
@@ -309,85 +309,85 @@ fn d_pinf() -> f64 {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IBus {
-    id: f64,
+pub(crate) struct IBus {
+    pub(crate) id: f64,
     #[serde(rename = "type")]
-    ty: BusType,
+    pub(crate) ty: BusType,
     #[serde(default = "d_one")]
-    vm: f64,
+    pub(crate) vm: f64,
     #[serde(default)]
-    va: f64,
+    pub(crate) va: f64,
     #[serde(default)]
-    pd: f64,
+    pub(crate) pd: f64,
     #[serde(default)]
-    qd: f64,
+    pub(crate) qd: f64,
     #[serde(default)]
-    gs: f64,
+    pub(crate) gs: f64,
     #[serde(default)]
-    bs: f64,
+    pub(crate) bs: f64,
     #[serde(default)]
-    base_kv: f64,
+    pub(crate) base_kv: f64,
     #[serde(default = "d_one")]
-    area: f64,
+    pub(crate) area: f64,
     #[serde(default = "d_one")]
-    zone: f64,
+    pub(crate) zone: f64,
     #[serde(default = "d_vmax")]
-    vmax: f64,
+    pub(crate) vmax: f64,
     #[serde(default = "d_vmin")]
-    vmin: f64,
+    pub(crate) vmin: f64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IBranch {
-    from: f64,
-    to: f64,
-    r: f64,
-    x: f64,
+pub(crate) struct IBranch {
+    pub(crate) from: f64,
+    pub(crate) to: f64,
+    pub(crate) r: f64,
+    pub(crate) x: f64,
     #[serde(default)]
-    b: f64,
+    pub(crate) b: f64,
     #[serde(default)]
-    rate: f64,
+    pub(crate) rate: f64,
     #[serde(default)]
-    tap: f64,
+    pub(crate) tap: f64,
     #[serde(default)]
-    shift: f64,
+    pub(crate) shift: f64,
     #[serde(default = "d_one")]
-    status: f64,
+    pub(crate) status: f64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IGen {
-    bus: f64,
+pub(crate) struct IGen {
+    pub(crate) bus: f64,
     #[serde(default)]
-    pg: f64,
+    pub(crate) pg: f64,
     #[serde(default)]
-    qg: f64,
+    pub(crate) qg: f64,
     #[serde(default = "d_one")]
-    vg: f64,
+    pub(crate) vg: f64,
     #[serde(default)]
-    qmax: f64,
+    pub(crate) qmax: f64,
     #[serde(default)]
-    qmin: f64,
+    pub(crate) qmin: f64,
     #[serde(default)]
-    pmax: f64,
+    pub(crate) pmax: f64,
     #[serde(default)]
-    pmin: f64,
+    pub(crate) pmin: f64,
     #[serde(default = "d_one")]
-    status: f64,
+    pub(crate) status: f64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inline {
     #[serde(rename = "baseMVA", default = "d_base")]
-    base_mva: f64,
-    buses: Vec<IBus>,
+    pub(crate) base_mva: f64,
+    pub(crate) buses: Vec<IBus>,
     #[serde(default)]
-    branches: Vec<IBranch>,
+    pub(crate) branches: Vec<IBranch>,
     #[serde(default)]
-    gens: Vec<IGen>,
+    pub(crate) gens: Vec<IGen>,
 }
 
 impl IBus {
