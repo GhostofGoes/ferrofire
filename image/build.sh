@@ -4,10 +4,12 @@
 # Buildroot's source, downloads, ccache and output tree live in the ff-buildroot volume, not the bind mount
 # (macOS is case-insensitive and slow), so rebuilds are incremental. A package change in the defconfig
 # may need a clean output tree: docker run --rm -v ff-buildroot:/br debian:bookworm rm -rf /br/output
-# Needs dist/ferrofire (make linux). JOBS caps parallelism (Docker Desktop memory).
+# arm64 only: the defconfig, kernel and grub-efi are aarch64, so PLATFORM=linux/amd64 is refused (an x86-64 image needs its own
+# defconfig; for an amd64 guest use deploy/build-overlay.sh). Needs dist/ferrofire (make linux). JOBS caps parallelism (Docker Desktop memory).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(dirname "$here")"
+[ "${PLATFORM:-linux/arm64}" = linux/arm64 ] || { echo "image/build.sh is arm64 only (aarch64 defconfig); got PLATFORM=$PLATFORM" >&2; exit 1; }
 br="$(cat "$here/BUILDROOT_VERSION")"
 test -x "$repo/dist/ferrofire" || { echo "missing dist/ferrofire: run make linux" >&2; exit 1; }
 docker build -q -t ff-buildroot:bookworm "$here" >/dev/null
