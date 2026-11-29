@@ -6,7 +6,7 @@ use crate::model::Value;
 use std::future::Future;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use zeromq::{Socket, SocketRecv, SocketSend};
+use zeromq::{SocketRecv, SocketSend};
 
 /// What a client module shows the command interface: its tags, and a read and a write of one of them.
 pub trait Points: Send + Sync {
@@ -175,14 +175,13 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Serve `p` on a ZMTP REP socket at `endpoint` until `stop`. A bind failure logs and returns (stock exits the whole device).
 pub async fn serve(endpoint: &str, p: impl Points + 'static, stop: CancellationToken) {
-    let mut rep = zeromq::RepSocket::new();
-    if let Err(e) = rep
-        .bind(&endpoint.replace("tcp://*:", "tcp://0.0.0.0:"))
-        .await
-    {
-        tracing::error!("command-interface: bind {endpoint}: {e}");
-        return;
-    }
+    let mut rep = match crate::transport::bind_rep(endpoint).await {
+        Ok(rep) => rep,
+        Err(e) => {
+            tracing::error!("command-interface: bind {endpoint}: {e}");
+            return;
+        }
+    };
     loop {
         let msg = tokio::select! {
             _ = stop.cancelled() => return,

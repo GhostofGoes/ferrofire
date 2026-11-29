@@ -29,6 +29,21 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// Run `f` (an exec of a file this test just wrote), retrying while it fails with ETXTBSY. Another test thread forking
+/// at that instant gives its child a copy of our write fd until the child's own exec closes it, so the kernel briefly
+/// sees the file open for writing; the window is microseconds, so a short retry is the standard fix.
+fn exec<T>(mut f: impl FnMut() -> std::io::Result<T>) -> T {
+    for _ in 0..200 {
+        match f() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            r => return r.unwrap(),
+        }
+    }
+    f().unwrap()
+}
+
 fn model(f: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("models").join(f)
 }
@@ -160,12 +175,13 @@ fn stop(mut c: Child) {
 fn bundled_provider_serves_model() {
     let exe = bundle("serve", &model("ieee9.yaml"));
     let server = format!("tcp://127.0.0.1:{}", free_port());
-    let child = Command::new(&exe)
-        .args(["--server", &server, "--publish", "udp://*;127.0.0.1:45998"])
-        .args(["--rate", "0.05"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let child = exec(|| {
+        Command::new(&exe)
+            .args(["--server", &server, "--publish", "udp://*;127.0.0.1:45998"])
+            .args(["--rate", "0.05"])
+            .stdout(Stdio::null())
+            .spawn()
+    });
     let mut hz = None;
     for _ in 0..50 {
         if let Some(r) =
@@ -186,15 +202,16 @@ fn bundled_provider_serves_model() {
 #[test]
 fn subcommand_wins() {
     let exe = bundle("sub", &model("ieee9.yaml"));
-    let o = Command::new(exe)
-        .args([
-            "check",
-            model("waterway.yaml").to_str().unwrap(),
-            "--steps",
-            "1",
-        ])
-        .output()
-        .unwrap();
+    let o = exec(|| {
+        Command::new(&exe)
+            .args([
+                "check",
+                model("waterway.yaml").to_str().unwrap(),
+                "--steps",
+                "1",
+            ])
+            .output()
+    });
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
         o.status.success() && out.contains("lowerwater.height="),
@@ -205,7 +222,7 @@ fn subcommand_wins() {
 #[test]
 fn version_flag_is_the_clis() {
     let exe = bundle("ver", &model("ieee9.yaml"));
-    let o = Command::new(exe).arg("--version").output().unwrap();
+    let o = exec(|| Command::new(&exe).arg("--version").output());
     assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ferrofire"));
 }
 
@@ -264,7 +281,7 @@ fn tampered_bundle_refuses_to_start() {
     let e = embedded(&p).unwrap_err();
     assert!(e.contains("checksum"), "{e}");
     for args in [vec![], vec!["--rate", "0.1"], vec!["check", "x"]] {
-        let o = Command::new(&p).args(&args).output().unwrap();
+        let o = exec(|| Command::new(&p).args(&args).output());
         assert!(!o.status.success(), "{args:?}");
         assert!(String::from_utf8_lossy(&o.stderr).contains("checksum"));
     }
