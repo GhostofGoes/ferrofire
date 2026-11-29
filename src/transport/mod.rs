@@ -3,6 +3,7 @@
 //! The traits exist so the pull-bridge and the pypower loop can be tested without sockets.
 
 mod zmq;
+pub(crate) use zmq::bind_rep;
 pub use zmq::{publisher, requester, serve};
 
 /// Answers one request with one reply (a REP socket must always answer).

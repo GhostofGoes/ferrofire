@@ -122,6 +122,12 @@ pub async fn ask(port: u16, request: &[u8]) -> Vec<u8> {
     r
 }
 
+/// Open descriptors, without the port locks `free_port` holds until the process exits: tests running alongside take
+/// ports while one counts, and their locks are not that test's leak.
 pub fn open_fds() -> Option<usize> {
-    std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count())
+    let d = std::fs::read_dir("/proc/self/fd").ok()?;
+    let lock = |e: &std::fs::DirEntry| {
+        std::fs::read_link(e.path()).is_ok_and(|p| p.starts_with("/tmp/ferrofire-test-ports"))
+    };
+    Some(d.flatten().filter(|e| !lock(e)).count())
 }

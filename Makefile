@@ -1,7 +1,16 @@
 # Everything that needs cargo runs in the ff-rust container (docker/Dockerfile); the Mac needs only docker and uv.
 IMAGE := ff-rust:22.04
 PLATFORM ?= linux/arm64
-IN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src -w /src -e CARGO_TARGET_DIR=/src/target-linux $(IMAGE)
+# CARGO_JOBS caps rustc per container (ww-183): target-linux is a bind mount on Docker Desktop (virtiofs), and with the default of one job per core
+# several containers building at once read crates their neighbours had just written and failed with E0463 "can't find crate" (3 of 6 clean builds in
+# 3-container rounds; 0 of 6 with the target dir on a named volume, 0 of 15 with 4 jobs). This is a mitigation, not a cure: the bind mount is still the cause, and a named
+# volume would remove it. 4 jobs costs clean-build time (about 3m55s against 2m14s at the default). `make CARGO_JOBS=8` to trade the margin for speed.
+CARGO_JOBS ?= 4
+# Memory (ferrofire-5ms: "collect2: ld terminated with signal 9" linking llvm-cov test binaries while the Docker VM had 31 GiB): measured on the
+# 64 GiB VM, two clean instrumented builds (cargo build --tests under cargo llvm-cov's flags) at once in separate containers at 4 jobs: the largest
+# link is 1.10 GiB resident (studio_mcp; 256 links, none above 1.1 GiB), a container peaks at 6.2 GiB, both together 12.3 GiB, no kill. The kills were the VM
+# running out under several workflows' builds and test runs at 31 GiB, not one link: keep Docker Desktop's memory at 64 GiB; lld, mold and a debuginfo cut are not needed.
+IN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src -w /src -e CARGO_TARGET_DIR=/src/target-linux -e CARGO_BUILD_JOBS=$(CARGO_JOBS) $(IMAGE)
 # ub-mode thresholds: CRAP < 10 per function (worst allowed 9.99), dryer similarity < 0.8.
 CRAP_MAX := 9.99
 DRY_MIN := 0.8
@@ -9,6 +18,11 @@ DRY_MIN := 0.8
 # (ww-clk: a flipped `+ 1` panicked as "subtract with overflow"). make mutate holds this lock; src-free refuses.
 # ponytail: pid lock; a kill -9 of make leaves a stale file that src-free ignores because the pid is gone.
 MUTATE_LOCK := .mutate.lock
+# One test run of mutator (the baseline and each mutant) is `cargo test` under coreutils timeout, so a test binary that stalls is killed with its
+# process group and the mutant counts as killed instead of the run idling for hours (ww-xkw). Seconds; raise it if a cold baseline build needs more.
+# The scoped form, for the Rust files you changed: $(IN) mutator --test-command '$(MUTATE_TEST)' <files>
+MUTATE_TIMEOUT ?= 1200
+MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
 .PHONY: helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench
 help:    # list targets
@@ -44,14 +58,17 @@ rtu-image: linux   # Buildroot arm64 RTU image -> image/out/ferrofire-rtu-arm64.
 	image/build.sh
 rtu-image-smoke:   # boot the RTU image in QEMU (container, TCG) and run the SSH/telnet smoke checks
 	image/test/smoke.sh
+# The instrumented tests run first and on their own: when one fails, cargo llvm-cov exits non-zero here with that test's name and output, before
+# crapper reads any coverage. Left to crapper, a failing test made it score every function 0% and print "CRAP threshold exceeded: 90.0 > 10.0" (ferrofire-qc5).
 crap: golden image src-free   # crapper: CRAP score per function, fails above $(CRAP_MAX); writes .metrics/crap.edn
-	$(IN) crapper --threshold $(CRAP_MAX) src
+	$(IN) bash -c 'mkdir -p target/coverage/rust && rm -f target/coverage/rust/lcov.info && cargo llvm-cov --lcov --output-path target/coverage/rust/lcov.info \
+	  && crapper --use-existing-coverage --threshold $(CRAP_MAX) src'
 dry: image src-free   # dryer: duplicate candidates scoring >= $(DRY_MIN), fails if any (dryer itself always exits 0)
 	$(IN) bash -c 'dryer --threshold $(DRY_MIN) src | tee /tmp/dry.out; ! grep -q ^DUPLICATE /tmp/dry.out'
 deny: image   # cargo-deny: licences, advisories, bans, sources (deny.toml; advisories need network)
 	$(IN) cargo deny check
 mutate: golden image src-free   # mutator: mutation testing (slow, not part of check); survivors exit 3
-	@echo $$$$ > $(MUTATE_LOCK); trap 'rm -f $(MUTATE_LOCK)' EXIT; $(IN) mutator src
+	@echo $$$$ > $(MUTATE_LOCK); trap 'rm -f $(MUTATE_LOCK)' EXIT; $(IN) mutator --test-command '$(MUTATE_TEST)' src
 bench: image   # historical zmq vs nng benchmark matrix (NNG dropped 2026-11-09; needs the old nng build, ~1.2 h) -> docs/bench/results/raw; then: make bench-report
 	python3 bench/run.py
 lock-and-dam-bench: image src-free   # one hour of lock-and-dam at dt 0.1, p99 < 1 ms (manual, not in check)

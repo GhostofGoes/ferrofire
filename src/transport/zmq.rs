@@ -27,6 +27,31 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Bind a REP socket on `endpoint`, its accept and handshake tasks running on a runtime of their own. zeromq 0.7 deadlocks a REP whose
+/// peer connects while the previous peer's reply is being sent (ferrofire-5ld): the new peer's `upsert_async` is handed the peers map's
+/// bucket lock when the reply's guard drops, then waits to be polled, while `recv` sees the old peer hang up and calls the blocking
+/// `remove_sync` on the same bucket. When both run on one tokio worker (the woken task sits in its unstealable LIFO slot, or the runtime
+/// has one thread) the worker blocks on a lock only its own queue can release, and the socket never receives again. Here the woken
+/// accept task belongs to another runtime, so any of its threads runs it. `recv` and `send` stay with the caller. Drop this once zeromq-rs is fixed upstream (ferrofire-5pb); until then all REP sockets accept on one thread.
+pub(crate) async fn bind_rep(endpoint: &str) -> ::zeromq::ZmqResult<::zeromq::RepSocket> {
+    static ACCEPT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let rt = ACCEPT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("zmq-accept")
+            .enable_all()
+            .build()
+            .expect("runtime for zeromq accept tasks")
+    });
+    let endpoint = endpoint_of(endpoint);
+    rt.spawn(async move {
+        let mut rep = ::zeromq::RepSocket::new();
+        rep.bind(&endpoint).await.map(|_| rep)
+    })
+    .await
+    .expect("zeromq bind task")
+}
+
 /// `zeromq` wants a concrete address; libzmq's `tcp://*:port` means every interface.
 fn endpoint_of(endpoint: &str) -> String {
     endpoint.replace("tcp://*:", "tcp://0.0.0.0:")
@@ -37,8 +62,8 @@ fn endpoint_of(endpoint: &str) -> String {
 /// in several frames is answered with an `ERR`, and the loop goes on.
 pub fn serve(endpoint: &str, handler: Handler) -> Result<std::thread::JoinHandle<()>, String> {
     let rt = runtime()?;
-    let mut rep = ::zeromq::RepSocket::new();
-    rt.block_on(rep.bind(&endpoint_of(endpoint)))
+    let mut rep = rt
+        .block_on(bind_rep(endpoint))
         .map_err(|e| format!("bind {endpoint}: {e}"))?;
     Ok(std::thread::spawn(move || {
         rt.block_on(async {

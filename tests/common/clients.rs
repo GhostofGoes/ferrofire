@@ -119,22 +119,26 @@ pub fn listens(port: u16) -> bool {
 
 /// A command-interface client, as bennu-probe: one REQ socket per request, the text plus a NUL.
 pub async fn command(port: u16, text: &str) -> Vec<u8> {
-    let mut req = zeromq::ReqSocket::new();
-    let ep = format!("tcp://127.0.0.1:{port}");
-    for _ in 0..200 {
-        if req.connect(&ep).await.is_ok() {
-            break;
+    // connect and send have no timeout of their own (a listener that never greets hangs them): all of it is under the 10 s
+    let stage = std::cell::Cell::new("connecting to");
+    timeout(Duration::from_secs(10), async {
+        let mut req = zeromq::ReqSocket::new();
+        let ep = format!("tcp://127.0.0.1:{port}");
+        for _ in 0..200 {
+            if req.connect(&ep).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut msg = text.as_bytes().to_vec();
-    msg.push(0);
-    req.send(msg.into()).await.unwrap();
-    let m = timeout(Duration::from_secs(10), req.recv())
-        .await
-        .unwrap_or_else(|_| panic!("no reply to {text:?}"))
-        .unwrap();
-    m.get(0).unwrap().to_vec()
+        let mut msg = text.as_bytes().to_vec();
+        msg.push(0);
+        stage.set("sending to");
+        req.send(msg.into()).await.unwrap();
+        stage.set("no reply from");
+        req.recv().await.unwrap().get(0).unwrap().to_vec()
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {} port {port} for {text:?}", stage.get()))
 }
 
 /// A reply as the golden transcripts show it: printable ASCII as is, the rest `\xNN`, and the text after a failure masked
