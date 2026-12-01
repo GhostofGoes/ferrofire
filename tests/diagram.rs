@@ -1092,6 +1092,7 @@ fn every_block_type_has_a_group_and_doc() {
                 "control",
                 "power",
                 "frequency",
+                "ibr",
                 "water",
                 "hardware"
             ]

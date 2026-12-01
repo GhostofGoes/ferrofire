@@ -211,7 +211,7 @@ fn agc(b: &Block, drv: &Drivers, doc: &mut Doc) {
 }
 
 /// The diagram's one `system_frequency`, if it has one.
-fn the_frequency(d: &Diagram) -> Result<Option<&Block>, String> {
+pub(super) fn the_frequency(d: &Diagram) -> Result<Option<&Block>, String> {
     let mut seen: Option<&Block> = None;
     for b in d.blocks.iter().filter(|b| b.ty == "system_frequency") {
         if let Some(old) = seen.replace(b) {

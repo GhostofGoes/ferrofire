@@ -43,6 +43,11 @@ describe("canConnect", () => {
     expect(f.edges[0]!.className).toBe("fluid");
     expect(groupColor("water")).toBe("#0284c7");
   });
+  it("gives ibr its own stripe colour", () => {
+    const others = ["power", "frequency", "control", "signal", "water"].map(groupColor);
+    expect(groupColor("ibr")).toBe("#16a34a");
+    expect(others).not.toContain(groupColor("ibr"));
+  });
 });
 
 describe("toFlow with a dangling wire", () => {

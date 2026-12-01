@@ -17,6 +17,7 @@ const registry = [
 ];
 const dg = { version: 2, dt: 0.01, blocks: [{ id: "g1", type: "gain" }, { id: "g2", type: "gain" }, { id: "o1", type: "output", params: { tag: "freq.hz" } }], wires: [] };
 let issueBlock = "g2";
+let extra: typeof registry = [];
 let host: HTMLElement;
 let root: ReturnType<typeof createRoot>;
 
@@ -27,9 +28,10 @@ const btn = (t: string) => [...host.querySelectorAll("button")].find((b) => text
 beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   issueBlock = "g2";
+  extra = [];
   h.api.mockReset();
   h.api.mockImplementation(async (_m: string, p: string) => {
-    if (p === "/api/blocks") return registry;
+    if (p === "/api/blocks") return [...registry, ...extra];
     if (p === "/api/diagrams") return [{ name: "a", rev: 1, blocks: 2 }];
     if (p.endsWith("/validate")) return { issues: [{ block: issueBlock, port: "in", message: "unwired" }] };
     if (p.endsWith("/tags")) return { tags: [{ tag: "g1.out" }, { tag: "g2.out" }, { tag: "freq.hz" }] };
@@ -78,6 +80,17 @@ describe("editor chrome", () => {
       q.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(chips()).toEqual(["sine wave"]);
+  });
+
+  it("lists the ibr group after frequency and before control", async () => {
+    const blk = (name: string, group: string) => ({ name, group, doc: name, params: [], ports: [] });
+    extra = [blk("inverter", "ibr"), blk("pv", "ibr"), blk("wind_turbine", "ibr"), blk("battery", "ibr"), blk("system_frequency", "frequency"), blk("generator", "power")];
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(createElement(StoreProvider, null, createElement(App))));
+    expect([...host.querySelectorAll(".grp")].map(text)).toEqual(["power", "frequency", "ibr", "control", "signal"]);
+    const sec = [...host.querySelectorAll("section")].find((s) => text(s.querySelector(".grp")!) === "ibr")!;
+    expect([...sec.querySelectorAll(".chip")].map(text).sort()).toEqual(["battery", "inverter", "pv", "wind turbine"]);
   });
 
   it("clicking a palette chip adds that block", async () => {

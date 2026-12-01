@@ -1,4 +1,4 @@
-//! The `subsystem` layout: grid (`power`, `frequency`), plant (`water`) and controls (everything else) each get their
+//! The `subsystem` layout: grid (`power`, `frequency`, `ibr`), plant (`water`) and controls (everything else) each get their
 //! own layout (`one_line`, `flow`, `layered`), left to right, 200 apart.
 
 use super::{edges, flow, layered, one_line, right_edge, sizes, snap, Direction, Placed};
@@ -9,7 +9,7 @@ const REGION_GAP: f64 = 200.0;
 /// 0 for the grid, 1 for the plant, 2 for the controls (and for a block of an unknown type).
 fn region(d: &Diagram, i: usize) -> usize {
     match find_type(&d.blocks[i]).map(|t| t.group) {
-        Ok("power" | "frequency") => 0,
+        Ok("power" | "frequency" | "ibr") => 0,
         Ok("water") => 1,
         _ => 2,
     }

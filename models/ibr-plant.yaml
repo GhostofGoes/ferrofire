@@ -1,0 +1,101 @@
+# A small feeder with three inverter-based plants behind SCADA tags: a 5 MW solar farm, a 3 MW wind farm and a
+# 2 MW / 10 MWh battery, each on its own pq bus over a line from a slack bus. Design: docs/superpowers/specs/2026-11-28-ibr-blocks-design.md.
+# Sources of numbers: the pv `gamma` (-0.004 per degC) and `noct` (45) are typical crystalline-silicon values and are
+# unverified (no datasheet read); the wind curve (cut-in 3, rated 12, cut-out 25 m/s) is a textbook shape, not a
+# product; the battery's `eta_rt` 0.9 is the block default; the line and generator numbers are chosen, not measured.
+# Note: bess_inv.p_curt is relative to the discharge limit (2 MW), so it reads high while the battery charges.
+# Inputs: env.g (W/m2), env.t_cell (degC), env.v (m/s), bess.cmd (MW, discharge positive), pv.cap (MW cap on the
+# solar inverter, default 6 = its rating so nothing is curtailed), wind.en (1 on, 0 trips the wind inverter).
+# hz and v are not published here; add an output block on <inv>.hz or <inv>.v to read them.
+version: 2
+dt: 0.1
+blocks:
+  # ---- grid: slack b1, farm buses b2 (pv) b3 (wind) b4 (battery), a town load on b3 -------------------------------
+  - {id: b1, type: bus, params: {number: 1, type: slack, base_kv: 13.8}, at: [0, 0]}
+  - {id: b2, type: bus, params: {number: 2, type: pq, base_kv: 13.8}, at: [300, 0]}
+  - {id: b3, type: bus, params: {number: 3, type: pq, base_kv: 13.8}, at: [600, 0]}
+  - {id: b4, type: bus, params: {number: 4, type: pq, base_kv: 13.8}, at: [900, 0]}
+  - {id: l12, type: line, params: {r: 0.01, x: 0.05, rate: 40}, at: [150, 0]}
+  - {id: l23, type: line, params: {r: 0.01, x: 0.05, rate: 40}, at: [450, 0]}
+  - {id: l34, type: line, params: {r: 0.01, x: 0.05, rate: 40}, at: [750, 0]}
+  - {id: grid, type: generator, params: {pg: 4, vg: 1.0, qmax: 20, qmin: -20, pmax: 30, pmin: 0, h_s: 5}, at: [0, 100]}
+  - {id: town, type: load, params: {p_mw: 4, q_mvar: 1}, at: [600, 100]}
+  - {id: sysf, type: system_frequency, params: {base_mva: 100, d: 1.0, f0: 60}, at: [0, 200]}
+  # ---- solar farm -------------------------------------------------------------------------------------------------
+  - {id: pv_farm, type: pv, params: {kwp: 5000}, at: [300, 200]}
+  - {id: pv_inv, type: inverter, params: {mbase: 6}, at: [300, 100]}
+  # ---- wind farm --------------------------------------------------------------------------------------------------
+  - {id: wind_farm, type: wind_turbine, params: {cut_in: 3, rated_speed: 12, p_rated_mw: 3, cut_out: 25}, at: [600, 200]}
+  - {id: wind_inv, type: inverter, params: {mbase: 4}, at: [600, 300]}
+  # ---- battery behind an inverter: the loop of Decided 2 ----------------------------------------------------------
+  - {id: bess, type: battery, params: {e_mwh: 10, p_dis_max_mw: 2, p_chg_max_mw: 2, eta_rt: 0.9, soc_init: 0.5}, at: [900, 200]}
+  - {id: bess_inv, type: inverter, params: {mbase: 2.5}, at: [900, 100]}
+  - {id: neg, type: gain, params: {gain: -1}, at: [1050, 200]}
+  # ---- inputs -----------------------------------------------------------------------------------------------------
+  - {id: i_g, type: input, params: {tag: env.g, kind: analog, default: 1000, min: 0, max: 1400}, at: [150, 200]}
+  - {id: i_tc, type: input, params: {tag: env.t_cell, kind: analog, default: 25}, at: [150, 280]}
+  - {id: i_v, type: input, params: {tag: env.v, kind: analog, default: 12, min: 0}, at: [450, 200]}
+  - {id: i_cmd, type: input, params: {tag: bess.cmd, kind: analog, default: 0}, at: [750, 100]}
+  - {id: i_pv_cap, type: input, params: {tag: pv.cap, kind: analog, default: 6, min: 0, max: 6}, at: [150, 120]}
+  - {id: i_wind_en, type: input, params: {tag: wind.en, kind: binary, default: 1}, at: [450, 300]}
+  # ---- outputs: P, Q, SOC, available power, curtailment, status --------------------------------------------------
+  - {id: o_pv_p, type: output, params: {tag: pv_inv.p}, at: [300, 400]}
+  - {id: o_pv_q, type: output, params: {tag: pv_inv.q}, at: [300, 440]}
+  - {id: o_pv_avail, type: output, params: {tag: pv_inv.p_avail}, at: [300, 480]}
+  - {id: o_pv_curt, type: output, params: {tag: pv_inv.p_curt}, at: [300, 520]}
+  - {id: o_pv_status, type: output, params: {tag: pv_inv.status}, at: [300, 560]}
+  - {id: o_wind_p, type: output, params: {tag: wind_inv.p}, at: [600, 400]}
+  - {id: o_wind_q, type: output, params: {tag: wind_inv.q}, at: [600, 440]}
+  - {id: o_wind_avail, type: output, params: {tag: wind_inv.p_avail}, at: [600, 480]}
+  - {id: o_wind_curt, type: output, params: {tag: wind_inv.p_curt}, at: [600, 520]}
+  - {id: o_wind_status, type: output, params: {tag: wind_inv.status}, at: [600, 560]}
+  - {id: o_bess_p, type: output, params: {tag: bess_inv.p}, at: [900, 400]}
+  - {id: o_bess_q, type: output, params: {tag: bess_inv.q}, at: [900, 440]}
+  - {id: o_bess_soc, type: output, params: {tag: bess.soc}, at: [900, 480]}
+  - {id: o_bess_avail, type: output, params: {tag: bess_inv.p_avail}, at: [900, 520]}
+  - {id: o_bess_curt, type: output, params: {tag: bess_inv.p_curt}, at: [900, 560]}
+  - {id: o_bess_status, type: output, params: {tag: bess_inv.status}, at: [900, 600]}
+wires:
+  - {from: b1.t, to: l12.a}
+  - {from: l12.b, to: b2.t}
+  - {from: b2.t, to: l23.a}
+  - {from: l23.b, to: b3.t}
+  - {from: b3.t, to: l34.a}
+  - {from: l34.b, to: b4.t}
+  - {from: grid.t, to: b1.t}
+  - {from: town.t, to: b3.t}
+  # solar
+  - {from: i_g.out, to: pv_farm.g}
+  - {from: i_tc.out, to: pv_farm.t_cell}
+  - {from: pv_farm.p_dc, to: pv_inv.p_dc}
+  - {from: pv_inv.t, to: b2.t}
+  - {from: i_pv_cap.out, to: pv_inv.p_set}
+  # wind
+  - {from: i_v.out, to: wind_farm.v}
+  - {from: wind_farm.p_dc, to: wind_inv.p_dc}
+  - {from: wind_inv.t, to: b3.t}
+  - {from: i_wind_en.out, to: wind_inv.enable}
+  # battery loop: the battery's limits bound the inverter, the inverter's power moves the battery
+  - {from: i_cmd.out, to: bess_inv.p_set}
+  - {from: bess.p_dis_avail, to: bess_inv.p_hi}
+  - {from: bess.p_chg_avail, to: neg.in}
+  - {from: neg.out, to: bess_inv.p_lo}
+  - {from: bess_inv.p, to: bess.p}
+  - {from: bess_inv.t, to: b4.t}
+  # tags
+  - {from: pv_inv.p, to: o_pv_p.in}
+  - {from: pv_inv.q, to: o_pv_q.in}
+  - {from: pv_inv.p_avail, to: o_pv_avail.in}
+  - {from: pv_inv.p_curt, to: o_pv_curt.in}
+  - {from: pv_inv.status, to: o_pv_status.in}
+  - {from: wind_inv.p, to: o_wind_p.in}
+  - {from: wind_inv.q, to: o_wind_q.in}
+  - {from: wind_inv.p_avail, to: o_wind_avail.in}
+  - {from: wind_inv.p_curt, to: o_wind_curt.in}
+  - {from: wind_inv.status, to: o_wind_status.in}
+  - {from: bess_inv.p, to: o_bess_p.in}
+  - {from: bess_inv.q, to: o_bess_q.in}
+  - {from: bess.soc, to: o_bess_soc.in}
+  - {from: bess_inv.p_avail, to: o_bess_avail.in}
+  - {from: bess_inv.p_curt, to: o_bess_curt.in}
+  - {from: bess_inv.status, to: o_bess_status.in}

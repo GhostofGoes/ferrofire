@@ -1084,6 +1084,72 @@ fn subsystem_regions_do_not_overlap() {
     no_overlap(&d, &at);
 }
 
+#[test]
+fn ibr_blocks_lay_out_in_the_grid_region() {
+    let d = unplaced(diag(
+        &[
+            ("b", "bus"),
+            ("inv", "inverter"),
+            ("pv", "pv"),
+            ("g", "input"),
+            ("k", "gain"),
+            ("tank", "tank"),
+            ("valve", "valve"),
+        ],
+        &[
+            ("b.t", "inv.t"),
+            ("g.out", "pv.g"),
+            ("pv.p_dc", "inv.p_dc"),
+            ("inv.p", "k.in"),
+            ("valve.a", "tank.w"),
+        ],
+    ));
+    for layout in [
+        Layout::Layered,
+        Layout::Flow,
+        Layout::OneLine,
+        Layout::Subsystem,
+    ] {
+        let at = run(&d, layout);
+        assert_eq!(at.len(), d.blocks.len());
+        no_overlap(&d, &at);
+    }
+    let at = run(&d, Layout::Subsystem);
+    let right = |id: &str| at[id][0] + size(&d, d.blocks.iter().find(|b| b.id == id).unwrap())[0];
+    // the grid region (bus, inverter, pv) ends 200 before the plant region (tank, valve), which ends 200 before the controls
+    let grid = ["b", "inv", "pv"]
+        .map(right)
+        .into_iter()
+        .fold(f64::MIN, f64::max);
+    let plant = ["tank", "valve"]
+        .map(|i| at[i][0])
+        .into_iter()
+        .fold(f64::MAX, f64::min);
+    assert_eq!(grid + 200.0, plant, "{at:?}");
+}
+
+#[test]
+fn flow_does_not_hang_an_ibr_block_on_a_fluid_block() {
+    let d = unplaced(diag(
+        &[
+            ("tank", "tank"),
+            ("valve", "valve"),
+            ("inv", "inverter"),
+            ("k", "gain"),
+        ],
+        &[
+            ("valve.a", "tank.w"),
+            ("inv.p", "valve.cmd"),
+            ("k.out", "valve.cmd"),
+        ],
+    ));
+    let at = run(&d, Layout::Flow);
+    let plant = at["tank"][0].max(at["valve"][0]);
+    // a signal block hangs beside its fluid block; the inverter goes with the grid, right of the plant
+    assert!(at["k"][0] <= plant, "{at:?}");
+    assert!(at["inv"][0] > plant, "{at:?}");
+}
+
 fn wire_length(d: &Diagram, at: &HashMap<String, [f64; 2]>) -> f64 {
     let p = |e: &str| at[e.split('.').next().unwrap()];
     (d.wires.iter())

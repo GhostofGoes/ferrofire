@@ -700,3 +700,12 @@ fn concurrent_edits_without_base_rev_all_land() {
     hs.into_iter().for_each(|h| h.join().unwrap());
     assert_eq!(ws.lock().unwrap().get("a").unwrap().1, 61);
 }
+
+#[test]
+fn ibr_plant_opens_in_studio() {
+    let d = dir("ibr-plant");
+    fs::copy("models/ibr-plant.yaml", d.join("ibr-plant.yaml")).unwrap();
+    let ws = Workspace::open(&d).unwrap();
+    let names: Vec<_> = ws.list().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["ibr-plant"]);
+}

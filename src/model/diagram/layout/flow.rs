@@ -49,7 +49,7 @@ fn fluid_edges(d: &Diagram, nodes: &[usize]) -> Vec<(usize, usize)> {
 
 /// Positions for `nodes`: the fluid blocks `layered` with room around each for the signal blocks that hang on it,
 /// those above (they drive) or below (they read) the block (left or right of it for `Tb`), the rest to the right.
-/// The grid (`power`, `frequency` blocks) is never hung on a fluid block: it goes with the rest. One position per
+/// The grid (`power`, `frequency`, `ibr` blocks) is never hung on a fluid block: it goes with the rest. One position per
 /// node, in block order.
 pub fn flow(d: &Diagram, nodes: &[usize], dir: Direction) -> Placed {
     let fe = fluid_edges(d, nodes);
@@ -60,7 +60,7 @@ pub fn flow(d: &Diagram, nodes: &[usize], dir: Direction) -> Placed {
             ends_has(&fluid, *i)
                 || !matches!(
                     find_type(&d.blocks[*i]).map(|t| t.group),
-                    Ok("power" | "frequency")
+                    Ok("power" | "frequency" | "ibr")
                 )
         })
         .collect();
