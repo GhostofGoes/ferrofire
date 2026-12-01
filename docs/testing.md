@@ -12,8 +12,8 @@ code with our own reading of a standard shows consistency, not correctness; the 
 
 | Component | Strategy | Independent oracle | Status |
 |---|---|---|---|
-| Provider engine, waterway model | Unit tests; trace golden; closed-loop transit test | None: the golden was captured from ferrofire's own earlier `physics.rs`. Live: stock bennu RTUs read the values over Modbus | Covered; the physics itself is not validated against a reference |
-| Power flow | Goldens from PYPOWER 5.1.19 (case9, 14, 30, 57, 118, 300; DC; a branch outage); properties; drop-in test against stock pybennu | PYPOWER (stock pybennu's solver) | Covered for AC and DC power flow; PYPOWER itself is the only reference |
+| Provider engine, waterway model | Unit tests; trace golden; closed-loop transit test | None: the golden was captured from ferrofire's own earlier `physics.rs`. Live: stock bennu RTUs read the values over Modbus | Covered; verification only (the code computes its stated equations, plant fidelity is not claimed), see [verification.md](verification.md) |
+| Power flow | Goldens from PYPOWER 5.1.19 (case9, 14, 30, 57, 118, 300; DC; a branch outage); properties; drop-in test against stock pybennu | PYPOWER (stock pybennu's solver) | Covered for AC and DC power flow; PYPOWER, pandapower and MATPOWER's case9 solution agree, see [verification.md](verification.md) |
 | Datagram v1 | Wire-spec test vector; receiver rules; `tc netem` bench; one hour on the live range; Wireshark dissector | Stock bennu RTUs consume it; tshark with `ferrofire_datagram.lua`; the hash vector is checked in Rust and in Python | Covered; no real network loss measured |
 | Request/reply (REP) robustness | Every-request-gets-one-reply tests; fuzz target; fault injection on the bench and range | libzmq client in the interop tests; stock bennu clients on the range | Covered; fuzz is a smoke run |
 | Tools (`probe`, `doctor`, `top`, `log`, `explain`) | insta snapshot tests of text and `--json`; integration tests against a real `run`; live captures | The live range (stock RTUs, OVS) | Covered; snapshots pin format, not correctness |

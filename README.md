@@ -107,7 +107,7 @@ flowchart LR
 | Area | What you get |
 |---|---|
 | Process models | `states` integrated with RK4 (`ode:`) or a rate-limited approach (`toward:`); `min`/`max` clamps |
-| Moving things | `bodies`: 1-D movers with gate `barriers` and end `bounce` (the waterway boat); the `water` blocks (tank, valve, gates, weir, turbine, vessel) on a fluid port kind, as in `models/lock-and-dam.yaml` |
+| Moving things | `bodies`: 1-D movers with gate `barriers` and end `bounce` (the waterway boat); the `water` blocks (tank, valve, gates, weir, turbine, vessel) on a fluid port kind, as in `models/lock-and-dam.yaml`. Water defaults changed on 2026-11-28 to cited coefficients (`docs/water-coefficients.md`); existing water models publish different spillway and weir flows |
 | Expressions | `+ - * / % ^`, comparisons (1/0), `&& \|\|`, `c ? a : b`, `if()`, `min max abs sqrt exp ln pow clamp sign step floor` |
 | Power | AC Newton-Raphson and DC power flow, ported from PYPOWER 5.1.19 |
 | Power cases | PYPOWER `.py` (literal subset), MATPOWER `.m`, or `inline:` in the model |

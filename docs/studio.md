@@ -192,20 +192,30 @@ Ports added with islands (all read-only outputs):
 
 A breaker's ports are those of the branch it names.
 
-An island is a set of buses joined by closed branches. Every island with an in-service generator stays energized and
-is solved on its own; an island with none reads 0 V. When a grid splits, island 1 is the most loaded one (sum of bus
-load, ties by the in-service `pmax` sum, then the lowest bus row); while it stays split and that island keeps a unit it
-stays island 1 even if load moves to the other, so the system frequency never jumps between islands. An unsplit grid is
-island 1 and publishes what it always did. A unit that is out of service follows the speed and angle of the island its
-bus is in, so it rejoins without a step. The
-reference bus of an island is its slack if that has an in-service unit, else the bus of its largest unit. Each unit
-carries a speed and a phase angle state; units in one island share a speed, and the published bus angles of an island
-other than 1 move by that island's angle minus island 1's; that offset is accumulated phase, not wrapped, so while
-split those `bus-N.angle` values keep growing (about 360 degrees per Hz of slip per second) and only `sync_angle` is
-wrapped to (-180, 180]. When two islands join, the units' speeds and angles are
-pulled together with time constant `max(0.1, 2 * dt)` seconds, so the merged frequency settles to the inertia-weighted
-mean instead of jumping: after 5 time constants about 0.7 % of the gap is left, after 11 it is below 1e-6 pu for a
-gap of 0.0166 pu (1 Hz). The `system_frequency` block's own outputs and AGC report island 1; each governor follows the island of the unit it drives. Not modelled: swing between machines
+The island rules (tested against a brute-force reimplementation and PYPOWER per island in `tests/verify_islands.rs`):
+
+1. An island is a set of in-service buses joined by closed (in-service) branches; type-4 buses are out of the network.
+2. An island holds a unit when it has an in-service generator on a reference or PV bus. Every island with a unit stays
+   energized and is solved on its own; the rest are dead.
+3. Dead-bus convention: a bus in a dead island, or out of the network, reads `VM = VA = 0`; every branch with a dead end,
+   or open, reads zero flow; a generator on a dead bus reads zero `PG` and `QG`.
+4. Island 1 is the reference island. When a grid splits it is the most loaded island (sum of bus load, summed in bus
+   order), ties by the in-service `pmax` sum, then the lowest bus row. While it stays split and that island keeps a unit it
+   stays island 1 even if load moves to the other, so the system frequency never jumps between islands. The other
+   energized islands are numbered 2 and up by their lowest bus row. An unsplit grid is island 1 and publishes what it
+   always did.
+5. The reference bus of an island is its slack if that has an in-service unit, else the bus of its largest in-service unit
+   (by `pmax`, ties the lowest bus, then the lowest generator row). Its angle is the one in the case data.
+6. Each unit carries a speed and a phase angle state; units in one island share a speed. A unit that is out of service
+   follows the speed and angle of the island its bus is in, so it rejoins without a step.
+7. Per-island angle offset: the published bus angles of an island other than 1 move by that island's angle minus island 1's.
+   That offset is accumulated phase, not wrapped, so while split those `bus-N.angle` values keep growing (about 360
+   degrees per Hz of slip per second) and only `sync_angle` is wrapped to (-180, 180].
+8. When two islands join, the units' speeds and angles are pulled together with time constant `max(0.1, 2 * dt)` seconds,
+   so the merged frequency settles to the inertia-weighted mean instead of jumping: after 5 time constants about 0.7 % of
+   the gap is left, after 11 it is below 1e-6 pu for a gap of 0.0166 pu (1 Hz).
+
+The `system_frequency` block's own outputs and AGC report island 1; each governor follows the island of the unit it drives. Not modelled: swing between machines
 inside one island, and the shock of closing out of phase (`close_angle` only records it). Design:
 `docs/superpowers/specs/2026-11-27-islands-design.md`.
 
@@ -213,6 +223,12 @@ Writes to a generator's `mw`: the slack unit's `mw` (the first unit on a slack b
 read-only in every model, and a write is refused with "slack generator, its output is the power-flow balance". The
 refusal is fixed at load and never depends on run time: a unit that is only an island's reference while split keeps a
 writable `mw`, a write to it is acknowledged, and the solver then overrides it with the island's balance. A wired `p_set` refuses the write as before.
+
+The machine equations are RK4 (measured order 3.86 on a damped oscillator, `tests/verify_dynamics.rs`), but the network is
+solved once per step and the `toward` states (rate limits) are held at their start-of-step value inside the RK stages, so
+the coupling to the power flow is first order in `dt`. Measured on `models/ieee9.yaml` with unit 3 tripped at 1 s and
+run to 20 s against a run at dt 0.003125: the largest frequency error on a 0.1 s grid is 3.93e-4 Hz at dt 0.1, 1.90e-4
+at 0.05, 8.85e-5 at 0.025 and 3.79e-5 at 0.0125 (fitted order 1.12); the nadir (59.439 Hz) is off by 3.81e-4 Hz at dt 0.1 (the test pins both below 4.33e-4 Hz). First order is the measured end-to-end order of the whole run, which also includes the zero-order-hold and the time-constant blocks; the rate-limit part is isolated by the separate `toward` test.
 
 ## Water blocks
 
@@ -231,8 +247,8 @@ link never draws from a dry tank (`level > 0` on its source end), so a tank stop
 | `tank` | fluid `w`; in `inflow` (optional); out `level`, `head`, `full` | `area`, `depth`, `init` (required), `elev` (0) | `level' = (inflow + flows in - flows out) / area`, kept in `[0, depth]`; `full = level >= depth - 0.01` |
 | `reservoir` | fluid `w`; in `head` (optional); out `head` | `head` (required unless the input is wired) | fixed head, never changed by flows |
 | `valve` | fluid `a`, `b`; in `cmd` (0-1), `powered` (optional); out `position`, `flow` | `cv` (required), `stroke_s` (60), `init` (0) | `position` follows `clamp(cmd, 0, 1)` at `1/stroke_s` while powered; `flow = cv * position * sq(dh)` |
-| `spillway_gate` | fluid `a`, `b`; in `cmd` (0-1), `powered`; out `opening`, `flow` | `width`, `max_open`, `crest` (required), `cd` (0.6), `stroke_s` (300), `init` (0, metres) | `opening` follows `cmd * max_open` at `max_open/stroke_s`; `flow = cd * width * opening * sqrt(2g) * sqp(ha - crest)` |
-| `weir` | fluid `a`, `b`; out `flow`, `overtopping` | `length`, `crest` (required), `cw` (1.7) | `flow = cw * length * (ha - crest) * sqp(ha - crest)`; `overtopping = flow > 0` |
+| `spillway_gate` | fluid `a`, `b`; in `cmd` (0-1), `powered`; out `opening`, `flow` | `width`, `max_open`, `crest` (required), `cd` (0.61), `stroke_s` (300), `init` (0, metres) | `opening` follows `cmd * max_open` at `max_open/stroke_s`; `flow = cd * width * opening * sqrt(2g) * sqp(ha - crest - opening / 2)` (head to the centre of the opening, so zero until `ha > crest + opening / 2`; see [water-coefficients](water-coefficients.md)) |
+| `weir` | fluid `a`, `b`; out `flow`, `overtopping` | `length`, `crest` (required), `cw` (1.6197 = 0.95 * (2/3) * sqrt(2g/3)) | `flow = cw * length * (ha - crest) * sqp(ha - crest)` ([sources](water-coefficients.md)); `overtopping = flow > 0` |
 | `turbine` | fluid `a`, `b`; in `gate` (0-1); out `flow`, `p_mw`, `head` | `q_max`, `h_rated` (required), `eta` (0.9) | `flow = q_max * clamp(gate, 0, 1) * sqp(dh) / sqrt(h_rated)`; `head = max(dh, 0)`; `p_mw = 1000 * 9.81 * flow * head * eta / 1e6` |
 | `miter_gate` | fluid `a`, `b`; in `cmd` (binary: open), `powered`; out `position`, `open`, `closed`, `blocked`, `flow` | `cv_open` (required), `stroke_s` (90), `max_head` (0.3), `init` (0) | `position` follows `cmd` at `1/stroke_s`, but a closed gate does not start to open while `|dh| > max_head`; `flow = cv_open * position^2 * sq(dh)`; `open = position >= 0.99`, `closed = position <= 0.01`, `blocked = cmd && closed && |dh| > max_head`. Closing is always allowed. |
 | `vessel` | in `open1..openN`, `go` (optional, default true); out `x`, `dir` | `n`, `at` (N positions in `[0, length]`), `length`, `speed` (required), `x0` (0), `dir0` (1) | a 1-D `body`: runs at `speed` while `go`, is held at each `at[i]` until `openI` is set, bounces at 0 and `length` |
@@ -304,6 +320,19 @@ before the process exits; a SIGKILL or a crash cannot, and a device without a wa
 connection only may refuse the check or drop the run, so check before arming.
 
 **Example.** `models/hil-loopback.yaml` wires DAC0 to A2 and D6 to D2 on an `arduino_modbus` block (jumper the pins on the board). On the UNO Q, `arduino_modbus` `a0` and `a1` always read 0: those pins are the DAC outputs and are not sampled.
+
+## Expressions
+
+Model expressions (outputs, `ode`, `drive`, block formulas) are evaluated in `f64` with Rust's rules, and none of them
+raises an error at run time. The corners, each pinned by `tests/verify_engine.rs`:
+
+- `max(NaN, 1)` and `min(NaN, 1)` are `1`: a NaN argument loses to a number.
+- `clamp(x, lo, hi)` is `min(max(x, lo), hi)`: `clamp(NaN, 0, 1)` is `0`, and with `lo > hi` the upper bound wins, so `clamp(1, 2, 0)` is `0`.
+- `%` takes the sign of the left operand: `-7 % 3` is `-1`, `7 % -3` is `1`; `5 % 0` is NaN.
+- `^` and `pow` of a negative base with a fractional exponent are NaN: `(-8)^(1/3)` is NaN, as are `sqrt(-1)` and `ln(-1)`; `ln(0)` is `-inf`.
+- Overflow and division by zero give infinities, not errors: `exp(1000)` is `inf`, `1 / 0` is `inf`, `0 / 0` is NaN.
+- NaN `==` anything is `0` and `!=` is `1`; `sign(NaN)` and `step(NaN)` are `0`; `!NaN` is `0`; `NaN ? a : b` is `a` (any value other than `0` is true).
+- A NaN or infinity in a published output goes to the wire as Rust prints it (see `datagram-v1.md`).
 
 ## MCP
 

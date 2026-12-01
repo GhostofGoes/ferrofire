@@ -1,0 +1,16 @@
+{
+  "source": "Kundur 1994, Power System Stability and Control, Example 12.6; printed values as tabulated at https://colib.net/testCases/kundur_two_area_system/ (Table 9, Table 10 and the 400 MW transfer; page downloaded 2026-11-29)",
+  "bus": [1, 2, 3, 4],
+  "VM": [1.03, 1.01, 1.03, 1.01],
+  "VM_digits": 2,
+  "VA": [20.2, 10.5, -6.8, -17.0],
+  "VA_digits": 1,
+  "gen_bus": [1, 2, 3, 4],
+  "PG": [700, 700, 719, 700],
+  "PG_digits": 0,
+  "QG": [185, 235, 176, 202],
+  "QG_digits": 0,
+  "transfer_MW": 400,
+  "transfer_digits": 0,
+  "dynawo_run": {"note": "Dynawo values printed beside the book's on the same page; asserted at half the last printed decimal (0.5e-3)", "VM": [1.030, 1.010, 1.030, 1.010, 1.006, 0.978, 0.961, 0.949, 0.971, 0.983, 1.008], "VA": [20.200, 10.433, -6.885, -17.074, 13.737, 3.651, -4.759, -18.633, -32.234, -23.819, -13.511], "PG": [700.105, 700.000, 719.000, 700.000], "QG": [185.067, 234.676, 175.986, 202.071], "transfer_MW": 400.431}
+}

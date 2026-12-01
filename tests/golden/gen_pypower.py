@@ -34,6 +34,8 @@ for name in ["case9", "case14", "case30", "case57", "case118", "case300"]:
     mod = importlib.import_module("pypower." + name)
     shutil.copy(inspect.getfile(mod), os.path.join(out, name + ".py"))
     dump(name, getattr(mod, name)())
+    # tightest stop, the reference the pandapower comparison and the solver-agreement gates use
+    dump(name + ".tight", getattr(mod, name)(), ppoption(VERBOSE=0, OUT_ALL=0, PF_TOL=1e-12, PF_MAX_IT=30), extra={"tool": "PYPOWER 5.1.19"})
 
 # branch 4-5 out of service (spec 6.2); the Rust side writes branch-1_4-5.active=false
 from pypower.case9 import case9
@@ -83,4 +85,85 @@ for name, (cname, lim) in QLIM.items():
         if mx is not None: ppc["gen"][row, QMAX] = mx
         if mn is not None: ppc["gen"][row, QMIN] = mn
     dump(name, ppc, qopt, qrun, {"case": cname, "QMAX": ppc["gen"][:, QMAX].tolist(), "QMIN": ppc["gen"][:, QMIN].tolist()})
+
+# Phase shifters and off-nominal ratios (no stock golden has a nonzero shift). The patch [[branch_row, RATIO, SHIFT_deg], ...] goes into
+# the JSON so the Rust side and gen_pandapower.py apply the very same one to the same base case. Rows are chosen by (from, to).
+# 8-2, not 9-4: 9-4 has line charging (b 0.176) and a pandapower transformer cannot carry positive b; 8-2 has b = 0
+RATIO, SHIFT = 8, 9
+SHIFTERS = {  # name -> (case, {(from, to): (ratio, shift deg)}, dc)
+    "case9_shift": ("case9", {(3, 6): (1.0, 5.0), (8, 2): (0.98, -7.0)}, False),
+    "case9_shift_dc": ("case9", {(3, 6): (1.0, 5.0), (8, 2): (0.98, -7.0)}, True),
+    "case14_shift": ("case14", {(4, 7): (0.978, 3.0)}, False),  # the stock 4-7 transformer ratio, plus a 3 degree shift
+}
+for name, (cname, shifts, dc) in SHIFTERS.items():
+    ppc = getattr(importlib.import_module("pypower." + cname), cname)()
+    ppc["branch"] = ppc["branch"].astype(float)
+    patch = []
+    for (f, t), (ratio, shift) in shifts.items():
+        row = [i for i, b in enumerate(ppc["branch"]) if (int(b[0]), int(b[1])) == (f, t)][0]
+        ppc["branch"][row, RATIO], ppc["branch"][row, SHIFT] = ratio, shift
+        patch.append([row, ratio, shift])
+    dump(name + ".tight", ppc, ppoption(VERBOSE=0, OUT_ALL=0, PF_TOL=1e-12, PF_MAX_IT=30, PF_DC=int(dc)),
+         extra={"tool": "PYPOWER 5.1.19", "case": cname, "patch": patch, "dc": dc})
+# Island splits (Task 11): the island rules of docs/studio.md written a third time, in Python. Each split opens some branch rows of a case;
+# every energized island (it holds a unit: an in-service gen on a REF or PV bus) becomes its own PYPOWER case, solved alone with the
+# reference bus the rule picks. Islands are listed in rank order (island 1 first); `gen` and `branch` are the original rows each island
+# holds, so the Rust test maps its columns back. Dead islands (no unit) are listed by `dead`.
+SPLITS = {  # name -> (case, [branch rows to open], load scale)
+    "case14_split_0": ("case14", [8, 9, 10, 14], 0.7),          # two energized islands of 7 buses (PYPOWER does not converge on the second at scale 0.8 or more)
+    "case14_split_1": ("case14", [2, 7, 8, 9, 14], 0.8),        # three energized islands
+    "case14_split_2": ("case14", [8, 9, 10, 15, 19], 1.1),      # two energized islands and a dead one
+    "case30_split_0": ("case30", [14, 18, 24, 30, 31], 1.0),
+    "case30_split_1": ("case30", [25, 28, 32, 39, 40], 1.2),
+    "case30_split_2": ("case30", [14, 26, 27, 30, 33], 0.9),    # two energized islands and two dead ones
+}
+def components(n, edges):
+    adj = [[] for _ in range(n)]
+    for f, t in edges:
+        adj[f].append(t); adj[t].append(f)
+    seen, out = [False] * n, []
+    for s in range(n):
+        if seen[s]: continue
+        comp, stack, seen[s] = [], [s], True
+        while stack:
+            x = stack.pop(); comp.append(x)
+            for y in adj[x]:
+                if not seen[y]: seen[y] = True; stack.append(y)
+        out.append(sorted(comp))
+    return out
+PMAX = 8
+for name, (cname, opened, scale) in SPLITS.items():
+    ppc = getattr(importlib.import_module("pypower." + cname), cname)()
+    for k in ("bus", "gen", "branch"):
+        ppc[k] = ppc[k].astype(float)
+    ppc["bus"][:, 2:4] *= scale
+    row = {int(b[0]): i for i, b in enumerate(ppc["bus"])}
+    live = [i for i, b in enumerate(ppc["bus"]) if b[1] != 4]
+    pos = {r: k for k, r in enumerate(live)}
+    brs = [i for i, b in enumerate(ppc["branch"]) if b[BR_STATUS] > 0 and i not in opened]
+    comps = [[live[k] for k in c] for c in components(len(live), [(pos[row[int(ppc["branch"][i][0])]], pos[row[int(ppc["branch"][i][1])]]) for i in brs])]
+    gens = sorted((i for i, g in enumerate(ppc["gen"]) if g[7] > 0), key=lambda i: row[int(ppc["gen"][i][0])])  # by bus row, then gen row
+    def units(c): return [i for i in gens if row[int(ppc["gen"][i][0])] in c and ppc["bus"][row[int(ppc["gen"][i][0])]][1] in (2, 3)]
+    def key(c): return (sum(ppc["bus"][r][2] for r in c), sum(ppc["gen"][i][PMAX] for i in gens if row[int(ppc["gen"][i][0])] in c), -c[0])
+    energized = [c for c in comps if units(c)]
+    first = max(energized, key=key)
+    ordered = [first] + [c for c in energized if c is not first]
+    islands = []
+    for c in ordered:
+        u = units(c)
+        slack = [i for i in u if ppc["bus"][row[int(ppc["gen"][i][0])]][1] == 3]
+        refgen = slack[0] if slack else max(u, key=lambda i: (ppc["gen"][i][PMAX], -u.index(i)))
+        refbus = int(ppc["gen"][refgen][0])
+        gi = [i for i in gens if row[int(ppc["gen"][i][0])] in c]
+        bi = [i for i in brs if row[int(ppc["branch"][i][0])] in c]
+        sub = {"version": "2", "baseMVA": ppc["baseMVA"], "bus": ppc["bus"][c].copy(), "gen": ppc["gen"][gi].copy(), "branch": ppc["branch"][bi].copy()}
+        for r, b in zip(c, sub["bus"]):
+            b[1] = 3 if int(b[0]) == refbus else (2 if any(int(ppc["gen"][i][0]) == int(b[0]) for i in u) else 1)
+        r, ok = runpf(sub, ppoption(VERBOSE=0, OUT_ALL=0, PF_TOL=1e-12, PF_MAX_IT=30))
+        islands.append({"buses": [int(ppc["bus"][r_][0]) for r_ in c], "ref": refbus, "gen": gi, "branch": bi, "success": int(ok),
+            "VM": r["bus"][:, VM].tolist(), "VA": r["bus"][:, VA].tolist(), "PG": r["gen"][:, PG].tolist(), "QG": r["gen"][:, QG].tolist(),
+            "PF": r["branch"][:, PF].tolist(), "QF": r["branch"][:, QF].tolist(), "PT": r["branch"][:, PT].tolist(), "QT": r["branch"][:, QT].tolist()})
+    json.dump({"tool": "PYPOWER 5.1.19", "case": cname, "open": opened, "scale": scale, "islands": islands,
+               "dead": [[int(ppc["bus"][r_][0]) for r_ in c] for c in comps if not units(c)]}, open(os.path.join(out, name + ".json"), "w"))
+    print(name, [(len(i["buses"]), i["ref"], i["success"]) for i in islands], "dead", [len(c) for c in comps if not units(c)])
 print("golden written to", out)

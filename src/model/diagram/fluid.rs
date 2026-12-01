@@ -13,6 +13,15 @@ const H_LIN: f64 = 0.01;
 /// Gravity (m/s²) and water density (kg/m³).
 const G: f64 = 9.81;
 const RHO: f64 = 1000.0;
+/// Broad-crested weir discharge coefficient, Bos (1985) `0.93 + 0.10 H1/L` at `H1/L = 0.2`; see docs/water-coefficients.md.
+const CD_BROAD: f64 = 0.95;
+/// Spillway gate discharge coefficient, full contraction, USBR Water Measurement Manual ch. 9.
+const CD_GATE: f64 = 0.61;
+
+/// Default weir `cw`, USBR WMM eq. 2-39: `Cd * (2/3) * sqrt(2g/3)`.
+fn cw_default() -> f64 {
+    CD_BROAD * (2.0 / 3.0) * (2.0 * G / 3.0).sqrt()
+}
 
 pub(super) fn is_fluid(ty: &str) -> bool {
     matches!(
@@ -253,7 +262,7 @@ fn weir_slope(b: &Block, up: &Block) -> f64 {
     let over = num(up, "elev").unwrap_or(0.0) + n(up, "depth") - n(b, "crest");
     // the root's slope, or the linear segment's 2 * sqrt(H_LIN) at `H_LIN` where it is steeper
     let s = (1.5 * over.max(H_LIN).sqrt()).max(2.0 * H_LIN.sqrt());
-    num(b, "cw").unwrap_or(1.7) * n(b, "length") * s
+    num(b, "cw").unwrap_or_else(cw_default) * n(b, "length") * s
 }
 
 /// The bound on `d flow / d head` of link `b`, from the linear segment each flow has below `H_LIN`.
@@ -265,7 +274,7 @@ fn slope(b: &Block, hyd: &Hyd) -> f64 {
         "miter_gate" => n("cv_open") / lin,
         "turbine" => n("q_max") / (n("h_rated") * H_LIN).sqrt(),
         "spillway_gate" => {
-            let cd = num(b, "cd").unwrap_or(0.6);
+            let cd = num(b, "cd").unwrap_or(CD_GATE);
             cd * n("width") * n("max_open") * (2.0 * G).sqrt() / lin
         }
         _ => weir_slope(b, hyd.at(b, "a")),
@@ -381,9 +390,9 @@ fn spillway(hyd: &Hyd, drv: &Drivers, s: &Block, doc: &mut Doc) {
     signal::follow(doc, &x, init, format!("clamp({cmd}, 0, 1) * {max}"), rate);
     let flow = format!(
         "{} * {} * {x} * sqrt(2 * {G:?}) * {} * {}",
-        opt(s, "cd", 0.6),
+        opt(s, "cd", CD_GATE),
         num_text(s, "width"),
-        sqp(&over(hyd, s)),
+        sqp(&format!("({} - {x} / 2)", over(hyd, s))),
         hyd.down_ok(s)
     );
     out(doc, s, "flow", flow);
@@ -393,7 +402,7 @@ fn weir(hyd: &Hyd, w: &Block, doc: &mut Doc) {
     let over = over(hyd, w);
     let flow = format!(
         "{} * {} * max({over}, 0) * {} * {}",
-        opt(w, "cw", 1.7),
+        opt(w, "cw", cw_default()),
         num_text(w, "length"),
         sqp(&over),
         hyd.down_ok(w)

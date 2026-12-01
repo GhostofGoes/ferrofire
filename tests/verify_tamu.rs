@@ -1,0 +1,132 @@
+//! TAMU ACTIVSg200 against the PowerWorld solved state stored in its MATPOWER file (manual: `make tamu`; the data is never
+//! committed). Birchfield et al., IEEE Trans. Power Syst. 32(4), 2017, doi 10.1109/TPWRS.2016.2616385. Verification only: the
+//! stored state is a PowerWorld Simulator solve (file header: "Created from ACTIV_SG_200.pwb, saved by PowerWorld Simulator,
+//! version 20 Beta"), used as an independent reference with stated differences.
+use ferrofire::power::case::*;
+use ferrofire::power::pf;
+
+fn load() -> Case {
+    let p = std::env::var("TAMU_CASE").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/target/tamu/case_ACTIVSg200.m").into()
+    });
+    load_file(std::path::Path::new(&p))
+        .unwrap_or_else(|e| panic!("{p}: {e} (run bench/tamu/fetch.sh)"))
+}
+
+/// Worst |a - b| over a column and the row it sits at.
+fn worst(a: &[f64], b: &[f64]) -> (f64, usize) {
+    let mut w = (0.0, 0);
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if (x - y).abs() > w.0 {
+            w = ((x - y).abs(), i);
+        }
+    }
+    w
+}
+
+/// Worst differences of a solved case from the stored state: VM, VA (degrees), PG, QG (gens), as (value, row).
+fn gaps(s: &Case, stored: &Case) -> [(f64, usize); 4] {
+    let b = |c: &Case, k| c.bus.iter().map(|r| r[k]).collect::<Vec<_>>();
+    let g = |c: &Case, k| c.gen.iter().map(|r| r[k]).collect::<Vec<_>>();
+    [
+        worst(&b(s, VM), &b(stored, VM)),
+        worst(&b(s, VA), &b(stored, VA)),
+        worst(&g(s, PG), &g(stored, PG)),
+        worst(&g(s, QG), &g(stored, QG)),
+    ]
+}
+
+/// Flat start: the stored Vm/Va/Qg are the answer, so the solver must not see them. Taps, switched-shunt Bs and limits stay as stored.
+fn flat(stored: &Case) -> Case {
+    let mut c = stored.clone();
+    c.bus.iter_mut().for_each(|b| (b[VM], b[VA]) = (1.0, 0.0));
+    c.gen.iter_mut().for_each(|g| g[QG] = 0.0);
+    c
+}
+
+fn solve(c: &Case, q_lims: bool) -> Case {
+    let o = pf::Opts {
+        tol: 1e-10,
+        max_it: 30,
+        enforce_q_lims: q_lims,
+        ..Default::default()
+    };
+    let s = pf::runpf(c, &o).unwrap();
+    assert!(s.success, "no convergence (enforce_q_lims {q_lims})");
+    s.case
+}
+
+/// Pd, Qd and Pg moved by up to +-0.005 (half the file's 0.01 MW step; the file prints loads and gen outputs to two decimals), single fixed seed (one draw, not a spread).
+fn rounded_noise(c: &Case) -> Case {
+    let mut c = c.clone();
+    let mut x = 12345u64;
+    let mut u = || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((x >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.01
+    };
+    c.bus
+        .iter_mut()
+        .for_each(|b| (b[PD], b[QD]) = (b[PD] + u(), b[QD] + u()));
+    c.gen.iter_mut().for_each(|g| g[PG] += u());
+    c
+}
+
+const COLS: [&str; 4] = ["VM (pu)", "VA (deg)", "PG (MW)", "QG (MVAr)"];
+/// Gates, with Q limits enforced (what PowerWorld ran). Measured 2026-11-29: VM 1.4e-5, VA 9.3e-4, PG 2.9e-2, QG 6.2e-3, so about
+/// 10x each. The same gap is what 0.005 MW of input rounding alone moves the solution (printed beside it); the file prints Vm
+/// to 1e-7 and Va to 1e-6 deg, so the match is to 4 to 5 digits short of the print precision, consistent with the two-decimal inputs (one draw moves the solve by more than the gap: consistent, not proven).
+const GATES: [f64; 4] = [1.4e-4, 1e-2, 0.3, 0.07];
+
+#[test]
+#[ignore = "manual: make tamu"]
+fn activsg200_matches_its_stored_powerworld_state() {
+    let stored = load();
+    let f = flat(&stored);
+    let on = solve(&f, true);
+    let off = solve(&f, false);
+    let noise = solve(&flat(&rounded_noise(&stored)), true);
+    let (g_on, g_off, g_noise) = (gaps(&on, &stored), gaps(&off, &stored), gaps(&noise, &on));
+    let mut md = String::from("| column | Q limits on: worst gap | gate | row | Q limits off: worst gap | 0.005 MW input noise moves the solve by |\n|---|---|---|---|---|---|\n");
+    for i in 0..4 {
+        md += &format!(
+            "| {} | {:.3e} | {:.1e} | {} | {:.3e} | {:.3e} |\n",
+            COLS[i], g_on[i].0, GATES[i], g_on[i].1, g_off[i].0, g_noise[i].0
+        );
+    }
+    println!("{md}");
+    std::fs::write(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/target/tamu/report.md"),
+        &md,
+    )
+    .unwrap();
+    // The Q-limit experiment must not go vacuous: VM and QG (the Q-sensitive columns) are worse with the limits off.
+    for i in [0, 3] {
+        assert!(
+            g_off[i].0 > g_on[i].0,
+            "{}: limits off {:.3e} not above limits on {:.3e}",
+            COLS[i],
+            g_off[i].0,
+            g_on[i].0
+        );
+    }
+    for i in 0..4 {
+        assert!(
+            g_on[i].0 < GATES[i],
+            "{}: {:.3e} >= {:.1e} at row {}",
+            COLS[i],
+            g_on[i].0,
+            GATES[i],
+            g_on[i].1
+        );
+    }
+}
+
+#[test]
+fn parse_m_skips_the_fields_activsg_files_carry() {
+    let src = "function mpc = c\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n\t1\t3\t0\t0\t0\t0\t1\t1.0\t0\t115\t1\t1.1\t0.9\t6.87\t0\t0\t0;\n];\nmpc.gen = [\n\t1\t10\t0\t5\t-5\t1\t100\t1\t20\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0;\n];\nmpc.branch = [\n];\nmpc.gencost = [\n\t2\t0\t0\t3\t0.1\t20\t0;\n];\nmpc.gentype = {\n\t'ST';\n};\nmpc.bus_name = {\n\t'ALPHA 1';\n};\n";
+    let c = parse_m(src).unwrap();
+    assert_eq!((c.bus.len(), c.gen.len(), c.branch.len()), (1, 1, 0));
+    assert_eq!(c.gen[0][PG], 10.0);
+}

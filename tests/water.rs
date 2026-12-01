@@ -253,7 +253,7 @@ fn spillway_flow_matches_orifice() {
     );
     run(&mut m, 2000);
     assert!(close(peek(&m, "s.opening"), 1.0));
-    let want = 0.6 * 10.0 * 1.0 * (2.0_f64 * 9.81).sqrt() * 10.0_f64.sqrt();
+    let want = 0.6 * 10.0 * 1.0 * (2.0_f64 * 9.81).sqrt() * 9.5_f64.sqrt();
     assert!(close(peek(&m, "s.flow"), want), "{}", peek(&m, "s.flow"));
 }
 
@@ -498,10 +498,10 @@ fn each_link_bounds_its_tank_step() {
         ("type: turbine, params: {q_max: 150, h_rated: 100}", 16),
         (
             "type: spillway_gate, params: {width: 10, max_open: 2, crest: 0}",
-            54,
+            55,
         ),
-        ("type: weir, params: {length: 20, crest: 5}", 14),
-        ("type: weir, params: {length: 2000, crest: 50}", 69),
+        ("type: weir, params: {length: 20, crest: 5}", 13),
+        ("type: weir, params: {length: 2000, crest: 50}", 65),
     ] {
         let e = guard(link);
         assert!(
