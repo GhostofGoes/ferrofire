@@ -17,7 +17,7 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
-# The Linux gates run as three parallel jobs (each builds the ff-rust image). Tests run once, under coverage, in the coverage job;
+# The Linux gates run as three parallel jobs (each loads the ff-rust image from a cache that the static job saves on main). Tests run once, under coverage, in the coverage job;
 # `make test` and `make check` stay for local use. TARGET_VOLUME=0 puts target-linux on the host so actions/cache can tar it.
 # Caches are restored on every run and saved from main only (PR-written caches would churn the repository's quota). They hold
 # dependency builds only: the workspace's own artefacts are deleted before the save, so the ferrofire crate rebuilds every run.
@@ -29,6 +29,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The ff-rust image (about 2.8 GB, about 1 GB compressed) comes from a cache keyed on docker/ and the month, so the
+      # jobs stop re-downloading the Dockerfile's tools from GitHub on every run and its unpinned tools refresh monthly.
+      - name: ff-rust image cache key
+        id: img
+        run: echo "key=ff-rust-${{ runner.arch }}-${{ hashFiles('docker/**') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore the ff-rust image
+        id: imgcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ff-rust.tar.zst
+          key: ${{ steps.img.outputs.key }}
+      - name: Load or build the ff-rust image
+        run: tools/ci-image.sh "$RUNNER_TEMP/ff-rust.tar.zst" save
+      - name: Save the ff-rust image
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.imgcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ff-rust.tar.zst
+          key: ${{ steps.img.outputs.key }}
       - name: Restore the dependency build cache
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -60,6 +80,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The ff-rust image (about 2.8 GB, about 1 GB compressed) comes from a cache keyed on docker/ and the month, so the
+      # jobs stop re-downloading the Dockerfile's tools from GitHub on every run and its unpinned tools refresh monthly.
+      - name: ff-rust image cache key
+        id: img
+        run: echo "key=ff-rust-${{ runner.arch }}-${{ hashFiles('docker/**') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore the ff-rust image
+        id: imgcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ff-rust.tar.zst
+          key: ${{ steps.img.outputs.key }}
+      - name: Load or build the ff-rust image
+        run: tools/ci-image.sh "$RUNNER_TEMP/ff-rust.tar.zst"
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Restore the dependency build cache
         id: cache
@@ -98,6 +131,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The ff-rust image (about 2.8 GB, about 1 GB compressed) comes from a cache keyed on docker/ and the month, so the
+      # jobs stop re-downloading the Dockerfile's tools from GitHub on every run and its unpinned tools refresh monthly.
+      - name: ff-rust image cache key
+        id: img
+        run: echo "key=ff-rust-${{ runner.arch }}-${{ hashFiles('docker/**') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore the ff-rust image
+        id: imgcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ff-rust.tar.zst
+          key: ${{ steps.img.outputs.key }}
+      - name: Load or build the ff-rust image
+        run: tools/ci-image.sh "$RUNNER_TEMP/ff-rust.tar.zst"
       - name: Restore the dependency build cache
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
