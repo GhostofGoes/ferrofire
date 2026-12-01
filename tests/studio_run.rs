@@ -57,7 +57,8 @@ fn run_steps_in_real_time() {
     let evs = drain(&mut rx);
     assert!(evs.len() >= 8, "{} events", evs.len());
     let last = r.status("a").unwrap();
-    assert!((0.8..=1.2).contains(&last.t), "t = {}", last.t);
+    // 1e-9 absorbs float accumulation only (12 steps of 0.1 sum to 1.2000000000000002); the 0.8..1.2 s window is unchanged.
+    assert!((0.8..=1.2 + 1e-9).contains(&last.t), "t = {}", last.t);
     assert_eq!((last.name.as_str(), last.rev), ("a", 7));
     assert_eq!(last.stopped, None);
     assert_eq!(last.values["o"], 1.0);
