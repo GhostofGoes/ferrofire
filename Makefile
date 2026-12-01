@@ -34,7 +34,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake tamu
+.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
 help:    # list targets
 	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -194,13 +194,19 @@ web:   # build the studio editor (Node on the host, not in the container) -> stu
 	cd studio/web && npm ci && npm run build
 web-check:   # editor gates: tsc --noEmit (strict), vitest, licence check
 	cd studio/web && npm ci && npm run check
-web-e2e: web   # browser proof: release studio in a container on 127.0.0.1:17654, Playwright on the host in Chrome
+e2e-up: web   # start the release studio for browser tests: container ff-e2e on 127.0.0.1:17654, token e2e, scratch models ieee9 + lock-and-dam
 	$(IN) cargo build --release
 	-docker stop ff-e2e >/dev/null 2>&1
 	docker run -d --rm --name ff-e2e --platform $(PLATFORM) -p 127.0.0.1:17654:7654 -v $(CURDIR):/src $(VOLMNT) -w /src $(IMAGE) \
 	  sh -c 'mkdir -p /tmp/e2e && cp models/ieee9.yaml models/lock-and-dam.yaml /tmp/e2e/ && exec target-linux/release/ferrofire studio --dir /tmp/e2e --listen 0.0.0.0:7654 --token e2e' >/dev/null
 	n=0; until curl -sf http://127.0.0.1:17654/ >/dev/null; do n=$$((n+1)); [ $$n -lt 60 ] || { docker logs ff-e2e; docker stop ff-e2e; exit 1; }; sleep 1; done
-	cd studio/web && npx playwright test; rc=$$?; docker stop ff-e2e >/dev/null; exit $$rc
+e2e-down:   # stop the e2e studio container (fine if none runs)
+	-docker stop ff-e2e >/dev/null 2>&1
+web-e2e: web e2e-up   # browser proof: Playwright on the host in Chrome against the e2e studio
+	cd studio/web && npx playwright test; rc=$$?; $(MAKE) -C $(CURDIR) e2e-down; exit $$rc
+gallery: web e2e-up   # sharp screenshots (2x, dark and light) of every main view and element crops -> target/gallery; the studio's scratch models, models/ untouched
+	mkdir -p target/gallery && rm -f target/gallery/*.png
+	cd studio/web && node e2e/gallery.mjs 'http://127.0.0.1:17654/?token=e2e' ../../target/gallery; rc=$$?; $(MAKE) -C $(CURDIR) e2e-down; exit $$rc
 
 clean:   # remove build output and metrics
 	rm -rf target target-linux dist .metrics

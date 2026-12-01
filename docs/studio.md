@@ -174,9 +174,16 @@ The ◐ button switches between light and dark. The page follows `prefers-color-
 choice is kept in `localStorage` (`ff-theme`).
 
 The editor holds no block semantics: types, groups, ports, parameters, tags and issues all come from the API.
-`make web-e2e` drives it in Chrome against a studio in a container (build a diagram, an agent edit arriving, issues, dark
-mode, tripping a breaker live on `ieee9`, reattaching after a reload, a refused write, arming Hardware mode against a fake
-LabJack T4 started inside the container, Disarm, and a reload disarming).
+`make web-e2e` drives it in Chrome against a studio in a container, one spec per UI path in `studio/web/e2e/`: building a
+diagram, an agent edit arriving, issues, import, simulate with timed writes, bundle, palette search, inspector edits, the
+Arrange layouts, the theme attribute, axe and keyboard checks on every main view, dark mode, tripping a breaker live on
+`ieee9`, live writes, reattaching after a reload, a refused write, arming Hardware mode against a fake LabJack T4 started
+inside the container, Disarm, and a reload disarming.
+`make web-e2e` is outside `make check` (it needs Node and Chrome on the host). `make gallery` starts the same studio and
+writes 2x screenshots (3200x2000) of the six main views, in dark and light, with element crops of the canvas, inspector,
+run panel and plots, to `target/gallery/` (`<n>-<view>-<theme>.png`, crops `<n>b-...`); it works on the container's
+scratch copies, so `models/` is untouched. `make gallery` and `make web-e2e` share the
+container `ff-e2e` and port 17654, so they cannot run together.
 
 ## Power ports and islands
 

@@ -1,0 +1,119 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+import { cleanup, views } from "./views.mjs";
+import { json, openEditor, removeDiagram, stopRun } from "./helpers";
+
+const HW = "a11y-hw";
+
+// The one-line view arranges ieee9 on the server (the inspector view relies on that layout: gen_1 is covered in the
+// shipped one). Put the shipped diagram back when the file is done, so later specs start from it.
+let shipped: unknown;
+const studio = (playwright: { request: { newContext(o: object): Promise<import("@playwright/test").APIRequestContext> } }) =>
+  playwright.request.newContext({ baseURL: test.info().project.use.baseURL, extraHTTPHeaders: json });
+test.beforeAll(async ({ playwright }) => {
+  const api = await studio(playwright);
+  shipped = (await (await api.get("/api/diagrams/ieee9")).json()).diagram;
+  await api.dispose();
+});
+test.afterAll(async ({ playwright }) => { // codespell:ignore afterall
+  const api = await studio(playwright);
+  await removeDiagram(api, "ieee9");
+  expect((await api.post("/api/diagrams", { data: { name: "ieee9", diagram: shipped } })).ok()).toBeTruthy();
+  expect((await (await api.get("/api/diagrams/ieee9")).json()).diagram).toEqual(shipped);
+  await api.dispose();
+});
+
+// Axe, default rule set, on every main view in both themes. One rule is excluded by id: heading-order, bead ferrofire-5ph
+// (panels use h3/h4 straight after the header h1; fixing it renumbers headings in 8 files).
+for (const view of views) {
+  for (const theme of ["dark", "light"] as const) {
+    test(`axe on ${view.name} (${theme})`, async ({ page }) => {
+      test.setTimeout(120_000);
+      try {
+        await openEditor(page);
+        // the view reloads the page; the toggle persists across reloads, so set the theme first
+        if ((await page.evaluate(() => document.documentElement.dataset.theme)) !== theme) await page.getByLabel("Toggle theme").click();
+        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+        await view.open(page);
+        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+        const results = await new AxeBuilder({ page }).disableRules(["heading-order"]).analyze();
+        expect(results.violations.map((v) => ({ id: v.id, impact: v.impact, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
+      } finally {
+        await cleanup(page);
+      }
+    });
+  }
+}
+
+// Tab from the page start reaches each main control within a bound. Observed worst case 11 presses, plus 3.
+const MAX = 14;
+const controls: [string, (p: Page) => ReturnType<Page["locator"]>][] = [
+  ["Diagram", (p) => p.getByLabel("Diagram", { exact: true })],
+  ["Arrange", (p) => p.getByRole("button", { name: /^Arrange/ })],
+  ["Simulate", (p) => p.getByRole("button", { name: "Simulate" })],
+  ["Run live", (p) => p.getByRole("button", { name: "▶ Run live" })],
+  ["Hardware mode", (p) => p.getByRole("button", { name: "Hardware mode" })],
+  ["Toggle theme", (p) => p.getByLabel("Toggle theme")],
+  ["Search blocks", (p) => p.getByLabel("Search blocks")],
+];
+
+test.describe("keyboard", () => {
+  test.afterEach(async ({ request }) => {
+    await stopRun(request, "lock-and-dam");
+    await stopRun(request, "ieee9");
+    await removeDiagram(request, HW);
+  });
+
+  test("Tab reaches each main control within the bound", async ({ page, request }) => {
+    // a diagram with a LabJack block, so the Hardware mode control shows (no device is touched; the diagram is never run)
+    await removeDiagram(request, HW);
+    const diagram = {
+      version: 2,
+      dt: 0.05,
+      blocks: [
+        { id: "t", type: "labjack_t4", params: { endpoint: "127.0.0.1:5020" } },
+        { id: "v", type: "constant", params: { value: 2.5 } },
+        { id: "o", type: "output", params: { tag: "yy", kind: "analog" } },
+      ],
+      wires: [
+        { from: "t.ain0", to: "o.in" },
+        { from: "v.out", to: "t.dac0" },
+      ],
+    };
+    expect((await request.post("/api/diagrams", { headers: json, data: { name: HW, diagram } })).ok()).toBeTruthy();
+    await openEditor(page);
+    await page.getByLabel("Diagram", { exact: true }).selectOption(HW);
+    await expect(page.locator(".react-flow__node").first()).toBeVisible();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const seen: Record<string, number> = {};
+    for (let i = 1; i <= MAX; i++) {
+      await page.keyboard.press("Tab");
+      for (const [name, loc] of controls) {
+        if (!(name in seen) && (await loc(page).evaluate((el) => el === document.activeElement))) seen[name] = i;
+      }
+    }
+    console.log("tab presses", JSON.stringify(seen));
+    expect(Object.keys(seen).sort()).toEqual(controls.map(([n]) => n).sort());
+  });
+
+  test("Enter or Space opens Arrange, Simulate and Run live", async ({ page }) => {
+    await openEditor(page);
+    await page.getByLabel("Diagram", { exact: true }).selectOption("lock-and-dam");
+    await expect(page.locator(".react-flow__node").first()).toBeVisible();
+
+    const arrange = page.getByRole("button", { name: /^Arrange/ });
+    await arrange.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menuitem", { name: "One-line" })).toBeVisible();
+    await page.keyboard.press("Enter"); // the button toggles the menu shut again
+    await expect(page.getByRole("menuitem", { name: "One-line" })).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Simulate" }).focus();
+    await page.keyboard.press("Space");
+    await expect(page.getByLabel("Seconds", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "▶ Run live" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".pill.live")).toBeVisible();
+  });
+});

@@ -2,3 +2,16 @@
 declare module "node:child_process" {
   export function execFileSync(file: string, args: string[], options: { encoding: "utf8" }): string;
 }
+
+// And the few Node calls the import and bundle specs make (a file upload, the tail of a download).
+declare module "node:fs" {
+  export function openSync(path: string, flags: "r"): number;
+  export function readSync(fd: number, buf: Buffer, offset: number, length: number, position: number): number;
+  export function closeSync(fd: number): void;
+  export function statSync(path: string): { size: number };
+}
+declare class Buffer extends Uint8Array {
+  static from(s: string): Buffer;
+  static alloc(n: number): Buffer;
+  toString(enc: "latin1"): string;
+}
