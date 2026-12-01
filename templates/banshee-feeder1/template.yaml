@@ -1,0 +1,25 @@
+name: banshee-feeder1
+title: Banshee feeder 1 (NREL GHOST)
+category: power
+form: diagram
+description: >-
+  Feeder 1 of the Banshee distribution network benchmark, the network behind NREL's GHOST (Grid Hardware Open Source
+  Testbed) microgrid: 19 buses at 13.8, 4.16, 0.48 and 0.208 kV, a stiff grid on bus 1, a 1.5 MW diesel genset on bus 16,
+  18 branches (7 of them 30 degree delta-wye transformers with shunt losses) and the feeder loads as bus shunts, on a
+  3.75 MVA base. It is the EPHCC case `Feeder1Banshee.m` (lines as simple RL, coupling and snubber impedances in, transformer
+  shunt losses in, measurement shunt resistors out), imported with `ferrofire import-case` and not edited. Bus voltages and
+  angles and the slack and genset power match the MATPOWER results printed in the benchmark's own MATPOWER versus Typhoon HIL
+  comparison (its Case 2, "Data Collected - Fixed DG P") to the printed precision: 5e-4 pu, 5e-4 degrees, 5e-3 MW and Mvar. The
+  comparison's genset sweep sheet is for the variant with measurement shunt resistors (`Feeder1BansheeFULL.m`, per its own
+  header), so at 0.5 MW this template differs from that sheet by 0.04 MW at the slack and 0.001 degrees at bus 2; it matches
+  PYPOWER there. Newton from a flat start does not converge on this case (MATPOWER's own run uses fast-decoupled), so the
+  imported diagram carries start angles that follow the transformer shifts. This is the power flow only; the full microgrid
+  with its battery, PV, CHP, 47 breakers and Modbus map is not here.
+source:
+  citation: "NREL GHOST, https://www.osti.gov/biblio/code-11462; case and comparison from github.com/PowerSystemsHIL/EPHCC (CaseStudies/TyphoonHIL/PowerFlow_Feeder1_Calculations/Feeder1Banshee.m and PowerFlow_Comparison_v2.xlsx, master 2f0c93b); J. Salcedo et al., Banshee distribution network benchmark and prototyping platform for hardware-in-the-loop integration of microgrid and device controllers, The Journal of Engineering 2019 (NREL and MIT Lincoln Laboratory, open access)."
+  url: https://github.com/PowerSystemsHIL/EPHCC
+  licence: "MIT, Copyright (c) 2016 Massachusetts Institute of Technology (EPHCC LICENSE.md; GHOST is MIT, NREL); model: MIT (this repository)"
+try_first:
+  - "Write generator-1_bus-16.mw=0.5 (the genset backs off from 1.5 MW) and watch generator-1_bus-1.mw, the grid, rise from 2.55 to 3.54 MW while bus-16.angle drops from 0.317 to -0.019 degrees."
+files:
+  - {from: banshee-feeder1.yaml, as: "{name}.yaml"}

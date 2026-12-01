@@ -40,9 +40,9 @@ DELETE need `Content-Type: application/json`.
 | Method and path | Body | Returns |
 |---|---|---|
 | `GET /api/blocks` | | the block registry: type, `group` (`signal`, `control`, `power`, `frequency`, `ibr`, `water`, `hardware`), one-sentence `doc`, ports, params, and for `bus` a drawing hint `shape: "bar"` (absent on every other block) |
-| `GET /api/diagrams` | | `[{name, rev, blocks}]` |
+| `GET /api/diagrams` | | `[{name, rev, blocks, kind}]`; `kind` is `diagram` or `model` (a run-only model, `blocks` 0) |
 | `POST /api/diagrams` | `{name, diagram?}` | `{rev}` |
-| `GET /api/diagrams/{name}` | | `{diagram, rev, ports}`; `ports` maps each block id to its ports (variadic inputs expanded) as `{name, dir, kind, optional}` (`kind` is `Signal`, `Electrical` or `Fluid`) |
+| `GET /api/diagrams/{name}` | | `{kind: "diagram", diagram, rev, ports}`, or `{kind: "model", text, rev}` for a run-only model; `ports` maps each block id to its ports (variadic inputs expanded) as `{name, dir, kind, optional}` (`kind` is `Signal`, `Electrical` or `Fluid`) |
 | `PUT /api/diagrams/{name}` | `{diagram, base_rev?}` | `{rev}` |
 | `DELETE /api/diagrams/{name}` | | `{}` |
 | `POST /api/diagrams/{name}/ops` | `{ops, base_rev?}` | `{rev}` |
@@ -51,6 +51,8 @@ DELETE need `Content-Type: application/json`.
 | `GET /api/diagrams/{name}/tags` | | `{tags: [{tag, kind, writable, min, max, refused}]}` in publish order, then the model's `input` tags (`kind` is `analog` or `binary`, infinite limits are `null`, `refused` says why a tag is not writable); 422 `{issues}` if the diagram does not load |
 | `GET /api/diagrams/{name}/explain?tag=` | | `{text}` |
 | `POST /api/diagrams/{name}/bundle` | `{arch}` (`x86_64` or `aarch64`) | `{path, url}` |
+| `GET /api/templates` | | `[{name, title, category, form, description, source, try_first, needs_data}]` |
+| `POST /api/templates/{template}/new` | `{name}` | `{rev, kind, notice}`; 404 no such template, 400 bad name, 409 name taken |
 | `POST /api/import` | `{name, format, text}` (`py` or `m`) | `{rev, warnings}` |
 | `GET /api/bundles/{file}` | | the executable |
 | `POST /api/diagrams/{name}/run` | `{publish_ms?, hardware?}` | `{tags}`: starts a live run (see below; `hardware: true` drives the diagram's hardware blocks, see "Hardware mode"); 409 if it already runs or four are going, 422 `{error, issues}` if it does not load |
@@ -324,6 +326,151 @@ solar inverter reads 5 MW and the wind inverter 3 MW. Not modelled: the WECC gen
 made; names only align), grid-forming control or inertia, a hybrid DC bus, weather or wake models, battery ageing or
 thermal behaviour, converter losses beyond `eta_rt`, unbalanced detail. Under-frequency response is not in v1.
 
+## Templates
+
+**New from template** (next to Import) lists the starter models by category (power, water, industrial) with their
+description, source, licence and what to try first, asks for a name (default: the template's) and opens the result.
+The same over HTTP (`GET /api/templates`, `POST /api/templates/{template}/new`) and MCP (`list_templates`,
+`create_from_template {template, name}`); the CLI has `ferrofire template list` and `ferrofire template new`.
+
+A template is a **diagram** (version 2: canvas, edits, validate, bundle) or a **run-only model** (version 1, the
+dialog says "run-only: no canvas"). A run-only model is a `<name>.yaml` the editor lists and shows as text. It runs
+live, simulates and lists its tags (`GET .../tags`, `.../simulate`, `.../run`, and the same MCP tools), and can be
+deleted. `ops`, `PUT`, `validate`, `explain` and `bundle` on it answer 409 `run-only model ...`. A version 1 file put
+in the directory by hand is picked up the same way. A model with more than 50,000 tags (the IEEE 8500 feeder has
+367,921) is refused at run start, 422, with a message naming `ferrofire run` and `ferrofire top`: its event stream
+would stall the browser. `GET .../tags` and `.../simulate` are not limited: the 8500 feeder's tag list is a 43 MB reply. `notice` in the create reply names data that must be fetched first, when a template has such.
+
+The set (licences and sources are in the README table and each `templates/<name>/template.yaml`):
+
+| Category | Diagram | Run-only model |
+|---|---|---|
+| power | `ieee9`, `ieee14`, `banshee-feeder1` | `ieee13`, `ieee123`, `ieee8500` (data fetched: `make ieee13-export` and so on) |
+| water | `lock-and-dam` | `waterway`, `pump-station` |
+| industrial | `quadruple-tank` | |
+
+## Lesson files
+
+A lesson is `lessons/<name>/lesson.yaml`, compiled into the binary (`src/lessons.rs`, registered in its `TABLE`; a test
+fails when a directory is not registered). Unknown fields are refused. `ferrofire lesson check [name|path] [--json]`
+runs every step's checks on the lesson's reference solution and exits 1 on a red check; a path checks a draft that is
+not registered yet. `cargo test --test lessons` is the same walk plus the rules below.
+
+```yaml
+name: tank-to-quadruple            # [a-z0-9][a-z0-9_-]{0,63}, equals the directory
+title: ...
+goal: ...                          # plain language
+start: {kind: empty}               # or {kind: template, template: ieee9, remove: [block ids]}
+sources:                           # every number's citation, by key
+  johansson: {cite: ..., locator: "p. 457, eq. (1)", licence: ...}
+  own_run: {cite: ..., locator: ..., unverified: true}   # anything not found in a source read
+steps:
+  - title: ...
+    say: ...                       # what and why, plain words, names the tags the checks read
+    kind: build                    # or observe: nothing to build, passes on the reference already
+    show: [ops]                    # studio ops; the reference is start + every step's show
+    checks:                        # one of validates | has_block | wired | assert per check
+      - {text: ..., validates: true}
+      - {text: ..., has_block: {type: integrator, min: 2}}             # ids never matter
+      - {text: ..., wired: {from: integrator.out, to: expression.in3}} # type.port, ids never matter
+      - text: ...
+        source: johansson          # optional; an unverified source marks the check
+        blocks: [tank1]            # optional: blocks to colour on the canvas
+        assert: {simulate: {seconds: 1500, writes: [{t: 0, tag: pump1.v, value: 6}]}, tag: tank1.level, stat: final, op: approx, value: 40.36, tol: 1%}
+    hints: [nudge, where to look, the exact thing]
+    learn: ...
+score:                             # optional
+  metric: {tag: tank1.level, stat: settle_s(0.02), simulate: {seconds: 1500}}
+  better: lower                    # or higher
+  published: {value: ..., tol: ..., source: key}   # optional
+  margin: 0.01                     # relative; default 1 percent
+improved: [ops]                    # applied after the last step's reference; must beat it by more than the margin
+```
+
+Check semantics. `stat` is `final`, `min`, `max`, `mean_last(s)` (the mean of the samples in the final `s` seconds) or
+`settle_s(band)` (the last time `|x - final| > band * |final|`, an absolute band when `|final|` is under 1e-6, and 0 when
+the series never leaves the band). `op` is `lt le gt ge eq approx`; `approx` needs a `tol`, absolute unless written
+with `%` (a percent of `value`). Asserts that share a `simulate` block share one run. Only `assert` tags are name-bound;
+a tag the learner's diagram does not publish is a red check ("tag X not published"), as is a diagram that does not
+load or a run over the 200,000-step cap. Runs are sampled at most 5,000 times, so a time is good to the sample spacing.
+
+Two YAML gotchas. In a block's `params`, quote the key `"n"` (YAML 1.1 reads a bare `n` as false), and a tag or text
+value of `y`, `n`, `yes`, `no`, `on` or `off` as a string.
+
+The self-check (`tests/lessons.rs`): every step's checks pass on its reference; every `build` step's start fails at
+least one check; every source is cited or `unverified`, and an `observe` step's checks each name one; a `published`
+benchmark is within its `tol` of the reference; `improved` beats the reference by more than `margin`.
+
+## Lessons API
+
+A lesson is read-only data; the learner's work is an ordinary workspace diagram named `lesson-<name>`, edited with
+the ordinary routes (`/ops`, `PUT`), so every edit already reaches `GET /api/events` and nothing else is stored on
+the server. Steps count from 0. A step or lesson that does not exist, and a hint level outside 1 to 3, is a 404.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET /api/lessons` | | `[{name, title, goal, steps, kind, unverified}]`; `kind` is `build` or `run_only` (a lesson on a run-only model) |
+| `GET /api/lessons/{name}` | | the lesson as a learner sees it: `{name, title, goal, kind, sources, steps: [{title, say, kind, checks: [{text, blocks, source}], hints, learn}], score}` (`hints` is a count; no `show` ops, no `improved`, no check values) |
+| `POST /api/lessons/{name}/start` | `{}` | `{diagram, rev}`: creates `lesson-<name>` from the lesson's start; 409 when that name is taken, and then nothing is written |
+| `GET /api/lessons/{name}/steps/{n}/hints/{level}` | | `{hint}`; level 1 a nudge, 2 where to look, 3 the exact thing |
+| `POST /api/lessons/{name}/steps/{n}/check` | `{}` | `{results: [{id, text, ok, blocks, detail, unverified}]}` for the diagram `lesson-<name>` (404 if not started). A missing tag or a diagram that does not load is a red result with a `detail`, never an error |
+| `POST /api/lessons/{name}/steps/{n}/show` | `{}` | `{ops}`: the step's reference edit operations, the only route that returns the reference; apply them with `/ops` |
+| `POST /api/lessons/{name}/steps/{n}/reset` | `{}` | `{diagram}`: the computed start of the step (the lesson's start plus every earlier step's reference); the learner's diagram is not touched, `PUT` it to apply |
+| `POST /api/lessons/{name}/score` | `{}` | `{yours, reference, published, beat_reference, unverified}` for `lesson-<name>`; 422 when the diagram does not run or the lesson has no score |
+
+### Lessons panel
+
+The header's Lessons button opens a side panel (it replaces the Inspector while open). Pick a lesson, Start (or
+Continue when `lesson-<name>` exists), then per step: Check (green and red rows with the server's `detail`; the blocks
+a check names are outlined green or red on the canvas, an issue outline wins), Hint (levels 1, 2, 3 in turn), Show me
+(confirmed; applies the step's reference ops through `/ops`), Undo, Reset to step start, and Next step once every
+check is green. After the last step Score shows yours, the reference, the published number with its citation and an
+`[unverified]` mark, and "you beat the reference" only when the server says so. Progress (step, hints used, the diagram
+as each step began) is in `localStorage` under `ferrofire.lesson.<name>`. Undo keeps the lesson diagram as it was
+before each accepted edit (50 deep, in memory) and puts it back with `PUT` at the rev the editor knows; a 409 is a
+"Can't undo" toast and nothing is overwritten. Reset restores the snapshot taken when the step began, or, with none,
+asks and uses the server's computed start. Run-only lessons show a note, not a canvas.
+
+A `lesson-<name>` diagram is only ever checked and scored by its own lesson: the route reads that diagram and no
+other. The MCP tools `lessons_list`, `lesson_get`, `lesson_start`, `lesson_hint`, `lesson_check`, `lesson_show`,
+`lesson_reset` and `lesson_score` answer the same JSON; `tests/studio_mcp.rs` keeps the two equal.
+
+## Suggestions
+
+No model and no network. With a block selected, or a wire being dragged from a port, the palette marks the blocks whose
+ports `canConnect` would accept (a bold outline) and lists them first in each group; blocks people usually wire next
+carry "often wired next" in their tooltip. Expression parameters (`expr` and the like) suggest the diagram's `params`,
+the block's input ports and the published tags in a datalist.
+
+| Method and path | Returns |
+|---|---|
+| `GET /api/suggest?type=<block type>[&port=<port>]` | `{suggestions: [{to: "type.port", count}]}`: what is wired from that type (and port) across the shipped diagram templates and each lesson's reference, most often first, then by name; unknown types give `[]` |
+| `GET /api/suggest?kind=param&diagram=&block=&param=` | `{names}`: for an expression parameter only; any other parameter gives `[]`; 404 for an unknown diagram, 400 for an unknown block |
+
+The table is built on the first request and kept in memory; run-only model templates are not counted. The MCP tool
+`suggest` takes the same query as arguments (`type`, `port`, or `kind`, `diagram`, `block`, `param`).
+
+## Tutor
+
+An optional AI tutor in the editor's **Tutor** panel, on your own Anthropic API key. It is HTTP only (no MCP tool) and
+off until a key is set.
+
+- **Key.** Enter it in the panel (or start the server with `FERROFIRE_AI_KEY`). It is kept in server memory only: never
+  written to disk, never returned by any route (`GET /api/tutor/key` says only `{"configured": true|false}`), never in
+  an event, diagram, bundle, log line or error message (errors are scrubbed of the key and any `x-api-key` text). It is
+  sent only to `api.anthropic.com`, in the `x-api-key` header. `POST /api/tutor/key` is refused unless `--listen` is a
+  loopback address and the connecting socket is loopback (the Host header is not trusted).
+- **What is sent** when you ask: your question, the open diagram's tool results (the tutor reads it with `get_diagram`,
+  `validate`, `tags`, `explain` and `simulate`), the system prompt (`docs/lessons/tutor-prompt.md`) and, for a lesson
+  diagram, the lesson's text up to your current step. Never the reference solution or the hints. The panel says so before
+  the first call and does nothing until you confirm.
+- **Build for me** is off by default. When on, the tutor also gets an `edit` tool that applies studio ops with the
+  `base_rev` it read, so an edit made under it by you in another tab is refused, and Undo works.
+- **Models.** `claude-haiku-5-5` for questions and `claude-sonnet-5-5` when build for me is on; the
+  `FERROFIRE_TUTOR_MODEL` environment variable (an env var only; there is no `tutor.model` setting) replaces both. Calls are non-streaming, at most
+  8 tool rounds and 2048 output tokens each; a 429, a 5xx or a truncated reply gives one error line in the panel (a reply cut off at the token limit is shown with "[answer was cut off]", or refused if it was mid tool call).
+- **Turn it off.** Remove the key in the panel (`DELETE /api/tutor/key`) or never set one: no request leaves the machine.
+
 ## Water blocks
 
 The `water` palette group lowers onto the same engine as the signal blocks: nothing in the model language is new. A
@@ -436,8 +583,12 @@ Tools (each returns its JSON result as text; a failure is a tool error, `isError
 `edit_diagram {name, ops, base_rev?}`, `arrange_diagram {name, layout, ids?, direction?, coords?, base_rev?}`,
 `replace_diagram {name, diagram, base_rev?}`, `delete_diagram {name}`,
 `validate {name}`, `simulate {name, seconds, writes?, tags?}`, `explain {name, tag}`,
-`import_case {name, format, text}`, `bundle {name, arch}`, `run_start {name, publish_ms?}`,
-`run_write {name, writes: [{tag, value}]}`, `run_stop {name}`, `run_status {name}`.
+`import_case {name, format, text}`, `list_templates`, `create_from_template {template, name}`, `bundle {name, arch}`, `run_start {name, publish_ms?}`,
+`run_write {name, writes: [{tag, value}]}`, `run_stop {name}`, `run_status {name}`,
+`lessons_list`, `lesson_get {name}`, `lesson_start {name}`, `lesson_hint {name, step, level}`,
+`lesson_check {name, step}`, `lesson_show {name, step}`, `lesson_reset {name, step}`, `lesson_score {name}`,
+`suggest {type?, port?, kind?, diagram?, block?, param?}` (see Suggestions)
+(the same shapes as the Lessons API below).
 `get_diagram` returns the same `ports` map as the HTTP route. `edit_diagram` and `arrange_diagram` return `{rev}`, plus
 `moved` when an arrange ran (see Arrange above); `arrange_diagram` is the `arrange` op alone, for discoverability.
 

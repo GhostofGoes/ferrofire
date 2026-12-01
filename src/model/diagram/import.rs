@@ -1,7 +1,8 @@
 //! Import of a MATPOWER/PYPOWER case as a version 2 diagram of power blocks: one bus block per bus, a line or
 //! transformer per branch with a breaker on it, a generator and a load per device, wired and laid out on a grid.
-// ponytail: bus shunts (gs, bs), a transformer's charging b, offline branches or generators, isolated buses and a
-// baseMVA other than 100 are not carried over; `warnings` reports them. Add block params when a case needs it.
+// ponytail: offline branches or generators and isolated buses are not carried over; `warnings` reports them. Bus
+// shunts (`gs`, `bs`) and a transformer's charging `b` are bus and transformer params; a baseMVA other than 100 is
+// rescaled (r, x times 100/base, b times base/100), which is exact: MW and Mvar values do not depend on the base.
 
 use super::{Block, Diagram, Param, Wire};
 use crate::power::case::{self, Case};
@@ -76,6 +77,40 @@ impl Out {
     }
 }
 
+/// Start angles (degrees) that follow the transformer phase shifts down from the reference buses, for a case whose
+/// bus angles are all zero (a case with no solved angles). Newton from a flat start does not converge through
+/// several 30 degree shifts (MATPOWER's own Banshee run uses fast-decoupled for that reason), but from these it does.
+/// Empty when the case has no shift or carries its own angles. A branch's far side lags its near side by `shift`.
+fn start_angles(case: &Case) -> HashMap<i64, f64> {
+    let brs: Vec<&case::BranchRow> = (case.branch.iter())
+        .filter(|r| r[case::BR_STATUS] > 0.0)
+        .collect();
+    let own = (case.bus.iter()).any(|b| b[case::BUS_TYPE] != case::REF && b[case::VA] != 0.0);
+    if own || brs.iter().all(|r| r[case::SHIFT] == 0.0) {
+        return HashMap::new();
+    }
+    let mut va: HashMap<i64, f64> = (case.bus.iter())
+        .filter(|b| b[case::BUS_TYPE] == case::REF)
+        .map(|b| (b[case::BUS_I] as i64, b[case::VA]))
+        .collect();
+    while spread(&brs, &mut va) {}
+    va
+}
+
+/// One pass over the branches: a bus next to a known one gets its angle. True when it learnt a bus.
+fn spread(brs: &[&case::BranchRow], va: &mut HashMap<i64, f64>) -> bool {
+    let before = va.len();
+    for r in brs {
+        let (f, t) = (r[case::F_BUS] as i64, r[case::T_BUS] as i64);
+        if let Some(a) = va.get(&f).copied() {
+            va.entry(t).or_insert(a - r[case::SHIFT]);
+        } else if let Some(a) = va.get(&t).copied() {
+            va.insert(f, a + r[case::SHIFT]);
+        }
+    }
+    va.len() > before
+}
+
 /// A bus block per live bus, and a load block where it has demand; returns their grid positions.
 fn buses(case: &Case, out: &mut Out) -> Pos {
     let live: Vec<_> = (case.bus.iter())
@@ -83,11 +118,18 @@ fn buses(case: &Case, out: &mut Out) -> Pos {
         .collect();
     let cols = (live.len() as f64).sqrt().ceil().max(1.0) as usize;
     let mut pos = Pos::new();
+    let start = start_angles(case);
     for (i, b) in live.iter().enumerate() {
         let num = b[case::BUS_I] as i64;
+        let va = start.get(&num).copied().unwrap_or(b[case::VA]);
         let at = [(i % cols) as f64 * GRID, (i / cols) as f64 * GRID];
         pos.insert(num, at);
-        let mut p = nonzero(&[("base_kv", b[case::BASE_KV]), ("va", b[case::VA])]);
+        let mut p = nonzero(&[
+            ("base_kv", b[case::BASE_KV]),
+            ("va", va),
+            ("gs", b[case::GS]),
+            ("bs", b[case::BS]),
+        ]);
         p.extend([
             ("number", n(num as f64)),
             ("type", Param::Text(bus_type(b[case::BUS_TYPE]).into())),
@@ -141,13 +183,15 @@ fn branches(case: &Case, pos: &Pos, out: &mut Out) {
         let key = unique(&mut out.seen, format!("{f}_{t}"));
         let id = format!("{kind}_{key}");
         let mid = [(pf[0] + pt[0]) / 2.0, (pf[1] + pt[1]) / 2.0 + 40.0];
-        let mut p = vec![("r", n(r[case::BR_R])), ("x", n(r[case::BR_X]))];
-        p.extend(nonzero(&[("rate", r[case::RATE_A])]));
-        p.extend(if xfmr {
-            nonzero(&[("tap", r[case::TAP]), ("shift", r[case::SHIFT])])
-        } else {
-            nonzero(&[("b", r[case::BR_B])])
-        });
+        let k = 100.0 / case.base_mva;
+        let mut p = vec![("r", n(r[case::BR_R] * k)), ("x", n(r[case::BR_X] * k))];
+        p.extend(nonzero(&[
+            ("rate", r[case::RATE_A]),
+            ("b", r[case::BR_B] / k),
+        ]));
+        if xfmr {
+            p.extend(nonzero(&[("tap", r[case::TAP]), ("shift", r[case::SHIFT])]));
+        }
         out.add(block(&id, kind, mid, &p), None);
         out.wires
             .push(wire(&format!("bus_{f}.t"), &format!("{id}.a")));
@@ -174,13 +218,6 @@ pub fn warnings(case: &Case) -> Vec<String> {
     add(
         case.bus
             .iter()
-            .filter(|b| b[case::GS] != 0.0 || b[case::BS] != 0.0)
-            .count(),
-        "bus shunt(s) (gs/bs)",
-    );
-    add(
-        case.bus
-            .iter()
             .filter(|b| b[case::BUS_TYPE] == case::NONE)
             .count(),
         "isolated bus(es)",
@@ -199,19 +236,6 @@ pub fn warnings(case: &Case) -> Vec<String> {
             .count(),
         "offline branch(es)",
     );
-    add(
-        case.branch
-            .iter()
-            .filter(|r| (r[case::TAP] != 0.0 || r[case::SHIFT] != 0.0) && r[case::BR_B] != 0.0)
-            .count(),
-        "transformer charging susceptance(s)",
-    );
-    if case.base_mva != 100.0 {
-        w.push(format!(
-            "warning: import-case ignores baseMVA {} (assumes 100)",
-            case.base_mva
-        ));
-    }
     w
 }
 

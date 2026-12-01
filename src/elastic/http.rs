@@ -82,8 +82,12 @@ pub fn encode_request(
     auth: Option<&str>,
     ctype: &str,
     body: &[u8],
+    extra: &[(String, String)],
 ) -> Vec<u8> {
     let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
+    let auth = extra
+        .iter()
+        .fold(auth, |a, (k, v)| format!("{a}{k}: {v}\r\n"));
     let mut r = format!(
         "{method} {}{path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: ferrofire\r\nAccept: application/json\r\nConnection: close\r\n{auth}Content-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
         u.prefix,
@@ -190,6 +194,8 @@ pub struct Http {
     url: Url,
     auth: Option<String>,
     tls: Option<Arc<ClientConfig>>,
+    /// Header lines sent with every request (the AI tutor's `x-api-key`).
+    headers: Vec<(String, String)>,
 }
 
 fn ca_file_roots(f: &str) -> Result<RootCertStore, String> {
@@ -240,6 +246,23 @@ impl Http {
             url,
             auth: auth_header(&c.auth),
             tls,
+            headers: vec![],
+        })
+    }
+
+    /// A client for `url` (system roots) that sends `headers` with every request.
+    pub fn with_headers(url: &str, headers: Vec<(String, String)>) -> Result<Http, String> {
+        let url = parse_url(url)?;
+        let tls = if url.https {
+            Some(tls_config(None)?)
+        } else {
+            None
+        };
+        Ok(Http {
+            url,
+            auth: None,
+            tls,
+            headers,
         })
     }
 
@@ -255,7 +278,15 @@ impl Http {
         let tcp = connect(&u.host, u.port)?;
         tcp.set_read_timeout(Some(IO)).map_err(|e| e.to_string())?;
         tcp.set_write_timeout(Some(IO)).map_err(|e| e.to_string())?;
-        let req = encode_request(method, u, path, self.auth.as_deref(), ctype, body);
+        let req = encode_request(
+            method,
+            u,
+            path,
+            self.auth.as_deref(),
+            ctype,
+            body,
+            &self.headers,
+        );
         match &self.tls {
             None => exchange(tcp, &req),
             Some(cfg) => {
@@ -334,10 +365,12 @@ mod tests {
             Some("ApiKey k"),
             "application/x-ndjson",
             b"{}\n",
+            &[("X-Extra".into(), "1".into())],
         );
         let t = String::from_utf8(r).unwrap();
         assert!(t.starts_with("POST /p/_bulk HTTP/1.1\r\nHost: h:9200\r\n"));
         assert!(t.contains("\r\nAuthorization: ApiKey k\r\n"));
+        assert!(t.contains("\r\nX-Extra: 1\r\n"));
         assert!(
             t.contains("\r\nContent-Type: application/x-ndjson\r\nContent-Length: 3\r\n\r\n{}\n")
         );
@@ -349,6 +382,7 @@ mod tests {
             None,
             "application/json",
             b"",
+            &[],
         ))
         .unwrap();
         assert!(!t.contains("Authorization"));
@@ -441,6 +475,38 @@ mod tests {
             }
         }
         assert!(until_close(&mut Broken).is_err());
+    }
+
+    #[test]
+    fn extra_headers_go_out_and_https_means_tls() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let n = s.read(&mut b).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            String::from_utf8_lossy(&b[..n]).into_owned()
+        });
+        let h = vec![("x-k".to_string(), "v".to_string())];
+        let c = Http::with_headers(&format!("http://127.0.0.1:{port}"), h.clone()).unwrap();
+        assert_eq!(
+            c.request("POST", "/p", "text/plain", b"x").unwrap(),
+            (200, b"ok".to_vec())
+        );
+        assert!(t.join().unwrap().contains("\r\nx-k: v\r\n"));
+        // https against a plain server is a TLS failure (or no system roots), never a plain exchange
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .ok();
+        });
+        let r = Http::with_headers(&url, h).and_then(|c| c.request("GET", "/", "text/plain", b""));
+        assert!(r.is_err());
+        assert!(Http::with_headers("ftp://h", vec![]).is_err());
     }
 
     #[test]

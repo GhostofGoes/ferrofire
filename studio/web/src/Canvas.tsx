@@ -15,7 +15,7 @@ import {
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BlockNode } from "./BlockNode";
-import { addOp, canConnect, connectOp, groupColor, moveOp, removeOps, size, toFlow, type BlockNode as BlockNodeT } from "./graph";
+import { addOp, canConnect, connectOp, groupColor, moveOp, portName, removeOps, size, toFlow, type BlockNode as BlockNodeT } from "./graph";
 import { DRAG_TYPE } from "./Palette";
 import { useStore, type Open } from "./store";
 
@@ -27,6 +27,8 @@ interface Props {
   open: Open;
   selected?: string;
   onSelect(id: string | undefined): void;
+  /** a wire is being dragged from this port, or no longer */
+  onDragFrom?(end: { block: string; port: string } | undefined): void;
   /** every selected id, for Arrange selection */
   onPick(ids: string[]): void;
   /** draw a labelled box round each subsystem (a view; nothing is stored) */
@@ -35,11 +37,11 @@ interface Props {
 
 const PAD = 30;
 
-function Flow({ open, selected, onSelect, onPick, subsystems }: Props) {
+function Flow({ open, selected, onSelect, onDragFrom, onPick, subsystems }: Props) {
   const { state, edit, dispatch } = useStore();
   const rf = useReactFlow();
-  const [nodes, setNodes] = useState<BlockNodeT[]>(() => toFlow(open.diagram, open.ports, open.issues, selected, state.registry).nodes);
-  const [edges, setEdges] = useState<Edge[]>(() => toFlow(open.diagram, open.ports, open.issues, selected, state.registry).edges);
+  const [nodes, setNodes] = useState<BlockNodeT[]>(() => toFlow(open.diagram, open.ports, open.issues, selected, state.registry, state.marks).nodes);
+  const [edges, setEdges] = useState<Edge[]>(() => toFlow(open.diagram, open.ports, open.issues, selected, state.registry, state.marks).edges);
   // fit once the blocks have been measured (the fitView prop ran too early with this many handles)
   const measured = useNodesInitialized();
   useEffect(() => {
@@ -50,16 +52,18 @@ function Flow({ open, selected, onSelect, onPick, subsystems }: Props) {
   // the diagram (or its issues) is the truth; selection alone must not reset a drag in progress
   const shown = useRef(open);
   const shownReg = useRef(state.registry);
+  const shownMarks = useRef(state.marks);
   const dragging = useRef(false);
   useEffect(() => {
     // a drag in progress keeps its block; the move's own reply redraws afterwards
-    if ((shown.current === open && shownReg.current === state.registry) || dragging.current) return;
+    if ((shown.current === open && shownReg.current === state.registry && shownMarks.current === state.marks) || dragging.current) return;
+    shownMarks.current = state.marks;
     shownReg.current = state.registry; // the initial state is this already, and re-setting it would lose the measured sizes
     shown.current = open;
-    const f = toFlow(open.diagram, open.ports, open.issues, sel.current, state.registry);
+    const f = toFlow(open.diagram, open.ports, open.issues, sel.current, state.registry, state.marks);
     setNodes(f.nodes);
     setEdges(f.edges);
-  }, [open, state.registry]);
+  }, [open, state.registry, state.marks]);
   // an arrange moved everything: fit once the new positions are drawn
   const fit = useRef(state.fit);
   useEffect(() => {
@@ -112,6 +116,8 @@ function Flow({ open, selected, onSelect, onPick, subsystems }: Props) {
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onSelectionChange={onSelectionChange}
+      onConnectStart={(_, p) => p.nodeId && p.handleId && onDragFrom?.({ block: p.nodeId, port: portName(p.handleId) })}
+      onConnectEnd={() => onDragFrom?.(undefined)}
       onConnect={(c) =>
         canConnect(c, open.ports)
           ? void edit([connectOp(c, open.ports)])

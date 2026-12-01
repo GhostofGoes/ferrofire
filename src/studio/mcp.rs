@@ -1,13 +1,14 @@
 //! The MCP server: the same workspace and actions as the JSON API, as tools for an AI agent. Served over streamable
 //! HTTP at `/mcp` (behind the API's Host, Origin and token checks) and over stdio.
 
-use super::actions::{self, CaseFormat, SimError, SimRequest, TimedWrite};
-use super::http::{edited, AppState};
+use super::actions::{self, CaseFormat, LessonError, SimError, SimRequest, TimedWrite};
+use super::http::{created, edited, new_from_template, template_info, AppState};
 use super::run::{publish_interval, RunError};
 use super::workspace::{edit_shared, name_ok, Op, Workspace, WsError};
 use crate::bundle::Arch;
 use crate::model::diagram::layout::{self, ArrangeRequest};
 use crate::model::diagram::{registry, Diagram};
+use crate::templates;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -44,6 +45,38 @@ struct CreateArgs {
     name: String,
     /// A whole diagram (version 2) to start from; empty when omitted
     diagram: Option<Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TemplateArgs {
+    /// Template name, from list_templates
+    template: String,
+    /// Name of the new diagram or model
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LessonName {
+    /// Lesson name, from lessons_list
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LessonStep {
+    /// Lesson name, from lessons_list
+    name: String,
+    /// Step number, counting from 0
+    step: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LessonHintArgs {
+    /// Lesson name, from lessons_list
+    name: String,
+    /// Step number, counting from 0
+    step: usize,
+    /// 1 (a nudge), 2 (where to look) or 3 (the exact thing)
+    level: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -175,6 +208,10 @@ fn ws(e: WsError) -> String {
     }
 }
 
+fn lesson_err(e: LessonError) -> String {
+    e.to_string()
+}
+
 fn run_err(e: RunError) -> String {
     match e {
         RunError::Load(i) => json!({ "issues": [i] }).to_string(),
@@ -219,7 +256,107 @@ impl StudioMcp {
         text(json!(registry()))
     }
 
-    #[tool(description = "List the diagrams in the workspace with their revision and block count.")]
+    #[tool(
+        description = "List the starter templates: name, title, category (power, water, industrial), form (diagram or model), description, source, licence and what to try first. needs_data is true when the data must be fetched first (see create_from_template's notice)."
+    )]
+    async fn list_templates(&self) -> Out {
+        text(json!(templates::all()
+            .iter()
+            .map(template_info)
+            .collect::<Vec<_>>()))
+    }
+
+    #[tool(
+        description = "Create a diagram or a run-only model from a starter template, named `name`. A `diagram` can be edited, simulated and run; a `model` (kind \"model\") is run-only: list_tags, simulate, run_start, run_write and run_stop work, edit_diagram does not. Returns rev, kind and a notice naming data to fetch first, if any."
+    )]
+    async fn create_from_template(&self, Parameters(a): Parameters<TemplateArgs>) -> Out {
+        let c = new_from_template(&self.state.ws, &a.template, &a.name).map_err(ws)?;
+        text(created(&c))
+    }
+
+    #[tool(
+        description = "Suggestions with no AI. With `type` (and optionally `port`): what people wire after that block type in the shipped templates and lessons, `type.port` with a count, most common first. With kind=param and diagram, block, param: the names an expression parameter can use (diagram params, the block's inputs, published tags); empty for other parameters."
+    )]
+    async fn suggest(&self, Parameters(a): Parameters<super::suggest::Args>) -> Out {
+        text(super::suggest::answer(&self.state.ws, &self.state.cfg.dir, &a).map_err(ws)?)
+    }
+
+    #[tool(
+        description = "List the guided lessons: name, title, goal, number of steps, kind (build, or run_only for a lesson on a run-only model) and whether any number in it is marked unverified."
+    )]
+    async fn lessons_list(&self) -> Out {
+        text(json!(actions::lessons_list()))
+    }
+
+    #[tool(
+        description = "A lesson as a learner sees it: its steps (what to do, why, the checks, how many hints), its sources and how it is scored. No reference solution and no hint text."
+    )]
+    async fn lesson_get(&self, Parameters(a): Parameters<LessonName>) -> Out {
+        text(json!(actions::lesson_get(&a.name).map_err(lesson_err)?))
+    }
+
+    #[tool(
+        description = "Start a lesson: creates the working copy `lesson-<name>` (a diagram, or a model for a run-only lesson) for the learner to build in (edit it like any diagram). Refused when that name is taken, so earlier work is never overwritten."
+    )]
+    async fn lesson_start(&self, Parameters(a): Parameters<LessonName>) -> Out {
+        text(json!(
+            actions::lesson_start(&self.state.ws, &a.name).map_err(lesson_err)?
+        ))
+    }
+
+    #[tool(
+        description = "A hint for a lesson step, level 1 (a nudge), 2 (where to look) or 3 (the exact thing)."
+    )]
+    async fn lesson_hint(&self, Parameters(a): Parameters<LessonHintArgs>) -> Out {
+        let hint = actions::lesson_hint(&a.name, a.step, a.level).map_err(lesson_err)?;
+        text(json!({ "hint": hint }))
+    }
+
+    #[tool(
+        description = "Check the learner's diagram `lesson-<name>` against a step: one result per check with ok, the blocks it concerns and a detail when red. A missing tag is a red check, not an error."
+    )]
+    async fn lesson_check(&self, Parameters(a): Parameters<LessonStep>) -> Out {
+        let src = (self.state.ws.lock().unwrap())
+            .source(&actions::lesson_diagram(&a.name))
+            .map_err(ws)?
+            .0;
+        let dir = self.state.cfg.dir.clone();
+        let results = blocking(move || actions::lesson_check(src, &dir, &a.name, a.step))
+            .await?
+            .map_err(lesson_err)?;
+        text(json!({ "results": results }))
+    }
+
+    #[tool(
+        description = "The edit operations that solve a lesson step (the reference). Apply them with edit_diagram. The only way the reference is revealed: use it when the learner asks to be shown."
+    )]
+    async fn lesson_show(&self, Parameters(a): Parameters<LessonStep>) -> Out {
+        text(json!({ "ops": actions::lesson_show(&a.name, a.step).map_err(lesson_err)? }))
+    }
+
+    #[tool(
+        description = "The computed starting diagram of a lesson step (the lesson's start plus every earlier step's reference). Returns it without changing the learner's diagram; replace_diagram applies it."
+    )]
+    async fn lesson_reset(&self, Parameters(a): Parameters<LessonStep>) -> Out {
+        text(json!({ "diagram": actions::lesson_reset(&a.name, a.step).map_err(lesson_err)? }))
+    }
+
+    #[tool(
+        description = "Score the learner's diagram `lesson-<name>` against the lesson's reference and any published benchmark; says whether it beats the reference by more than the lesson's margin."
+    )]
+    async fn lesson_score(&self, Parameters(a): Parameters<LessonName>) -> Out {
+        actions::lesson_can_score(&a.name).map_err(lesson_err)?;
+        let d = self.snapshot(&actions::lesson_diagram(&a.name))?;
+        let dir = self.state.cfg.dir.clone();
+        let s = blocking(move || actions::lesson_score(&d, &dir, &a.name))
+            .await?
+            .map_err(lesson_err)?;
+        text(json!(s))
+    }
+
+    #[tool(
+        description = "List the files in the workspace (diagrams and run-only models) with their revision, block count (0 for a model) and kind (diagram or model)."
+    )]
     async fn list_diagrams(&self) -> Out {
         text(json!(self.state.ws.lock().unwrap().list()))
     }
@@ -296,9 +433,9 @@ impl StudioMcp {
         description = "List a diagram's published tags in publish order: kind (analog or binary), whether it is writable, its min and max (null when unlimited) and, when not writable, why. Fails with the issues when the diagram does not load."
     )]
     async fn list_tags(&self, Parameters(a): Parameters<Name>) -> Out {
-        let d = self.snapshot(&a.name)?;
+        let (src, _) = self.state.ws.lock().unwrap().source(&a.name).map_err(ws)?;
         let dir = self.state.cfg.dir.clone();
-        match blocking(move || actions::tags(&d, &dir)).await? {
+        match blocking(move || actions::tags(src, &dir)).await? {
             Ok(tags) => text(json!({ "tags": tags })),
             Err(i) => Err(json!({ "issues": [i] }).to_string()),
         }
@@ -308,14 +445,14 @@ impl StudioMcp {
         description = "Start a live run of a diagram: the model steps in real time (1.0x) on the server, whatever else is connected, until run_stop, the diagram's deletion or the server exits. One run per diagram, four at a time. Uses the diagram as it is now. Returns the tags (kind, writable, min, max) that run_write accepts."
     )]
     async fn run_start(&self, Parameters(a): Parameters<RunStartArgs>) -> Out {
-        let (d, rev) = self.state.ws.lock().unwrap().get(&a.name).map_err(ws)?;
+        let (src, rev) = self.state.ws.lock().unwrap().source(&a.name).map_err(ws)?;
         let (runs, dir) = (self.state.runs.clone(), self.state.cfg.dir.clone());
         let publish = publish_interval(a.publish_ms);
         let ws = self.state.ws.clone();
         let tags = blocking(move || {
-            let alive = || ws.lock().unwrap().get(&a.name).is_ok();
+            let alive = || ws.lock().unwrap().source(&a.name).is_ok();
             // no tool arms hardware: a run started here never opens a device
-            runs.start(&a.name, &d, rev, &dir, publish, false, alive)
+            runs.start(&a.name, src, rev, &dir, publish, false, alive)
         })
         .await?
         .map_err(run_err)?;
@@ -363,7 +500,7 @@ impl StudioMcp {
         description = "Simulate a diagram for some seconds and return the time axis and one series per tag. Refused writes are listed in `refused`."
     )]
     async fn simulate(&self, Parameters(a): Parameters<SimArgs>) -> Out {
-        let d = self.snapshot(&a.name)?;
+        let (src, _) = self.state.ws.lock().unwrap().source(&a.name).map_err(ws)?;
         let dir = self.state.cfg.dir.clone();
         let req = SimRequest {
             seconds: a.seconds,
@@ -378,7 +515,7 @@ impl StudioMcp {
                 .collect(),
             tags: a.tags,
         };
-        match blocking(move || actions::simulate(&d, &dir, &req)).await? {
+        match blocking(move || actions::simulate(src, &dir, &req)).await? {
             Ok(trace) => text(json!(trace)),
             Err(SimError::Load(issues)) => Err(json!({ "issues": issues }).to_string()),
             Err(SimError::Bad(m)) => Err(m),

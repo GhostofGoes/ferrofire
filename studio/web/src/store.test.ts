@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Diagram, WsEvent } from "./api";
-import { initial, reducer, type Open, type State } from "./store";
+import { initial, reducer, restoreDiagram, type Open, type State } from "./store";
 
 const dg = (n: number): Diagram => ({
   version: 2,
@@ -14,12 +14,18 @@ const ev = (over: Partial<WsEvent>): WsEvent => ({
   name: "a",
   rev: 5,
   kind: "changed",
+  form: "diagram",
   diagram: dg(2),
   ports: { b0: [] },
   error: null,
   ...over,
 });
-const st = (over: Partial<State> = {}): State => ({ ...initial, open: open(4), diagrams: [{ name: "a", rev: 4, blocks: 1 }], ...over });
+const st = (over: Partial<State> = {}): State => ({ ...initial, open: open(4), diagrams: [{ name: "a", rev: 4, blocks: 1, kind: "diagram" }], ...over });
+
+it("a model's change event keeps it a model with no blocks", () => {
+  const s = reducer(initial, { type: "event", event: ev({ name: "m", form: "model", diagram: null, ports: null }) });
+  expect(s.diagrams).toEqual([{ name: "m", rev: 5, blocks: 0, kind: "model" }]);
+});
 
 describe("store", () => {
   it("event with a newer rev replaces the open diagram", () => {
@@ -27,7 +33,7 @@ describe("store", () => {
     expect(s.open).toMatchObject({ rev: 5, ports: { b0: [] } });
     expect(s.open?.diagram.blocks).toHaveLength(2);
     expect(s.open?.issues).toEqual([issue]); // kept; the provider revalidates after the event
-    expect(s.diagrams).toEqual([{ name: "a", rev: 5, blocks: 2 }]);
+    expect(s.diagrams).toEqual([{ name: "a", rev: 5, blocks: 2, kind: "diagram" }]);
   });
 
   it("event with an older or equal rev is ignored", () => {
@@ -52,7 +58,7 @@ describe("store", () => {
   });
 
   it("deleted event for another diagram only drops it from the list", () => {
-    const s = reducer(st({ diagrams: [{ name: "a", rev: 4, blocks: 1 }, { name: "b", rev: 1, blocks: 0 }] }), {
+    const s = reducer(st({ diagrams: [{ name: "a", rev: 4, blocks: 1, kind: "diagram" }, { name: "b", rev: 1, blocks: 0, kind: "diagram" }] }), {
       type: "event",
       event: ev({ name: "b", kind: "deleted", diagram: null }),
     });
@@ -64,7 +70,7 @@ describe("store", () => {
   it("an error event toasts and keeps the diagram", () => {
     const s = reducer(st(), { type: "event", event: ev({ kind: "error", diagram: null, ports: null, error: "bad yaml" }) });
     expect(s.open).toEqual(open(4));
-    expect(s.diagrams).toEqual([{ name: "a", rev: 4, blocks: 1 }]);
+    expect(s.diagrams).toEqual([{ name: "a", rev: 4, blocks: 1, kind: "diagram" }]);
     expect(s.toasts.map((t) => t.text)).toEqual(["a: bad yaml"]);
   });
 
@@ -76,7 +82,7 @@ describe("store", () => {
   });
 
   it("loaded replaces what it carries; a conflict reload toasts", () => {
-    let s = reducer(initial, { type: "loaded", registry: [], diagrams: [{ name: "z", rev: 1, blocks: 0 }] });
+    let s = reducer(initial, { type: "loaded", registry: [], diagrams: [{ name: "z", rev: 1, blocks: 0, kind: "diagram" }] });
     expect(s.diagrams).toHaveLength(1);
     s = reducer(s, { type: "loaded", open: open(9) });
     expect(s.open?.rev).toBe(9);
@@ -96,5 +102,34 @@ describe("store", () => {
     const id = s.toasts[0]!.id;
     expect(reducer(s, { type: "dismiss", id }).toasts).toEqual([]);
     expect(reducer(s, { type: "theme", theme: "dark" }).theme).toBe("dark");
+  });
+});
+
+describe("lesson undo", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("undoLesson_uses_current_rev_and_refuses_stale", async () => {
+    const f = vi.fn(async (_u: string, init: RequestInit) => new Response(JSON.stringify({ rev: 9 }), { status: 200, headers: init.headers }));
+    vi.stubGlobal("fetch", f);
+    expect(await restoreDiagram("lesson-x", dg(1), 8)).toBe(9);
+    expect(f.mock.calls[0]![0]).toBe("/api/diagrams/lesson-x");
+    expect(f.mock.calls[0]![1]).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(f.mock.calls[0]![1].body as string)).toMatchObject({ base_rev: 8 });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "stale", current: 12 }), { status: 409 })));
+    expect(await restoreDiagram("lesson-x", dg(1), 8)).toBe("stale");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
+    await expect(restoreDiagram("lesson-x", dg(1), 8)).rejects.toThrow();
+  });
+
+  it("the undo stack is per diagram, popped from the top, and marks reset when another diagram opens", () => {
+    let s = reducer(initial, { type: "pushUndo", name: "lesson-a", diagram: dg(1) });
+    s = reducer(s, { type: "pushUndo", name: "lesson-a", diagram: dg(2) });
+    expect(s.undoStack.stack).toHaveLength(2);
+    expect(reducer(s, { type: "popUndo", name: "lesson-a" }).undoStack.stack).toHaveLength(1);
+    expect(reducer(s, { type: "popUndo", name: "other" }).undoStack.stack).toHaveLength(2);
+    expect(reducer(s, { type: "pushUndo", name: "lesson-b", diagram: dg(3) }).undoStack).toMatchObject({ name: "lesson-b", stack: [dg(3)] });
+    const m = reducer(st(), { type: "marks", marks: { b0: "ok" } });
+    expect(reducer(m, { type: "loaded", open: { ...open(1), name: "other" } }).marks).toEqual({});
+    expect(reducer(m, { type: "loaded", open: open(5) }).marks).toEqual({ b0: "ok" });
   });
 });

@@ -1,6 +1,9 @@
 //! Actions over a diagram that the HTTP API and the MCP server share: validate, simulate, explain, import, bundle.
 
+use super::lessons::{self as engine, CheckResult, ScoreResult};
+use super::workspace::{Op, Shared, WsError};
 use crate::bundle::{self, Arch};
+use crate::lessons::{self, Lesson, LessonSource, Step, StepKind};
 use crate::model::diagram::{block_ports, import as case_import, to_yaml, Diagram, Dir, PortKind};
 use crate::model::{Kind, Model, Value};
 use crate::power::case::{parse_m, parse_py};
@@ -116,6 +119,46 @@ fn write_value(w: &TimedWrite) -> Result<Value, SimError> {
     }
 }
 
+/// What a run, a simulation or a tag list is made from: a diagram, or the text of a run-only (version 1) model,
+/// which is the file `<name>.yaml` as it is.
+#[derive(Debug, Clone)]
+pub enum Source {
+    Diagram(Diagram),
+    Model { name: String, text: String },
+}
+
+impl From<&Diagram> for Source {
+    fn from(d: &Diagram) -> Source {
+        Source::Diagram(d.clone())
+    }
+}
+
+impl Source {
+    /// The model's step and its substeps per step.
+    fn timing(&self, m: &Model) -> (f64, usize) {
+        match self {
+            Source::Diagram(d) => (d.dt, d.substeps.unwrap_or(1)),
+            Source::Model { .. } => (m.dt, 1),
+        }
+    }
+}
+
+/// `load` for either kind. A model that does not load gets the template's fetch command added when its data file is
+/// missing.
+pub(crate) fn load_source(s: &Source, dir: &Path) -> Result<Model, Issue> {
+    match s {
+        Source::Diagram(d) => load(d, dir),
+        Source::Model { name, text } => Model::load_in(text, Some(dir)).map_err(|m| Issue {
+            block: None,
+            port: None,
+            message: match crate::templates::hint_for(text, dir, name) {
+                Some(h) => format!("{m}\n{h}"),
+                None => m,
+            },
+        }),
+    }
+}
+
 pub(crate) fn load(d: &Diagram, dir: &Path) -> Result<Model, Issue> {
     Model::load_in(&to_yaml(d), Some(dir)).map_err(|message| {
         let (block, port) = attribute(d, &message);
@@ -210,9 +253,11 @@ fn apply_due(m: &mut Model, writes: &mut Writes, now: f64, dt: f64, refused: &mu
     }
 }
 
-pub fn simulate(d: &Diagram, dir: &Path, r: &SimRequest) -> Result<Trace, SimError> {
-    let mut m = load(d, dir).map_err(|i| SimError::Load(vec![i]))?;
-    let steps = step_count(r.seconds, d.dt, d.substeps.unwrap_or(1))?;
+pub fn simulate(src: impl Into<Source>, dir: &Path, r: &SimRequest) -> Result<Trace, SimError> {
+    let src = src.into();
+    let mut m = load_source(&src, dir).map_err(|i| SimError::Load(vec![i]))?;
+    let (dt, substeps) = src.timing(&m);
+    let steps = step_count(r.seconds, dt, substeps)?;
     let tags = pick_tags(&m, &r.tags)?;
     let mut writes = sorted_writes(&r.writes)?.into_iter().peekable();
     let k = steps.div_ceil(MAX_SAMPLES).max(1);
@@ -222,13 +267,13 @@ pub fn simulate(d: &Diagram, dir: &Path, r: &SimRequest) -> Result<Trace, SimErr
         refused: vec![],
     };
     for i in 0..=steps {
-        let now = i as f64 * d.dt;
-        apply_due(&mut m, &mut writes, now, d.dt, &mut out.refused);
+        let now = i as f64 * dt;
+        apply_due(&mut m, &mut writes, now, dt, &mut out.refused);
         if i % k == 0 || i == steps {
             sample(&m, now, &mut out);
         }
         if i < steps {
-            m.step(d.dt);
+            m.step(dt);
         }
     }
     Ok(out)
@@ -280,8 +325,8 @@ fn limit(x: f64) -> Option<f64> {
 
 /// The published tags in publish order, then the model's input tags (sorted) not already listed, with what a write
 /// to each would be judged by.
-pub fn tags(d: &Diagram, dir: &Path) -> Result<Vec<TagInfo>, Issue> {
-    Ok(tags_of(&load(d, dir)?))
+pub fn tags(src: impl Into<Source>, dir: &Path) -> Result<Vec<TagInfo>, Issue> {
+    Ok(tags_of(&load_source(&src.into(), dir)?))
 }
 
 /// `tags` for a model that is already loaded.
@@ -335,6 +380,259 @@ pub fn import(text: &str, fmt: CaseFormat) -> Result<(Diagram, Vec<String>), Str
         case_import::import_case(&case),
         case_import::warnings(&case),
     ))
+}
+
+// ---- lessons ----------------------------------------------------------------------------------------------------
+// The lesson files live in `crate::lessons`, the check engine in `studio::lessons`; this is the one action layer the
+// HTTP routes and the MCP tools both call. The reference solution leaves only through `lesson_show`.
+
+#[derive(Debug, PartialEq)]
+pub enum LessonError {
+    /// No such lesson, step or hint level.
+    NotFound(String),
+    Ws(WsError),
+    /// The lesson or the learner's diagram cannot be run.
+    Failed(String),
+}
+
+impl std::fmt::Display for LessonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Failed(m) => f.write_str(m),
+            Self::Ws(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<WsError> for LessonError {
+    fn from(e: WsError) -> LessonError {
+        LessonError::Ws(e)
+    }
+}
+
+type LessonResult<T> = Result<T, LessonError>;
+
+/// The learner's work: an ordinary workspace diagram.
+pub fn lesson_diagram(name: &str) -> String {
+    format!("lesson-{name}")
+}
+
+fn lesson(name: &str) -> LessonResult<Lesson> {
+    lessons::find(name).ok_or_else(|| LessonError::NotFound(format!("no lesson `{name}`")))
+}
+
+fn step_of(l: &Lesson, n: usize) -> LessonResult<&Step> {
+    l.steps.get(n).ok_or_else(|| {
+        LessonError::NotFound(format!(
+            "lesson `{}` has no step {n} (0 to {})",
+            l.name,
+            l.steps.len().saturating_sub(1)
+        ))
+    })
+}
+
+/// `run_only` when the lesson starts from a model template (no canvas), else `build`.
+pub fn lesson_kind(l: &Lesson) -> &'static str {
+    if lessons::run_only(l) {
+        "run_only"
+    } else {
+        "build"
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LessonSummary {
+    pub name: String,
+    pub title: String,
+    pub goal: String,
+    pub steps: usize,
+    pub kind: &'static str,
+    /// Some number the lesson rests on is marked unverified.
+    pub unverified: bool,
+}
+
+pub fn lessons_list() -> Vec<LessonSummary> {
+    lessons::all()
+        .into_iter()
+        .map(|l| LessonSummary {
+            kind: lesson_kind(&l),
+            unverified: l.sources.values().any(|s| s.unverified),
+            steps: l.steps.len(),
+            name: l.name,
+            title: l.title,
+            goal: l.goal,
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckView {
+    pub text: String,
+    pub blocks: Vec<String>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepView {
+    pub title: String,
+    pub say: String,
+    pub kind: &'static str,
+    pub checks: Vec<CheckView>,
+    /// How many hints there are, never their text.
+    pub hints: usize,
+    pub learn: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublishedView {
+    pub value: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScoreView {
+    pub better: lessons::Better,
+    pub published: Option<PublishedView>,
+}
+
+/// A lesson as a learner may see it: no `show` ops, no `improved`, no reference, no hint text. A separate type, so a
+/// field added to `Lesson` cannot leak by a derive.
+#[derive(Debug, Serialize)]
+pub struct LessonView {
+    pub name: String,
+    pub title: String,
+    pub goal: String,
+    pub kind: &'static str,
+    pub sources: BTreeMap<String, LessonSource>,
+    pub steps: Vec<StepView>,
+    pub score: Option<ScoreView>,
+}
+
+pub fn lesson_get(name: &str) -> LessonResult<LessonView> {
+    let l = lesson(name)?;
+    Ok(LessonView {
+        kind: lesson_kind(&l),
+        steps: l
+            .steps
+            .iter()
+            .map(|s| StepView {
+                title: s.title.clone(),
+                say: s.say.clone(),
+                kind: if s.kind == StepKind::Observe {
+                    "observe"
+                } else {
+                    "build"
+                },
+                checks: s
+                    .checks
+                    .iter()
+                    .map(|c| CheckView {
+                        text: c.text.clone(),
+                        blocks: c.blocks.clone(),
+                        source: c.source.clone(),
+                    })
+                    .collect(),
+                hints: s.hints.len(),
+                learn: s.learn.clone(),
+            })
+            .collect(),
+        score: l.score.as_ref().map(|s| ScoreView {
+            better: s.better,
+            published: s.published.as_ref().map(|p| PublishedView {
+                value: p.value,
+                source: p.source.clone(),
+            }),
+        }),
+        sources: l.sources,
+        name: l.name,
+        title: l.title,
+        goal: l.goal,
+    })
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Started {
+    pub diagram: String,
+    pub rev: u64,
+}
+
+/// Create the learner's diagram `lesson-<name>` from the lesson's start. `Exists` when the name is taken: nothing is
+/// written, so the learner's work is never overwritten.
+pub fn lesson_start(ws: &Shared, name: &str) -> LessonResult<Started> {
+    let l = lesson(name)?;
+    let src = lessons::start_source(&l).map_err(LessonError::Failed)?;
+    let diagram = lesson_diagram(name);
+    let mut ws = ws.lock().unwrap();
+    let rev = match src {
+        Source::Diagram(d) => ws.create(&diagram, Some(d))?,
+        Source::Model { text, .. } => ws.create_model(&diagram, &text)?,
+    };
+    Ok(Started { diagram, rev })
+}
+
+/// A hint of `step`, `level` 1 (a nudge) to 3 (the exact thing).
+pub fn lesson_hint(name: &str, step: usize, level: usize) -> LessonResult<String> {
+    let l = lesson(name)?;
+    let s = step_of(&l, step)?;
+    level
+        .checked_sub(1)
+        .and_then(|i| s.hints.get(i))
+        .cloned()
+        .ok_or_else(|| {
+            LessonError::NotFound(format!("hint level {level} is not 1 to {}", s.hints.len()))
+        })
+}
+
+/// `step`'s checks on `d`, the learner's diagram or run-only model.
+pub fn lesson_check(
+    d: impl Into<Source>,
+    dir: &Path,
+    name: &str,
+    step: usize,
+) -> LessonResult<Vec<CheckResult>> {
+    let l = lesson(name)?;
+    Ok(engine::run_checks(d, dir, step_of(&l, step)?, &l))
+}
+
+/// The step's `show` ops: the only way the reference leaves the server.
+pub fn lesson_show(name: &str, step: usize) -> LessonResult<Vec<Op>> {
+    let l = lesson(name)?;
+    Ok(step_of(&l, step)?.show.clone())
+}
+
+/// The computed start of `step`: the lesson's start plus every earlier step's `show`.
+/// Intended: it serves the reference of steps 0 to `step - 1`, for any `step`, because the learner's progress lives in
+/// the browser and the server cannot tell how far they have got. Only `lesson_show` serves a single step's solution.
+pub fn lesson_reset(name: &str, step: usize) -> LessonResult<Diagram> {
+    let l = lesson(name)?;
+    step_of(&l, step)?;
+    if lessons::run_only(&l) {
+        return Err(LessonError::Failed(format!(
+            "lesson `{name}` has no canvas, so there is nothing to reset"
+        )));
+    }
+    engine::step_start(&l, step).map_err(LessonError::Failed)
+}
+
+/// Ok when the lesson is scored; callers run it before they read the learner's file, so a run-only lesson gets this
+/// refusal and not a model error.
+pub fn lesson_can_score(name: &str) -> LessonResult<()> {
+    let l = lesson(name)?;
+    l.score
+        .as_ref()
+        .map(|_| ())
+        .ok_or_else(|| LessonError::Failed(format!("lesson `{name}` has no score")))
+}
+
+/// The learner's score against the reference solution of the last step.
+pub fn lesson_score(d: &Diagram, dir: &Path, name: &str) -> LessonResult<ScoreResult> {
+    lesson_can_score(name)?;
+    let l = lesson(name)?;
+    let sc = l.score.as_ref().expect("checked by lesson_can_score");
+    let reference =
+        engine::reference_at(&l, l.steps.len().saturating_sub(1)).map_err(LessonError::Failed)?;
+    let ref_value = engine::metric(&reference, dir, sc).map_err(LessonError::Failed)?;
+    engine::score(d, dir, &l, ref_value).map_err(LessonError::Failed)
 }
 
 /// Base executables to bundle into, one per architecture.

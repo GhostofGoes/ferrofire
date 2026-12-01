@@ -18,7 +18,10 @@ use std::time::Duration;
 use tokio_stream::StreamExt;
 use tower::ServiceExt as _;
 
-const TOOLS: [&str; 18] = [
+const TOOLS: [&str; 29] = [
+    "suggest",
+    "list_templates",
+    "create_from_template",
     "list_block_types",
     "list_diagrams",
     "list_tags",
@@ -37,6 +40,14 @@ const TOOLS: [&str; 18] = [
     "run_write",
     "run_stop",
     "run_status",
+    "lessons_list",
+    "lesson_get",
+    "lesson_start",
+    "lesson_hint",
+    "lesson_check",
+    "lesson_show",
+    "lesson_reset",
+    "lesson_score",
 ];
 
 fn dir(t: &str) -> PathBuf {
@@ -66,6 +77,8 @@ fn state(d: &std::path::Path, token: Option<&str>) -> AppState {
             hosts: vec![],
             bases: Bases::default().with_host(),
         }),
+        #[cfg(feature = "elastic")]
+        tutor: Arc::new(ferrofire::studio::tutor::Tutor::new(true, None, None)),
     }
 }
 
@@ -640,4 +653,277 @@ fn instructions_say_where_tags_and_writes_come_from() {
     ] {
         assert!(i.contains(want), "{want}");
     }
+}
+
+#[tokio::test]
+async fn list_templates_and_create_from_template() {
+    let d = dir("tpl");
+    let c = client(state(&d, None)).await;
+    let l = ok(&c, "list_templates", json!({})).await;
+    let names: Vec<_> = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"ieee9") && names.contains(&"waterway"),
+        "{names:?}"
+    );
+    let r = ok(
+        &c,
+        "create_from_template",
+        json!({"template": "waterway", "name": "boat"}),
+    )
+    .await;
+    assert_eq!(
+        (r["rev"].as_u64(), r["kind"].as_str(), r["notice"].is_null()),
+        (Some(1), Some("model"), true)
+    );
+    let r = ok(
+        &c,
+        "create_from_template",
+        json!({"template": "ieee9", "name": "grid"}),
+    )
+    .await;
+    assert_eq!(r["kind"], "diagram");
+    let t = ok(&c, "list_tags", json!({"name": "boat"})).await;
+    assert!(t["tags"].as_array().unwrap().len() > 3);
+    let t = ok(
+        &c,
+        "simulate",
+        json!({"name": "boat", "seconds": 2, "tags": ["boat.location"]}),
+    )
+    .await;
+    assert!(t["t"].as_array().unwrap().len() > 2);
+    let (err, msg) = tool(&c, "edit_diagram", json!({"name": "boat", "ops": []})).await;
+    assert!(err && msg.starts_with("run-only model"), "{msg}");
+    let (err, msg) = tool(
+        &c,
+        "create_from_template",
+        json!({"template": "waterway", "name": "boat"}),
+    )
+    .await;
+    assert!(err && msg.contains("already exists"), "{msg}");
+    let (err, msg) = tool(
+        &c,
+        "create_from_template",
+        json!({"template": "nope", "name": "x"}),
+    )
+    .await;
+    assert!(err && msg.contains("no template `nope`"), "{msg}");
+    let (err, _) = tool(
+        &c,
+        "create_from_template",
+        json!({"template": "waterway", "name": "../x"}),
+    )
+    .await;
+    assert!(err);
+    let l = ok(&c, "list_diagrams", json!({})).await;
+    assert_eq!(l.as_array().unwrap().len(), 2);
+    assert_eq!(l[0]["kind"], "model");
+}
+
+#[tokio::test]
+async fn lesson_tools_listed() {
+    let c = client(state(&dir("llist"), None)).await;
+    let names: Vec<String> = c
+        .list_all_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for t in [
+        "lessons_list",
+        "lesson_get",
+        "lesson_start",
+        "lesson_hint",
+        "lesson_check",
+        "lesson_show",
+        "lesson_reset",
+        "lesson_score",
+    ] {
+        assert!(names.iter().any(|n| n == t), "{t}");
+    }
+}
+
+/// What the HTTP route answers.
+async fn http_json(a: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let r = a.clone().oneshot(req).await.unwrap();
+    let st = r.status();
+    let b = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    (st, serde_json::from_slice(&b).unwrap())
+}
+
+#[tokio::test]
+async fn lesson_tools_match_the_http_routes() {
+    let d = dir("lparity");
+    let st = state(&d, None);
+    let a = app(st.clone());
+    let c = client(st).await;
+    let n = json!({"name": "tank-to-quadruple"});
+    let at = |step: u64| json!({"name": "tank-to-quadruple", "step": step});
+    let l = "/api/lessons/tank-to-quadruple";
+
+    let v = ok(&c, "lessons_list", json!({})).await;
+    assert_eq!(v, http_json(&a, "GET", "/api/lessons").await.1);
+    let v = ok(&c, "lesson_get", n.clone()).await;
+    assert_eq!(v, http_json(&a, "GET", l).await.1);
+    for level in 1..=3u64 {
+        let v = ok(
+            &c,
+            "lesson_hint",
+            json!({"name": "tank-to-quadruple", "step": 0, "level": level}),
+        )
+        .await;
+        assert_eq!(
+            v,
+            http_json(&a, "GET", &format!("{l}/steps/0/hints/{level}"))
+                .await
+                .1
+        );
+    }
+    let v = ok(&c, "lesson_show", at(0)).await;
+    assert_eq!(
+        v,
+        http_json(&a, "POST", &format!("{l}/steps/0/show")).await.1
+    );
+    let v = ok(&c, "lesson_reset", at(2)).await;
+    assert_eq!(
+        v,
+        http_json(&a, "POST", &format!("{l}/steps/2/reset")).await.1
+    );
+
+    // start over MCP, then the HTTP face sees the diagram and refuses a second start
+    let v = ok(&c, "lesson_start", n.clone()).await;
+    assert_eq!(v, json!({"diagram": "lesson-tank-to-quadruple", "rev": 1}));
+    assert_eq!(
+        http_json(&a, "POST", &format!("{l}/start")).await.0,
+        StatusCode::CONFLICT
+    );
+    let (err, msg) = tool(&c, "lesson_start", n.clone()).await;
+    assert!(err && msg.contains("already exists"), "{msg}");
+
+    let v = ok(&c, "lesson_check", at(0)).await;
+    assert_eq!(
+        v,
+        http_json(&a, "POST", &format!("{l}/steps/0/check")).await.1
+    );
+    assert!(v["results"][0]["text"].is_string());
+    let (err, _) = tool(&c, "lesson_score", n.clone()).await;
+    assert!(err, "a blank learner diagram has no tags to score");
+    assert_eq!(
+        http_json(&a, "POST", &format!("{l}/score")).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    for (name, args) in [
+        ("lesson_get", json!({"name": "nope"})),
+        ("lesson_show", at(99)),
+        ("lesson_reset", at(99)),
+        ("lesson_check", at(99)),
+        (
+            "lesson_hint",
+            json!({"name": "tank-to-quadruple", "step": 0, "level": 4}),
+        ),
+    ] {
+        let (err, msg) = tool(&c, name, args).await;
+        assert!(err && !msg.is_empty(), "{name}: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn run_only_lesson_check_over_mcp_matches_http() {
+    let d = dir("lrunonly");
+    let st = state(&d, None);
+    let a = app(st.clone());
+    let c = client(st).await;
+    let n = json!({"name": "pump-station-trip"});
+    let v = ok(&c, "lesson_start", n).await;
+    assert_eq!(v, json!({"diagram": "lesson-pump-station-trip", "rev": 1}));
+    let v = ok(
+        &c,
+        "lesson_check",
+        json!({"name": "pump-station-trip", "step": 0}),
+    )
+    .await;
+    assert_eq!(
+        v,
+        http_json(&a, "POST", "/api/lessons/pump-station-trip/steps/0/check")
+            .await
+            .1
+    );
+    assert!(
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["ok"] == true),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn suggest_http_equals_mcp() {
+    let d = dir("suggest");
+    let st = state(&d, None);
+    let c = client(st.clone()).await;
+    let a = app(st.clone());
+    let get = |uri: &'static str| {
+        let a = a.clone();
+        async move {
+            let r = a
+                .oneshot(
+                    Request::get(uri)
+                        .header("host", "localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = r.status();
+            (
+                s,
+                serde_json::from_slice::<Value>(&to_bytes(r.into_body(), 1 << 20).await.unwrap())
+                    .unwrap(),
+            )
+        }
+    };
+    let (s, h) = get("/api/suggest?type=constant&port=out").await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    let m = ok(&c, "suggest", json!({"type": "constant", "port": "out"})).await;
+    assert_eq!(h, m);
+    assert!(!h["suggestions"].as_array().unwrap().is_empty());
+    // a missing type is refused on both
+    let (s, _) = get("/api/suggest").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (err, _) = tool(&c, "suggest", json!({})).await;
+    assert!(err);
+    // parameter names: a diagram that does not exist is a 404 / an error; an expression param lists the names
+    let (s, _) = get("/api/suggest?kind=param&diagram=nope&block=e&param=expr").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let y = "version: 2\ndt: 0.1\nparams:\n  kp: 2\nblocks:\n  - {id: e, type: expression, params: {expr: in1, n: 1}}\n";
+    st.ws
+        .lock()
+        .unwrap()
+        .create("g", Some(ferrofire::model::diagram::parse(y).unwrap()))
+        .unwrap();
+    let (s, h) = get("/api/suggest?kind=param&diagram=g&block=e&param=expr").await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    assert_eq!(h, json!({"names": ["in1", "kp"]}));
+    let m = ok(
+        &c,
+        "suggest",
+        json!({"kind": "param", "diagram": "g", "block": "e", "param": "expr"}),
+    )
+    .await;
+    assert_eq!(h, m);
 }

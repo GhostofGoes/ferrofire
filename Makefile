@@ -34,7 +34,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
+.PHONY: siren-check feeder-fixtures ieee13-export ieee123-export ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
 help:    # list targets
 	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -137,6 +137,10 @@ helics: dut   # ferrofire run as a HELICS federate next to a Python controller f
 	sh bench/helics/run.sh
 feeder-fixtures:   # regenerate tests/fixtures/feeder/{ieee13,ieee123}.{feeder,events}.json with OpenDSS in ff-physics:22.04 (tools/dss-export/README.md)
 	sh tools/dss-export/export.sh fixtures
+ieee13-export:   # the IEEE 13-node feeder file (load model 1) into target/ieee13/ for the ieee13 template (git-ignored)
+	sh tools/dss-export/export.sh 13
+ieee123-export:   # the IEEE 123-node feeder file (load model 1) into target/ieee123/ for the ieee123 template (git-ignored)
+	sh tools/dss-export/export.sh 123
 ieee8500-export:   # the IEEE 8500 feeder and events files into target/ieee8500/ (git-ignored; about a minute)
 	sh tools/dss-export/export.sh 8500
 ieee8500: image src-free ieee8500-export   # the IEEE 8500 as a ferrofire model: the #[ignore] 8500 tests, ferrofire check and bench models/ieee8500.yaml --seconds 30 -> docs/bench/results/ieee8500-feeder.md (manual gate, not CI; needs make ieee8500-baseline's json for the side by side)

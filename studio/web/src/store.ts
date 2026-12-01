@@ -1,10 +1,12 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useReducer, useRef, type Dispatch, type ReactNode } from "react";
-import { api, ApiError, type ArrangeReq, type BlockType, type Diagram, type Issue, type Moved, type Op, type Ports, type RunEvent, type Summary, type WsEvent } from "./api";
+import { api, ApiError, type ArrangeReq, type BlockType, type Diagram, type Issue, type Kind, type Moved, type Op, type Ports, type RunEvent, type Summary, type WsEvent } from "./api";
 import { connect } from "./events";
 import { undoOps } from "./graph";
+import { lessonDiagram, pushUndo } from "./lessons";
 import { initTheme, toggleTheme, type Theme } from "./theme";
 
-export interface Open { name: string; rev: number; diagram: Diagram; ports: Ports; issues: Issue[] }
+/** `model` is the text of a run-only model: it has no blocks, and `diagram` is an empty stand-in. */
+export interface Open { name: string; rev: number; diagram: Diagram; ports: Ports; issues: Issue[]; model?: string }
 /** What Undo of an arrange needs: the diagram, the arrange's rev (the `base_rev` of the undo) and what moved. */
 export interface Undo { name: string; rev: number; ops: Op[] }
 export interface Toast { id: number; text: string; undo?: Undo }
@@ -15,6 +17,10 @@ export interface State {
   run?: RunEvent;
   toasts: Toast[];
   theme: Theme;
+  /** green or red per block from the last lesson check of the open diagram */
+  marks: Record<string, "ok" | "fail">;
+  /** the lesson diagram's snapshots from before each accepted edit, newest last */
+  undoStack: { name: string; stack: Diagram[] };
   /** bumped after an arrange, so the canvas fits the new layout */
   fit: number;
 }
@@ -28,9 +34,12 @@ export type Action =
   | { type: "arranged"; text: string; undo: Undo }
   | { type: "dismiss"; id: number }
   | { type: "dismissUndo"; name: string; rev: number }
+  | { type: "marks"; marks: Record<string, "ok" | "fail"> }
+  | { type: "pushUndo"; name: string; diagram: Diagram }
+  | { type: "popUndo"; name: string }
   | { type: "theme"; theme: Theme };
 
-export const initial: State = { registry: [], diagrams: [], toasts: [], theme: "light", fit: 0 };
+export const initial: State = { registry: [], diagrams: [], toasts: [], theme: "light", marks: {}, undoStack: { name: "", stack: [] }, fit: 0 };
 
 let nextToast = 1;
 const withToast = (s: State, text: string): State => ({ ...s, toasts: [...s.toasts, { id: nextToast++, text }] });
@@ -40,7 +49,7 @@ function summaries(list: Summary[], e: WsEvent): Summary[] {
   const rest = list.filter((d) => d.name !== e.name);
   if (e.kind === "deleted") return rest;
   const old = list.find((d) => d.name === e.name);
-  const row = { name: e.name, rev: e.rev, blocks: e.diagram?.blocks.length ?? old?.blocks ?? 0 };
+  const row = { name: e.name, rev: e.rev, blocks: e.diagram?.blocks.length ?? old?.blocks ?? 0, kind: e.form };
   return e.kind === "error" && old ? list : [...rest, row].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -60,9 +69,19 @@ function onEvent(s: State, e: WsEvent): State {
 
 export function reducer(s: State, a: Action): State {
   switch (a.type) {
+    case "marks":
+      return { ...s, marks: a.marks };
+    case "pushUndo": {
+      const old = s.undoStack.name === a.name ? s.undoStack.stack : [];
+      return { ...s, undoStack: { name: a.name, stack: pushUndo(old, a.diagram) } };
+    }
+    case "popUndo":
+      return s.undoStack.name === a.name ? { ...s, undoStack: { name: a.name, stack: s.undoStack.stack.slice(0, -1) } } : s;
     case "loaded":
       return {
         ...s,
+        // check marks belong to the diagram they were computed for
+        marks: a.open && a.open.name !== s.open?.name ? {} : s.marks,
         registry: a.registry ?? s.registry,
         diagrams: a.diagrams ?? s.diagrams,
         open: a.open === undefined ? s.open : (a.open ?? undefined),
@@ -98,9 +117,21 @@ export function reducer(s: State, a: Action): State {
 
 /** Load a diagram with its ports and validation issues. */
 export async function loadOpen(name: string): Promise<Open> {
-  const d = await api<{ diagram: Diagram; rev: number; ports: Ports }>("GET", `/api/diagrams/${enc(name)}`);
+  const d = await api<{ kind: Kind; text?: string; diagram: Diagram; rev: number; ports: Ports }>("GET", `/api/diagrams/${enc(name)}`);
+  // ponytail: a model's dt is not sent, so the live panel's "of N ms" shows the stand-in's; the server could send it
+  if (d.kind === "model") return { name, rev: d.rev, diagram: { version: 1, dt: 0.1, blocks: [], wires: [] }, ports: {}, issues: [], model: d.text };
   const v = await api<{ issues: Issue[] }>("POST", `/api/diagrams/${enc(name)}/validate`);
   return { name, rev: d.rev, diagram: d.diagram, ports: d.ports, issues: v.issues };
+}
+
+/** Put `d` back as the whole diagram of `name` at `base`. "stale" when the server has moved on (409): nothing is written. */
+export async function restoreDiagram(name: string, d: Diagram, base: number): Promise<number | "stale"> {
+  try {
+    return (await api<{ rev: number }>("PUT", `/api/diagrams/${enc(name)}`, { diagram: d, base_rev: base })).rev;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) return "stale";
+    throw e;
+  }
 }
 
 /** The reply of `ops`; `moved` only when an arrange ran. */
@@ -117,10 +148,15 @@ interface Store {
   arrange(req: ArrangeReq): Promise<void>;
   /** Put an arrange back, if nothing else has been edited since. */
   undo(u: Undo): Promise<void>;
+  /** Lesson diagram: put the newest snapshot back at the current rev; a stale rev is refused with a toast. */
+  undoLesson(): Promise<void>;
+  /** Lesson diagram: replace the whole diagram (Reset to step start); the diagram it replaces goes on the undo stack. */
+  restore(d: Diagram): Promise<void>;
   toggleTheme(): void;
 }
 
 const enc = encodeURIComponent;
+const isLesson = (name: string) => name.startsWith(lessonDiagram(""));
 
 const Ctx = createContext<Store | null>(null);
 
@@ -190,6 +226,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const known = useRef<{ name: string; rev: number } | undefined>(undefined);
   const run = useCallback(
     async (ops: Op[], opts: { base?: number; conflict?: string; done?(r: Edited, o: Open): void } = {}) => {
+      // the previous edit's reload may not have been rendered yet: wait for the canvas to reach its rev, so the undo snapshot is the diagram this edit starts from
+      for (let i = 0; i < 50 && known.current && latest.current.open?.name === known.current.name && latest.current.open.rev < known.current.rev; i++) await new Promise((r) => setTimeout(r, 0));
       const o = latest.current.open;
       if (!o) return;
       const here = () => latest.current.open?.name === o.name;
@@ -198,6 +236,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const r = await api<Edited>("POST", `/api/diagrams/${enc(o.name)}/ops`, { ops, base_rev: base });
         known.current = { name: o.name, rev: r.rev };
         own.current = new Set([...own.current].filter((x) => x >= r.rev - 20)).add(r.rev);
+        if (isLesson(o.name)) dispatch({ type: "pushUndo", name: o.name, diagram: o.diagram });
         // normally the change event has brought the canvas to r.rev already; if not, fetch it
         if (here() && (latest.current.open?.rev ?? 0) < r.rev) await open(o.name);
         opts.done?.(r, o);
@@ -255,6 +294,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }),
     [enqueue],
   );
+
+  // whole-diagram writes of the lesson diagram, one at a time with the ops, from the rev the editor knows
+  const replaceWith = useCallback(
+    (d: Diagram, after: (o: Open) => void) => {
+      const p = queue.current.then(async () => {
+        const o = latest.current.open;
+        if (!o || !isLesson(o.name)) return;
+        try {
+          const base = known.current?.name === o.name ? Math.max(known.current.rev, o.rev) : o.rev;
+          const r = await restoreDiagram(o.name, d, base);
+          if (r === "stale") return fail(new ApiError(409, "Can't undo: the diagram changed elsewhere since"));
+          known.current = { name: o.name, rev: r };
+          own.current = new Set([...own.current].filter((x) => x >= r - 20)).add(r);
+          after(o);
+          await open(o.name);
+        } catch (e) {
+          fail(e);
+        }
+      });
+      queue.current = p;
+      return p;
+    },
+    [fail, open],
+  );
+  const undoLesson = useCallback(async () => {
+    const { name, stack } = latest.current.undoStack;
+    const top = stack[stack.length - 1];
+    if (top === undefined || latest.current.open?.name !== name) return;
+    await replaceWith(top, (o) => dispatch({ type: "popUndo", name: o.name }));
+  }, [replaceWith]);
+  const restore = useCallback((d: Diagram) => replaceWith(d, (o) => dispatch({ type: "pushUndo", name: o.name, diagram: o.diagram })), [replaceWith]);
 
   // the whole picture again: on first load, after a resync and after a reconnect
   const reload = useCallback(
@@ -318,6 +388,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     edit,
     arrange,
     undo,
+    undoLesson,
+    restore,
     toggleTheme: () => dispatch({ type: "theme", theme: toggleTheme() }),
   };
   return createElement(Ctx.Provider, { value }, children);

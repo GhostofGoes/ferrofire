@@ -1,0 +1,283 @@
+# Lesson 1: one tank to the quadruple-tank process (Johansson 2000).
+# Numbers: areas, outlet areas, pump gains, valve splits and printed levels are the paper's P- values (p. 457). The
+# closed forms in the checks are worked out from equation (1) in the check text or here, never fitted to a run.
+#   one tank, steady:   q = a sqrt(2 g h)  ->  h = (q / a)^2 / (2 g),  q = k v = 3.33 * 3.00 = 9.99 cm3/s,  h = 10.0906 cm
+#   two tanks in series (step 3): tank 3 gets pump 2 (3.35 * 3.00 = 10.05 cm3/s) -> h3 = 10.2121 cm; tank 1 gets both
+#     pumps (20.04 cm3/s) -> h1 = 40.6050 cm
+#   four tanks (step 4), inflows (cm3/s) with gamma1 0.70, gamma2 0.60: tank 1 = 0.7*9.99 + 0.4*10.05 = 11.013,
+#     tank 2 = 0.6*10.05 + 0.3*9.99 = 9.027, tank 3 = 0.4*10.05 = 4.02, tank 4 = 0.3*9.99 = 2.997
+#     -> h = 12.2630, 12.7832, 1.6339, 1.4090 cm
+# Unverified: the p. 457 values (areas, gains, valve splits, printed levels and the 4.7 percent imbalance) were taken
+# from the templates plan Task 5 and its tests, not re-read from the paper, so `johansson` and `johansson_levels` are
+# both marked unverified. The paper gives no PI gains; kp 3 and ki 0.05 are this lesson's own (see `own_run`).
+# Tolerances: 1 percent on every closed form (the run settles for 1500 s, 24 time constants of the slowest tank, so
+# the settling error is far under 0.01 percent; 1 percent is the printed precision of the paper's gains). The
+# comparison with the paper's printed levels (step 5) uses 2 percent on tanks 1, 2 and 4, which the paper's own
+# flows balance to within 1.5 percent (tank residuals -1.2, -0.2, -0.3 percent), and a band around the paper's
+# tank 3 that is its own 4.7 +/- 0.3 percent flow imbalance: steady h3 = 1.8 * (1 - r)^2 for r = 0.044 .. 0.050 is
+# 1.6245 .. 1.6451 cm, so value 1.6348, tol 0.0103. That band is never loosened.
+# Settle band 2 percent (the usual settling criterion); the run is sampled every 0.3 s, so a settle time is good to
+# 0.3 s, 0.13 percent of the reference's 235 s, and the score margin of 1 percent is above that noise.
+name: tank-to-quadruple
+title: One tank to the quadruple-tank process
+goal: >-
+  Build one leaking tank and see why its level goes with the square of the inflow. Then link tanks until you have the
+  four-tank process that control engineers use as a test bench, and compare your levels with the ones the paper printed.
+start: {kind: empty}
+sources:
+  johansson:
+    cite: "K. H. Johansson, The quadruple-tank process: a multivariable laboratory process with an adjustable zero, IEEE Trans. Control Systems Technology 8(3), 456-465, May 2000, DOI 10.1109/87.845876"
+    locator: "p. 457, equation (1) and the P- operating-point table, as quoted in the templates plan Task 5; the paper itself was not re-read for this lesson"
+    unverified: true
+    licence: equations and parameter values cited; no text or figures copied
+  johansson_levels:
+    cite: "Johansson 2000 as above: the printed P- levels 12.4, 12.7, 1.8, 1.4 cm and the 4.7 percent (+/- 0.3) flow imbalance at tank 3"
+    locator: "p. 457, P- operating-point table, as quoted in the templates plan Task 5 (docs/superpowers/plans/2026-11-28-templates.md); the paper itself was not re-read for this lesson"
+    unverified: true
+  own_run:
+    cite: "Measured on this lesson's own reference diagram (step 4). The paper gives no settling time and no PI gains."
+    locator: "step 4 reference, tank 1 filling from empty"
+    unverified: true
+steps:
+  - title: One tank, one pump
+    say: >-
+      A tank fills from a pump and leaks out of a hole in the bottom. The leak speeds up as the water gets deeper
+      (Torricelli: outflow = a * sqrt(2 g h)), so the level climbs until the leak equals the pump and then stops.
+      Build it. Set the diagram parameters A1 = 28 (tank area, cm2), a1 = 0.071 (outlet area, cm2), g = 981 (cm/s2)
+      and k1 = 3.33 (cm3/s per volt, the pump gain). Add an input with the tag pump1.v (volts, default 3), a gain of
+      k1 to turn volts into a flow, an expression for the level's rate of change, an integrator that starts at 0 and
+      cannot go below 0, and an output with the tag tank1.level.
+    kind: build
+    show:
+      - {op: set_model, dt: 0.1, params: [[A1, 28], [a1, 0.071], [g, 981], [k1, 3.33]]}
+      - {op: add_block, id: pump1, type: input, params: {tag: pump1.v, kind: analog, default: 3, min: 0, max: 10}, at: [0, 0]}
+      - {op: add_block, id: flow1, type: gain, params: {gain: k1}, at: [160, 0]}
+      - {op: add_block, id: dh1, type: expression, params: {"n": 2, expr: "(in1 - a1*sqrt(2*g*max(in2, 0)))/A1"}, at: [320, 0]}
+      - {op: add_block, id: tank1, type: integrator, params: {k: 1, init: 0, min: 0}, at: [520, 0]}
+      - {op: add_block, id: level1, type: output, params: {tag: tank1.level}, at: [700, 0]}
+      - {op: connect, from: pump1.out, to: flow1.in}
+      - {op: connect, from: flow1.out, to: dh1.in1}
+      - {op: connect, from: tank1.out, to: dh1.in2}
+      - {op: connect, from: dh1.out, to: tank1.in}
+      - {op: connect, from: tank1.out, to: level1.in}
+    checks:
+      - {text: The diagram loads and runs, validates: true}
+      - text: There is an integrator holding the water level
+        has_block: {type: integrator}
+      - text: "The level settles at the closed form (q / a)^2 / (2 g) = 10.09 cm for 3 V of pump"
+        source: johansson
+        blocks: [tank1]
+        assert: {simulate: {seconds: 1500}, tag: tank1.level, stat: final, op: approx, value: 10.09, tol: 1%}
+    hints:
+      - Water in minus water out is the rate of change of the level times the tank area. What block adds up a rate over time?
+      - The expression block takes the pump flow as in1 and the level as in2, so the leak can depend on the level.
+      - "Expression: (in1 - a1*sqrt(2*g*max(in2, 0)))/A1, wired pump1.v -> gain k1 -> in1, integrator output -> in2 and back into the integrator input."
+    learn: >-
+      A leak that grows with depth is a feedback loop: the tank settles where the leak matches the inflow, and no
+      controller is needed.
+
+  - title: Change the inflow
+    kind: observe
+    say: >-
+      Nothing to build here. Write pump1.v = 6 (double the voltage) and watch tank1.level; then write 1.5 (half).
+      Double the flow does not double the level.
+    show: []
+    checks:
+      - text: Twice the pump voltage settles the level at four times, 40.36 cm
+        source: johansson
+        assert: {simulate: {seconds: 1500, writes: [{t: 0, tag: pump1.v, value: 6}]}, tag: tank1.level, stat: final, op: approx, value: 40.36, tol: 1%}
+      - text: Half the pump voltage settles the level at a quarter, 2.52 cm
+        source: johansson
+        assert: {simulate: {seconds: 1500, writes: [{t: 0, tag: pump1.v, value: 1.5}]}, tag: tank1.level, stat: final, op: approx, value: 2.52, tol: 1%}
+    hints:
+      - Look at the level on the plot after each write, not at the voltage.
+      - The leak is a square root of the level, so the level is the flow squared.
+      - Double the flow gives four times the level, half the flow a quarter.
+    learn: >-
+      Flow goes as the square root of the level, so level goes as the square of the flow. A small change in pump
+      power makes a bigger change in how full the tank is.
+
+  - title: A second tank in series
+    say: >-
+      Put a second tank above the first, fed by its own pump, and let it drain into tank 1. Add parameters A3 = 28,
+      a3 = 0.071 and k2 = 3.35, an input pump2.v (default 3), a gain k2, a second level integrator, an output
+      tank3.level, and change tank 1's rate expression so it also takes in what tank 3 leaks (the paper calls the
+      upper tanks 3 and 4, so this one is tank 3).
+    show:
+      - {op: set_model, params: [[A1, 28], [a1, 0.071], [g, 981], [k1, 3.33], [A3, 28], [a3, 0.071], [k2, 3.35]]}
+      - {op: add_block, id: pump2, type: input, params: {tag: pump2.v, kind: analog, default: 3, min: 0, max: 10}, at: [0, 200]}
+      - {op: add_block, id: flow2, type: gain, params: {gain: k2}, at: [160, 200]}
+      - {op: add_block, id: dh3, type: expression, params: {"n": 2, expr: "(in1 - a3*sqrt(2*g*max(in2, 0)))/A3"}, at: [320, 200]}
+      - {op: add_block, id: tank3, type: integrator, params: {k: 1, init: 0, min: 0}, at: [520, 200]}
+      - {op: add_block, id: level3, type: output, params: {tag: tank3.level}, at: [700, 200]}
+      - {op: set_params, id: dh1, params: {"n": 3, expr: "(in1 + a3*sqrt(2*g*max(in3, 0)) - a1*sqrt(2*g*max(in2, 0)))/A1"}}
+      - {op: connect, from: pump2.out, to: flow2.in}
+      - {op: connect, from: flow2.out, to: dh3.in1}
+      - {op: connect, from: tank3.out, to: dh3.in2}
+      - {op: connect, from: dh3.out, to: tank3.in}
+      - {op: connect, from: tank3.out, to: level3.in}
+      - {op: connect, from: tank3.out, to: dh1.in3}
+    checks:
+      - {text: The diagram loads and runs, validates: true}
+      - text: Two integrators, one per tank
+        has_block: {type: integrator, min: 2}
+      - text: Tank 3's level is wired into tank 1's rate expression
+        wired: {from: integrator.out, to: expression.in3}
+      - text: "Tank 3 settles at 10.21 cm (its pump alone, 10.05 cm3/s)"
+        source: johansson
+        blocks: [tank3]
+        assert: {simulate: {seconds: 1500}, tag: tank3.level, stat: final, op: approx, value: 10.21, tol: 1%}
+      - text: "Tank 1 settles at 40.61 cm (both pumps, 20.04 cm3/s, flow through it)"
+        source: johansson
+        blocks: [tank1]
+        assert: {simulate: {seconds: 1500}, tag: tank1.level, stat: final, op: approx, value: 40.61, tol: 1%}
+    hints:
+      - Copy what you built for tank 1. Tank 3 has no tank above it, so its expression only has the pump flow and its own level.
+      - Tank 1's expression needs a third input, the level of tank 3, because tank 3's leak is a flow into tank 1.
+      - "Tank 1: (in1 + a3*sqrt(2*g*max(in3, 0)) - a1*sqrt(2*g*max(in2, 0)))/A1 with n = 3 and tank3's integrator output on in3."
+    learn: >-
+      A tank's outflow is the next tank's inflow. At steady state, everything that goes in comes out, so tank 1 now
+      carries both pumps' flow and sits much higher.
+
+  - title: Two pumps and a valve split
+    say: >-
+      The real process splits each pump's flow with a three-way valve: a fraction gamma goes to a lower tank and the
+      rest to the upper tank above the other lower tank. Pump 1 sends gamma1 (0.70) to tank 1 and the rest to tank 4,
+      which drains into tank 2; pump 2 sends gamma2 (0.60) to tank 2 and the rest to tank 3, which drains into
+      tank 1. Add tanks 2 and 4 (A2 = A4 = 32, a2 = a4 = 0.057), inputs valve.gamma1 and valve.gamma2, the splits, and
+      outputs tank2.level and tank4.level. This is the paper's equation (1).
+    show:
+      - {op: set_model, params: [[A1, 28], [a1, 0.071], [g, 981], [k1, 3.33], [A3, 28], [a3, 0.071], [k2, 3.35], [A2, 32], [a2, 0.057], [A4, 32], [a4, 0.057]]}
+      - {op: add_block, id: gamma1, type: input, params: {tag: valve.gamma1, kind: analog, default: 0.7, min: 0, max: 1}, at: [0, 400]}
+      - {op: add_block, id: gamma2, type: input, params: {tag: valve.gamma2, kind: analog, default: 0.6, min: 0, max: 1}, at: [0, 480]}
+      - {op: add_block, id: to1, type: product, params: {"n": 2}, at: [240, 80]}
+      - {op: add_block, id: to4, type: expression, params: {"n": 2, expr: "(1 - in1)*in2"}, at: [240, 140]}
+      - {op: add_block, id: to2, type: product, params: {"n": 2}, at: [240, 280]}
+      - {op: add_block, id: to3, type: expression, params: {"n": 2, expr: "(1 - in1)*in2"}, at: [240, 340]}
+      - {op: add_block, id: dh2, type: expression, params: {"n": 3, expr: "(in1 + a4*sqrt(2*g*max(in3, 0)) - a2*sqrt(2*g*max(in2, 0)))/A2"}, at: [320, 560]}
+      - {op: add_block, id: dh4, type: expression, params: {"n": 2, expr: "(in1 - a4*sqrt(2*g*max(in2, 0)))/A4"}, at: [320, 680]}
+      - {op: add_block, id: tank2, type: integrator, params: {k: 1, init: 0, min: 0}, at: [520, 560]}
+      - {op: add_block, id: tank4, type: integrator, params: {k: 1, init: 0, min: 0}, at: [520, 680]}
+      - {op: add_block, id: level2, type: output, params: {tag: tank2.level}, at: [700, 560]}
+      - {op: add_block, id: level4, type: output, params: {tag: tank4.level}, at: [700, 680]}
+      - {op: disconnect, from: flow1.out, to: dh1.in1}
+      - {op: disconnect, from: flow2.out, to: dh3.in1}
+      - {op: connect, from: gamma1.out, to: to1.in1}
+      - {op: connect, from: flow1.out, to: to1.in2}
+      - {op: connect, from: to1.out, to: dh1.in1}
+      - {op: connect, from: gamma1.out, to: to4.in1}
+      - {op: connect, from: flow1.out, to: to4.in2}
+      - {op: connect, from: to4.out, to: dh4.in1}
+      - {op: connect, from: gamma2.out, to: to2.in1}
+      - {op: connect, from: flow2.out, to: to2.in2}
+      - {op: connect, from: to2.out, to: dh2.in1}
+      - {op: connect, from: gamma2.out, to: to3.in1}
+      - {op: connect, from: flow2.out, to: to3.in2}
+      - {op: connect, from: to3.out, to: dh3.in1}
+      - {op: connect, from: tank2.out, to: dh2.in2}
+      - {op: connect, from: tank4.out, to: dh2.in3}
+      - {op: connect, from: tank4.out, to: dh4.in2}
+      - {op: connect, from: dh2.out, to: tank2.in}
+      - {op: connect, from: dh4.out, to: tank4.in}
+      - {op: connect, from: tank2.out, to: level2.in}
+      - {op: connect, from: tank4.out, to: level4.in}
+    checks:
+      - {text: The diagram loads and runs, validates: true}
+      - text: Four integrators, one per tank
+        has_block: {type: integrator, min: 4}
+      - text: "Tank 1 settles at 12.26 cm (inflow 0.7*9.99 + 0.4*10.05 = 11.013 cm3/s)"
+        source: johansson
+        blocks: [tank1]
+        assert: {simulate: {seconds: 1500}, tag: tank1.level, stat: final, op: approx, value: 12.263, tol: 1%}
+      - text: "Tank 2 settles at 12.78 cm (inflow 0.6*10.05 + 0.3*9.99 = 9.027 cm3/s)"
+        source: johansson
+        blocks: [tank2]
+        assert: {simulate: {seconds: 1500}, tag: tank2.level, stat: final, op: approx, value: 12.783, tol: 1%}
+      - text: "Tank 3 settles at 1.63 cm (inflow 0.4*10.05 = 4.02 cm3/s)"
+        source: johansson
+        blocks: [tank3]
+        assert: {simulate: {seconds: 1500}, tag: tank3.level, stat: final, op: approx, value: 1.634, tol: 1%}
+      - text: "Tank 4 settles at 1.41 cm (inflow 0.3*9.99 = 2.997 cm3/s)"
+        source: johansson
+        blocks: [tank4]
+        assert: {simulate: {seconds: 1500}, tag: tank4.level, stat: final, op: approx, value: 1.409, tol: 1%}
+    hints:
+      - Each pump now feeds two tanks. A product block gives gamma times the flow; "one minus gamma" times the flow is the rest.
+      - "Tank 1 gets gamma1 of pump 1 and tank 3's leak; tank 2 gets gamma2 of pump 2 and tank 4's leak; tank 3 gets (1 - gamma2) of pump 2; tank 4 gets (1 - gamma1) of pump 1."
+      - "Disconnect the pump flows from tank 1 and tank 3, then send them through a product (gamma * flow) or an expression ((1 - in1) * in2) first."
+    learn: >-
+      Each pump reaches both lower tanks, one directly and one through an upper tank. Moving the valves changes how
+      the two loops interact, which is what makes this process a favourite test for multivariable control.
+
+  - title: Compare with the paper
+    kind: observe
+    say: >-
+      The paper prints the levels it measured at its P- operating point: 12.4, 12.7, 1.8 and 1.4 cm. Run your
+      process and compare. Tanks 1, 2 and 4 agree within about a percent. Tank 3 is lower than printed, and that is
+      not your mistake: the paper's own printed flows are 4.7 percent out of balance at tank 3 (the printed inflow
+      supports a steady level of 1.63 cm, not 1.8), so the check here expects 4.7 percent, plus or minus 0.3, not zero.
+    show: []
+    checks:
+      - text: Tank 1 is within 2 percent of the printed 12.4 cm
+        source: johansson_levels
+        assert: {simulate: {seconds: 1500}, tag: tank1.level, stat: final, op: approx, value: 12.4, tol: 2%}
+      - text: Tank 2 is within 2 percent of the printed 12.7 cm
+        source: johansson_levels
+        assert: {simulate: {seconds: 1500}, tag: tank2.level, stat: final, op: approx, value: 12.7, tol: 2%}
+      - text: "Tank 3 sits at 1.635 cm, because the paper's printed data are 4.7 percent (+/- 0.3) out of balance there; the printed 1.8 cm is not a steady level"
+        source: johansson_levels
+        blocks: [tank3]
+        assert: {simulate: {seconds: 1500}, tag: tank3.level, stat: final, op: approx, value: 1.6348, tol: 0.0103}
+      - text: Tank 4 is within 2 percent of the printed 1.4 cm
+        source: johansson_levels
+        assert: {simulate: {seconds: 1500}, tag: tank4.level, stat: final, op: approx, value: 1.4, tol: 2%}
+    hints:
+      - Read the final value of each level from your run and set it next to the paper's numbers.
+      - The paper's numbers are measured at the lab, so they are not exactly a steady state of its own equation.
+      - Tank 3's printed 1.8 cm is the odd one out, by 4.7 percent in flow. Trust the equation here.
+    learn: >-
+      Checking a model against published data is not the same as expecting a perfect match. Here the data themselves
+      are slightly inconsistent, and knowing by how much is part of the answer.
+
+  - title: Can you settle faster?
+    kind: observe
+    say: >-
+      Filling from empty, open loop, tank 1 takes about four minutes to settle within 2 percent. Try to beat it with a
+      PI controller: an input h1.sp for the level you want, an error (setpoint minus level), a PID block, and the
+      pump voltage as the bias, limited to 0 to 10 V. The score compares your settling time with the open-loop
+      reference (and, if you choose your own gains, those gains are your own: the paper gives none). Show me has no
+      steps for this one: the PI loop is the challenge, and the lesson holds its own solution only to score you.
+    show: []
+    checks:
+      - text: "Open loop, tank 1 takes under 300 s to settle within 2 percent when filling from empty"
+        source: own_run
+        blocks: [tank1]
+        assert: {simulate: {seconds: 1500}, tag: tank1.level, stat: settle_s(0.02), op: lt, value: 300}
+    hints:
+      - A PI controller turns the level error into a pump voltage, so it can push hard while the tank is far from its target.
+      - "Error = h1.sp - tank1.level into a pid block (kp, ki, kd = 0, limits -10 to 10), added to the manual pump voltage, then a saturation block from 0 to 10."
+      - "Try kp = 3 and ki = 0.05, a setpoint of 12.26, and send the saturation output to the pump flow gain in place of the pump voltage."
+    learn: >-
+      Feedback can beat the plant's own time constant by pushing harder at the start, but it can overshoot, and a pump
+      has limits. Settling fast means choosing gains, not just adding a controller.
+score:
+  metric:
+    tag: tank1.level
+    stat: settle_s(0.02)
+    simulate: {seconds: 1500}
+  better: lower
+  margin: 0.01
+improved:
+  - {op: add_block, id: setpoint, type: input, params: {tag: h1.sp, kind: analog, default: 12.26, min: 0}, at: [0, -120]}
+  - {op: add_block, id: err, type: sum, params: {signs: "+-"}, at: [160, -120]}
+  - {op: add_block, id: pi1, type: pid, params: {kp: 3, ki: 0.05, kd: 0, tf: 1, min: -10, max: 10}, at: [300, -120]}
+  - {op: add_block, id: bias, type: sum, params: {signs: "++"}, at: [440, -60]}
+  - {op: add_block, id: limit, type: saturation, params: {min: 0, max: 10}, at: [560, -60]}
+  - {op: disconnect, from: pump1.out, to: flow1.in}
+  - {op: connect, from: setpoint.out, to: err.in1}
+  - {op: connect, from: tank1.out, to: err.in2}
+  - {op: connect, from: err.out, to: pi1.in}
+  - {op: connect, from: pump1.out, to: bias.in1}
+  - {op: connect, from: pi1.out, to: bias.in2}
+  - {op: connect, from: bias.out, to: limit.in}
+  - {op: connect, from: limit.out, to: flow1.in}

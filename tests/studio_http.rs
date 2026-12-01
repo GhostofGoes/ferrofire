@@ -74,6 +74,8 @@ fn state_in(d: &std::path::Path, token: Option<&str>, hosts: &[&str], bases: Bas
             hosts: hosts.iter().map(|s| s.to_string()).collect(),
             bases,
         }),
+        #[cfg(feature = "elastic")]
+        tutor: Arc::new(ferrofire::studio::tutor::Tutor::new(true, None, None)),
     }
 }
 
@@ -153,7 +155,10 @@ async fn crud_round_trip() {
     assert_eq!((s, v), (StatusCode::OK, json!({"rev": 1})));
     assert!(d.join("a.yaml").exists());
     let (_, v) = call(&app, "GET", "/api/diagrams", None).await;
-    assert_eq!(v, json!([{"name": "a", "rev": 1, "blocks": 0}]));
+    assert_eq!(
+        v,
+        json!([{"name": "a", "rev": 1, "blocks": 0, "kind": "diagram"}])
+    );
     let (s, v) = call(&app, "GET", "/api/diagrams/a", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
@@ -1470,4 +1475,382 @@ async fn arrange_with_stale_rev_is_409() {
     )
     .await;
     assert_eq!((s, v["current"].clone()), (StatusCode::CONFLICT, json!(2)));
+}
+
+#[tokio::test]
+async fn templates_list_has_every_template() {
+    let (app, _, _) = app("tpl-list");
+    let (s, v) = call(&app, "GET", "/api/templates", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let want: Vec<_> = ferrofire::templates::all()
+        .iter()
+        .map(|t| t.manifest.name.clone())
+        .collect();
+    assert_eq!(names, want);
+    let w = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "waterway")
+        .unwrap();
+    assert_eq!(
+        (w["category"].as_str(), w["form"].as_str()),
+        (Some("water"), Some("model"))
+    );
+    for k in ["title", "description", "source", "try_first"] {
+        assert!(!w[k].is_null(), "{k}");
+    }
+    assert_eq!(w["needs_data"], false);
+}
+
+#[tokio::test]
+async fn new_from_template_creates_a_diagram_for_ieee9() {
+    let (app, _, d) = app("tpl-9");
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/templates/ieee9/new",
+        Some(json!({"name": "grid"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["rev"].as_u64(), v["kind"].as_str(), v["notice"].is_null()),
+        (Some(1), Some("diagram"), true)
+    );
+    assert!(d.join("grid.yaml").exists());
+    let (s, v) = call(&app, "GET", "/api/diagrams/grid", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["diagram"]["version"], 2);
+    let (_, l) = call(&app, "GET", "/api/diagrams", None).await;
+    assert_eq!(l[0]["kind"], "diagram");
+    assert!(l[0]["blocks"].as_u64().unwrap() > 10);
+}
+
+#[tokio::test]
+async fn new_from_template_creates_a_model_for_waterway_and_it_runs_and_has_tags() {
+    let (app, _, d) = app("tpl-w");
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/templates/waterway/new",
+        Some(json!({"name": "boat"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["kind"], "model");
+    let (_, l) = call(&app, "GET", "/api/diagrams", None).await;
+    assert_eq!(
+        (l[0]["kind"].as_str(), l[0]["blocks"].as_u64()),
+        (Some("model"), Some(0))
+    );
+    let (s, g) = call(&app, "GET", "/api/diagrams/boat", None).await;
+    assert_eq!((s, g["kind"].as_str()), (StatusCode::OK, Some("model")));
+    assert!(g["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("# template: waterway\n"));
+    let (s, t) = call(&app, "GET", "/api/diagrams/boat/tags", None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert!(
+        t["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["tag"] == "lowergate.open"),
+        "{t}"
+    );
+    let (s, sim) = call(
+        &app,
+        "POST",
+        "/api/diagrams/boat/simulate",
+        Some(json!({"seconds": 5, "tags": ["boat.location"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sim}");
+    assert!(sim["series"]["boat.location"].as_array().unwrap().len() > 2);
+    let (s, r) = call(&app, "POST", "/api/diagrams/boat/run", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(r["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["tag"] == "boat.location"));
+    let (s, _) = call(&app, "DELETE", "/api/diagrams/boat/run", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, "DELETE", "/api/diagrams/boat", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!d.join("boat.yaml").exists());
+}
+
+#[tokio::test]
+async fn new_from_template_rejects_bad_name_and_taken_name_without_writing() {
+    let (app, _, d) = app("tpl-bad");
+    make(&app, "taken", LAG).await;
+    let before = listing(&d);
+    for n in ["../x", "A b", "", &"a".repeat(65)] {
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/templates/waterway/new",
+            Some(json!({"name": n})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{n}: {v}");
+    }
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/templates/waterway/new",
+        Some(json!({"name": "taken"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/templates/nope/new",
+        Some(json!({"name": "x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/templates/waterway/new",
+        Some(json!({"name": "ok"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/templates/ieee9/new",
+        Some(json!({"name": "ok"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let mut after = listing(&d);
+    after.retain(|f| f != "ok.yaml");
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn ops_on_a_model_is_409() {
+    let (app, _, _) = app("tpl-409");
+    call(
+        &app,
+        "POST",
+        "/api/templates/waterway/new",
+        Some(json!({"name": "boat"})),
+    )
+    .await;
+    for (m, p, b) in [
+        ("POST", "ops", Some(json!({"ops": []}))),
+        ("POST", "validate", None),
+        ("POST", "bundle", Some(json!({"arch": host_arch()}))),
+        ("GET", "explain?tag=boat.location", None),
+        ("PUT", "", Some(json!({"diagram": dj(LAG)}))),
+    ] {
+        let uri = format!("/api/diagrams/boat/{p}");
+        let uri = uri.trim_end_matches('/');
+        let (s, v) = call(&app, m, uri, b).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{m} {p}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().starts_with("run-only model"),
+            "{v}"
+        );
+    }
+}
+
+// ---- lessons ----------------------------------------------------------------------------------------------------
+
+const L: &str = "/api/lessons/tank-to-quadruple";
+
+#[tokio::test]
+async fn a_run_only_lesson_starts_as_a_model_and_checks_green_over_http() {
+    let (a, _, _) = app("lessonrunonly");
+    let u = "/api/lessons/pump-station-trip";
+    let (c, v) = call(&a, "GET", u, None).await;
+    assert_eq!((c, &v["kind"]), (StatusCode::OK, &json!("run_only")));
+    let (c, s) = call(&a, "POST", &format!("{u}/start"), Some(json!({}))).await;
+    assert_eq!(
+        (c, &s),
+        (
+            StatusCode::OK,
+            &json!({"diagram": "lesson-pump-station-trip", "rev": 1})
+        )
+    );
+    let (c, r) = call(&a, "POST", &format!("{u}/steps/0/check"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+    let results = r["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty() && results.iter().all(|x| x["ok"] == true),
+        "{r}"
+    );
+}
+
+#[tokio::test]
+async fn lesson_routes_round_trip_start_check_show_check_green() {
+    let (a, st, _) = app("lessons");
+    let (c, l) = call(&a, "GET", "/api/lessons", None).await;
+    assert_eq!(c, StatusCode::OK);
+    let names: Vec<_> = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].clone())
+        .collect();
+    assert!(names.contains(&json!("tank-to-quadruple")), "{names:?}");
+    let (c, v) = call(&a, "GET", L, None).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(!v.to_string().contains("add_block"), "{v}");
+
+    // not started yet: checking has no diagram to read
+    let (c, _) = call(&a, "POST", &format!("{L}/steps/0/check"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+
+    let (c, s) = call(&a, "POST", &format!("{L}/start"), Some(json!({}))).await;
+    assert_eq!(
+        (c, &s),
+        (
+            StatusCode::OK,
+            &json!({"diagram": "lesson-tank-to-quadruple", "rev": 1})
+        )
+    );
+    let (c, _) = call(&a, "POST", &format!("{L}/start"), Some(json!({}))).await;
+    assert_eq!(
+        c,
+        StatusCode::CONFLICT,
+        "a second start must not overwrite the learner's work"
+    );
+
+    let (c, r) = call(&a, "POST", &format!("{L}/steps/0/check"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(
+        r["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["ok"] == false),
+        "{r}"
+    );
+
+    let (c, sh) = call(&a, "POST", &format!("{L}/steps/0/show"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    let ops = sh["ops"].clone();
+    assert!(ops.as_array().unwrap().len() > 1);
+    let (c, e) = call(
+        &a,
+        "POST",
+        "/api/diagrams/lesson-tank-to-quadruple/ops",
+        Some(json!({"ops": ops, "base_rev": 1})),
+    )
+    .await;
+    assert_eq!(c, StatusCode::OK, "{e}");
+    let (c, r) = call(&a, "POST", &format!("{L}/steps/0/check"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(
+        r["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["ok"] == true),
+        "{r}"
+    );
+
+    let (c, h) = call(&a, "GET", &format!("{L}/steps/0/hints/2"), None).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(h["hint"].as_str().unwrap().contains("expression"), "{h}");
+
+    let (c, rs) = call(&a, "POST", &format!("{L}/steps/2/reset"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(rs["diagram"]["blocks"].as_array().unwrap().len() > 1);
+    // reset only computes: the learner's own diagram is untouched
+    assert_eq!(
+        st.ws
+            .lock()
+            .unwrap()
+            .get("lesson-tank-to-quadruple")
+            .unwrap()
+            .1,
+        2
+    );
+
+    let (c, sc) = call(&a, "POST", &format!("{L}/score"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK, "{sc}");
+    assert!(sc["yours"].is_number() && sc["reference"].is_number());
+}
+
+#[tokio::test]
+async fn malformed_paths_and_bodies_answer_with_a_json_error_sentence() {
+    let (a, _, _) = app("rawerr");
+    let (c, v) = call(&a, "GET", "/api/lessons/x/steps/x/hints/1", None).await;
+    assert_eq!(c, StatusCode::BAD_REQUEST);
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("the request is not valid: "), "{e}");
+    let (c, v) = call(&a, "POST", &format!("{L}/score"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "{v}");
+    let (c, v) = call(
+        &a,
+        "POST",
+        "/api/lessons/pump-station-trip/score",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(c, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"], "lesson `pump-station-trip` has no score");
+    let (c, v) = call(
+        &a,
+        "POST",
+        "/api/lessons/pump-station-trip/steps/0/reset",
+        None,
+    )
+    .await;
+    assert_eq!(c, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        v["error"],
+        "lesson `pump-station-trip` has no canvas, so there is nothing to reset"
+    );
+}
+
+#[tokio::test]
+async fn hint_level_4_and_step_out_of_range_are_404() {
+    let (a, _, _) = app("lessons404");
+    for u in [
+        format!("{L}/steps/0/hints/4"),
+        format!("{L}/steps/0/hints/0"),
+        format!("{L}/steps/99/hints/1"),
+        "/api/lessons/nope".to_string(),
+    ] {
+        let (c, v) = call(&a, "GET", &u, None).await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{u} {v}");
+        assert!(v["error"].is_string());
+    }
+    let (c, _) = call(&a, "POST", &format!("{L}/start"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    for u in ["steps/99/show", "steps/99/reset", "steps/99/check"] {
+        let (c, _) = call(&a, "POST", &format!("{L}/{u}"), Some(json!({}))).await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{u}");
+    }
+    for u in ["/api/lessons/nope/start", "/api/lessons/nope/score"] {
+        let (c, _) = call(&a, "POST", u, Some(json!({}))).await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{u}");
+    }
+}
+
+#[tokio::test]
+async fn a_lesson_score_on_a_broken_learner_diagram_is_422_not_a_crash() {
+    let (a, _, _) = app("lessonscore");
+    let (c, _) = call(&a, "POST", &format!("{L}/start"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::OK);
+    let (c, v) = call(&a, "POST", &format!("{L}/score"), Some(json!({}))).await;
+    assert_eq!(c, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v["error"].is_string());
 }

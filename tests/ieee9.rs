@@ -199,25 +199,168 @@ fn warnings_flag_what_the_import_drops() {
     use ferrofire::model::diagram::import::warnings;
     let mut c = case9();
     assert!(warnings(&c).is_empty());
+    // carried over now: bus shunts, a transformer's charging b and a baseMVA other than 100
     c.bus[8][case::BS] = 19.0;
-    c.gen[0][case::GEN_STATUS] = 0.0;
-    c.branch[0][case::BR_STATUS] = 0.0;
     c.branch[1][case::TAP] = 1.05;
     c.branch[1][case::BR_B] = 0.1;
     c.base_mva = 50.0;
-    assert_eq!(warnings(&c).len(), 5);
+    assert!(warnings(&c).is_empty());
+    c.gen[0][case::GEN_STATUS] = 0.0;
+    c.branch[0][case::BR_STATUS] = 0.0;
+    assert_eq!(warnings(&c).len(), 2);
     c.bus[7][case::BUS_TYPE] = case::NONE;
-    assert_eq!(warnings(&c).len(), 6);
+    assert_eq!(warnings(&c).len(), 3);
 }
 
 #[test]
 fn import_case_subcommand_warns_on_stderr() {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/golden/case14.py");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let src = std::fs::read_to_string(dir.join("../../golden/case9.py"))
+        .or_else(|_| {
+            std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/golden/case9.py"),
+            )
+        })
+        .unwrap();
+    let p = dir.join("case9-offline-branch.py");
+    // branch 9-4 out of service
+    std::fs::write(
+        &p,
+        src.replace(
+            "0.176, 250, 250, 250, 0, 0, 1,",
+            "0.176, 250, 250, 250, 0, 0, 0,",
+        ),
+    )
+    .unwrap();
     let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrofire"))
         .arg("import-case")
         .arg(&p)
         .output()
         .unwrap();
     assert!(o.status.success());
-    assert!(String::from_utf8(o.stderr).unwrap().contains("bus shunt"));
+    assert!(String::from_utf8(o.stderr)
+        .unwrap()
+        .contains("offline branch"));
+}
+
+/// The diagram's solved voltages and angles against the solver on `want`, at the golden tolerances.
+fn assert_import_solves_like(imported: &case::Case, want: &case::Case, tol: (f64, f64)) {
+    let m = Model::load(&to_yaml(&import_case(imported))).unwrap();
+    let p = Power::new(want.clone(), Islands::Fail, false, &[], &[]).unwrap();
+    for b in &want.bus {
+        let i = b[case::BUS_I] as i64;
+        for (f, tol) in [("voltage", tol.0), ("angle", tol.1)] {
+            let tag = format!("bus-{i}.{f}");
+            let w = p.get(p.tag_index(&tag).unwrap());
+            assert!((analog(&m, &tag) - w).abs() < tol, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn bus_shunts_are_carried_over_case14_matches_pypower_with_its_shunt() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/golden");
+    let c = case::load_file(&root.join("case14.py")).unwrap();
+    assert!(
+        c.bus.iter().any(|b| b[case::BS] != 0.0),
+        "case14 has a shunt"
+    );
+    let golden: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("case14.json")).unwrap()).unwrap();
+    let m = Model::load(&to_yaml(&import_case(&c))).unwrap();
+    for i in 1..=14 {
+        for (f, key, tol) in [("voltage", "VM", 1e-4), ("angle", "VA", 1e-3)] {
+            let tag = format!("bus-{i}.{f}");
+            let want = golden[key][i - 1].as_f64().unwrap();
+            assert!((analog(&m, &tag) - want).abs() < tol, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn a_transformers_charging_b_is_carried_over() {
+    let mut c = case9();
+    c.branch[1][case::TAP] = 1.05;
+    c.branch[1][case::BR_B] = -0.2;
+    let with_b = import_case(&c);
+    assert!(with_b.blocks.iter().any(|b| b.id == "transformer_4_5"));
+    assert_import_solves_like(&c, &c, (1e-6, 1e-4));
+    // and it matters: dropping b moves a voltage by more than the tolerance
+    let mut nob = c.clone();
+    nob.branch[1][case::BR_B] = 0.0;
+    let p = Power::new(nob, Islands::Fail, false, &[], &[]).unwrap();
+    let m = Model::load(&to_yaml(&with_b)).unwrap();
+    let d = (analog(&m, "bus-5.voltage") - p.get(p.tag_index("bus-5.voltage").unwrap())).abs();
+    assert!(d > 1e-3, "{d}");
+}
+
+#[test]
+fn a_base_mva_other_than_100_is_rescaled_exactly() {
+    let c9 = case9();
+    // the same network written on a 50 MVA base: per-unit impedances halve, susceptances double
+    let mut c = c9.clone();
+    c.base_mva = 50.0;
+    for b in &mut c.branch {
+        b[case::BR_R] *= 0.5;
+        b[case::BR_X] *= 0.5;
+        b[case::BR_B] *= 2.0;
+    }
+    assert_import_solves_like(&c, &c, (1e-6, 1e-4));
+    assert_import_solves_like(&c, &c9, (1e-6, 1e-4));
+    let d = import_case(&c);
+    let l = d.blocks.iter().find(|b| b.id == "line_4_5").unwrap();
+    let r = match l.params["r"] {
+        ferrofire::model::diagram::Param::Num(r) => r,
+        _ => panic!(),
+    };
+    assert!((r - 0.017).abs() < 1e-12, "{r}");
+}
+
+fn start_va(c: &case::Case, bus: i64) -> Option<f64> {
+    use ferrofire::model::diagram::Param;
+    let d = import_case(c);
+    let b = d
+        .blocks
+        .iter()
+        .find(|b| b.id == format!("bus_{bus}"))
+        .unwrap();
+    match b.params.get("va") {
+        Some(Param::Num(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+#[test]
+fn start_angles_follow_the_transformer_shifts_down_from_the_slack() {
+    let mut c = case9();
+    c.branch[0][case::SHIFT] = 30.0; // 1-4
+    c.branch[3][case::SHIFT] = 30.0; // 3-6: bus 3 leads bus 6 by 30
+    assert_eq!(start_va(&c, 1), None, "the slack keeps its own angle (0)");
+    assert_eq!(start_va(&c, 4), Some(-30.0));
+    assert_eq!(start_va(&c, 5), Some(-30.0));
+    assert_eq!(start_va(&c, 9), Some(-30.0));
+    assert_eq!(start_va(&c, 6), Some(-30.0));
+    assert_eq!(
+        start_va(&c, 3),
+        None,
+        "reached backwards from bus 6: -30 + 30 = 0, the default"
+    );
+    assert_eq!(start_va(&c, 7), Some(-30.0));
+}
+
+#[test]
+fn start_angles_are_left_alone_without_shifts_or_with_the_cases_own_angles() {
+    let mut c = case9();
+    assert_eq!(start_va(&c, 4), None);
+    c.branch[0][case::SHIFT] = 30.0;
+    c.bus[4][case::VA] = -3.0;
+    assert_eq!(
+        start_va(&c, 4),
+        None,
+        "a case with its own angles keeps them"
+    );
+    assert_eq!(start_va(&c, 5), Some(-3.0));
+    c.branch[0][case::BR_STATUS] = 0.0; // the shifted branch is out of service
+    c.bus[4][case::VA] = 0.0;
+    assert_eq!(start_va(&c, 4), None);
 }

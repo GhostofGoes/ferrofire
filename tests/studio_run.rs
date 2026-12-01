@@ -1,8 +1,10 @@
 //! The live run: `Runs` driven directly, with a broadcast receiver standing in for the event stream.
 
 use ferrofire::model::diagram::{parse, Diagram};
-use ferrofire::studio::run::{guarded, publish_interval, watch_deleted, RunError, RunEvent, Runs};
-use ferrofire::studio::workspace::{Event, EventKind};
+use ferrofire::studio::run::{
+    check_tag_count, guarded, publish_interval, watch_deleted, RunError, RunEvent, Runs,
+};
+use ferrofire::studio::workspace::{Event, EventKind, Kind};
 use ferrofire::studio::{state, StudioArgs};
 use serde_json::json;
 use std::path::PathBuf;
@@ -427,6 +429,7 @@ fn change(name: &str, kind: EventKind) -> Event {
         name: name.into(),
         rev: 1,
         kind,
+        form: Kind::Diagram,
         diagram: None,
         ports: None,
         error: None,
@@ -475,4 +478,43 @@ fn a_diagram_deleted_while_starting_leaves_no_run() {
     assert!(r.status("a").is_none());
     let last = drain(&mut rx).pop().unwrap();
     assert_eq!(last.stopped.as_deref(), Some("deleted"));
+}
+
+#[test]
+fn refuses_a_model_over_50000_tags() {
+    assert_eq!(check_tag_count(50_000), Ok(()));
+    let RunError::Refused(m) = check_tag_count(50_001).unwrap_err() else {
+        panic!("not refused")
+    };
+    assert!(
+        m.contains("ferrofire run") && m.contains("ferrofire top") && m.contains("50001"),
+        "{m}"
+    );
+    assert_eq!(check_tag_count(0), Ok(()));
+}
+
+#[test]
+fn a_run_only_model_runs() {
+    use ferrofire::studio::actions::Source;
+    let (r, _rx) = runs();
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+    let text = std::fs::read_to_string(m.join("waterway.yaml")).unwrap();
+    let src = Source::Model {
+        name: "w".into(),
+        text,
+    };
+    let tags = r.start("w", src, 1, &m, pub100(), false, || true).unwrap();
+    assert!(tags.iter().any(|t| t.tag == "boat.location"));
+    nap(0.5);
+    assert!(r.status("w").unwrap().ports.is_empty());
+    r.stop("w", "stopped").unwrap();
+    // a model that does not load names the problem
+    let bad = Source::Model {
+        name: "w".into(),
+        text: "version: 1\ndt: 0.1\nbogus: 1\n".into(),
+    };
+    assert!(matches!(
+        r.start("w", bad, 1, &m, pub100(), false, || true),
+        Err(RunError::Load(_))
+    ));
 }

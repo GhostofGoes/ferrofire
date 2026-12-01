@@ -21,7 +21,7 @@ export function BlockNode({ id, data, selected }: NodeProps<BlockNodeT>) {
       <Handle key={suffix} id={"t" + suffix} type="source" position={position} title="t · terminal" className={`h-terminal${data.badPorts.includes("t") ? " bad" : ""}`} />
     );
     return (
-      <div className={`node bar${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}`} style={{ "--c": groupColor(group), width: data.bar } as React.CSSProperties} title={`${id} · ${data.type}`}>
+      <div className={`node bar${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}${data.mark ? ` mark-${data.mark}` : ""}`} style={{ "--c": groupColor(group), width: data.bar } as React.CSSProperties} title={`${id} · ${data.type}`}>
         <span className="id">{id}</span>
         {handle("", Position.Top)}
         {handle("#b", Position.Bottom)}
@@ -41,7 +41,7 @@ export function BlockNode({ id, data, selected }: NodeProps<BlockNodeT>) {
   }
   return (
     <div
-      className={`node${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}`}
+      className={`node${selected ? " picked" : ""}${data.messages.length ? " bad" : ""}${data.mark ? ` mark-${data.mark}` : ""}`}
       style={{ "--c": groupColor(group), height: 64 } as React.CSSProperties}
     >
       <div className="id">{id}</div>

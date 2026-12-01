@@ -3,8 +3,12 @@
 pub mod actions;
 pub mod assets;
 pub mod http;
+pub mod lessons;
 pub mod mcp;
 pub mod run;
+pub mod suggest;
+#[cfg(feature = "elastic")]
+pub mod tutor;
 pub mod workspace;
 
 use actions::Bases;
@@ -77,6 +81,12 @@ pub fn state(args: &StudioArgs) -> Result<AppState, String> {
     Ok(AppState {
         ws,
         runs,
+        #[cfg(feature = "elastic")]
+        tutor: Arc::new(tutor::Tutor::new(
+            args.listen.ip().is_loopback(),
+            std::env::var("FERROFIRE_AI_KEY").ok(),
+            std::env::var("FERROFIRE_TUTOR_MODEL").ok(),
+        )),
         cfg: Arc::new(Config {
             dir: args.dir.clone(),
             token: args.token.clone(),
@@ -103,9 +113,11 @@ pub fn run(args: StudioArgs) -> Result<(), String> {
         rescan(&st);
         // no graceful shutdown of the server: /api/events streams never end, so it would hang; every edit is already on disk.
         // A stop signal instead ends every run, so each device gets its `safe` values before the process exits.
+        // the peer address is what decides whether the tutor accepts a key
+        let app = http::router_with(st.clone(), mcp::route(st.clone()));
         let served = axum::serve(
             listener,
-            http::router_with(st.clone(), mcp::route(st.clone())),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
         );
         let r = tokio::select! {
             r = served => r.map_err(|e| e.to_string()),

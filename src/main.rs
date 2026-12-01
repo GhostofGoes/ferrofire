@@ -88,6 +88,11 @@ enum Cmd {
     /// Serve a directory of block diagrams over a JSON API and live events
     #[cfg(feature = "studio")]
     Studio(ferrofire::studio::StudioArgs),
+    /// Check the guided lessons
+    #[cfg(feature = "studio")]
+    Lesson(ferrofire::lessons::Cli),
+    /// List the starter templates, or write one into a directory
+    Template(ferrofire::templates::Cli),
     /// Print a shell completion script
     Completions { shell: clap_complete::Shell },
 }
@@ -139,6 +144,9 @@ fn offline(cmd: Cmd) -> Option<Cmd> {
         Cmd::Explain { path, tag } => explain(&path, &tag),
         Cmd::Completions { shell } => completions(shell),
         Cmd::ImportCase { path } => import_case(&path),
+        Cmd::Template(a) => ferrofire::templates::main(a),
+        #[cfg(feature = "studio")]
+        Cmd::Lesson(a) => ferrofire::lessons::main(a),
         Cmd::Bundle {
             model,
             target,

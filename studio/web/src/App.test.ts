@@ -13,7 +13,7 @@ vi.mock("./Canvas", () => ({ Canvas: ({ open }: { open: { name: string; diagram:
 vi.mock("./events", () => ({ connect: (_e: unknown, r: () => void) => (queueMicrotask(r), () => {}) }));
 
 const dg = { version: 2, dt: 0.01, blocks: [{ id: "b0", type: "gain" }], wires: [] };
-let list: { name: string; rev: number; blocks: number }[];
+let list: { name: string; rev: number; blocks: number; kind: string }[];
 let host: HTMLElement;
 let root: ReturnType<typeof createRoot>;
 
@@ -25,18 +25,19 @@ const change = (el: Element, value: string, proto: unknown) =>
 
 beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-  list = [{ name: "a", rev: 1, blocks: 1 }];
+  list = [{ name: "a", rev: 1, blocks: 1, kind: "diagram" }, { name: "m", rev: 2, blocks: 0, kind: "model" }];
   h.api.mockReset();
   h.api.mockImplementation(async (m: string, p: string, b?: { name: string }) => {
     if (p === "/api/blocks") return [{ name: "gain", group: "hardware", doc: "", ports: [], params: [] }];
     if (p.endsWith("/hardware/check")) return { devices: [{ block: "b0", endpoint: "127.0.0.1:1", ok: true, outputs: [], watchdog: false, inputs: [] }] };
     if (p === "/api/diagrams" && m === "POST") {
-      list = [...list, { name: b!.name, rev: 1, blocks: 0 }];
+      list = [...list, { name: b!.name, rev: 1, blocks: 0, kind: "diagram" }];
       return { rev: 1 };
     }
     if (p === "/api/diagrams") return list;
     if (p.endsWith("/validate")) return { issues: [] };
-    return { diagram: dg, rev: 1, ports: {} };
+    if (p === "/api/diagrams/m") return { kind: "model", rev: 2, text: "version: 1\n" };
+    return { kind: "diagram", diagram: dg, rev: 1, ports: {} };
   });
   host = document.createElement("div");
   root = createRoot(host);
@@ -52,6 +53,22 @@ describe("App", () => {
     await change(host.querySelector("select")!, "a", HTMLSelectElement.prototype);
     expect(host.textContent).toContain("a: 1 blocks");
     expect(host.textContent).toContain("rev 1");
+  });
+
+  it("a run-only model shows its text and offers Run but no editing", async () => {
+    await change(host.querySelector("select")!, "m", HTMLSelectElement.prototype);
+    expect(host.querySelector("[aria-label='Model text']")!.textContent).toBe("version: 1\n");
+    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons).toContain("▶ Run live");
+    for (const gone of ["Validate", "Simulate"]) expect(buttons).not.toContain(gone);
+    expect(host.querySelector(".pill")).toBeNull();
+  });
+
+  it("New from template opens the dialog", async () => {
+    h.api.mockImplementation(async (_m: string, p: string) => (p === "/api/templates" ? [] : p === "/api/blocks" ? [] : list));
+    const b = [...host.querySelectorAll("button")].find((x) => x.textContent === "New from template…")!;
+    await act(async () => b.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(host.querySelector("[aria-label='New from template']")).not.toBeNull();
   });
 
   it("New... asks for a name, creates the diagram and opens it", async () => {
