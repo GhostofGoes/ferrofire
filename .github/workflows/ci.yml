@@ -40,10 +40,14 @@ jobs:
       - name: Format, clippy, dryer, cargo-deny
         run: make TARGET_VOLUME=0 fmt-check lint dry deny
       - name: Prune workspace artefacts from the cache
+        id: prune
+        # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
+        continue-on-error: true
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: tools/ci-prune-target.sh target-linux
       - name: Save the dependency build cache
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' && steps.prune.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux
@@ -69,10 +73,14 @@ jobs:
       - name: Tests under coverage, then the CRAP gate
         run: make TARGET_VOLUME=0 crap
       - name: Prune workspace artefacts from the cache
+        id: prune
+        # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
+        continue-on-error: true
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: tools/ci-prune-target.sh target-linux
       - name: Save the dependency build cache
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' && steps.prune.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux
@@ -101,10 +109,14 @@ jobs:
       - name: Fuzz smoke run (10 s per target, built once)
         run: make TARGET_VOLUME=0 fuzz-smoke-ci
       - name: Prune workspace artefacts from the cache
+        id: prune
+        # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
+        continue-on-error: true
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: tools/ci-prune-target.sh target-linux
       - name: Save the dependency build cache
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' && steps.prune.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux
@@ -160,10 +172,14 @@ jobs:
       - name: Build the studio binary
         run: cargo build --release --locked
       - name: Prune workspace artefacts from the cache
+        id: prune
+        # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
+        continue-on-error: true
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: tools/ci-prune-target.sh target/release
       - name: Save the dependency build cache
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' && steps.prune.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/release
