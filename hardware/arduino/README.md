@@ -97,7 +97,7 @@ Nothing on the rig is a power circuit. Keep every pin within 0 to 3.3 V; the ana
 
 An NVIDIA Jetson Orin Nano Super is linux/arm64, the platform ferrofire already builds for in the ff-rust container (Ubuntu 22.04, the same glibc as JetPack 6).
 
-1. Build: `make hil-arduino-fake` builds `target-linux/release/ferrofire` (or `docker run ... ff-rust:22.04 cargo build --release --bin ferrofire`); or install Rust on the Jetson
+1. Build: `make hil-arduino-fake` builds `target-linux/release/ferrofire` and copies it to the host (or `docker run ... ff-rust:22.04 cargo build --release --bin ferrofire`, with `-v ff-target-...:/src/target-linux` or `make TARGET_VOLUME=0` so the file lands on the host); or install Rust on the Jetson
    and `cargo build --release` there.
 2. Copy: `scp target-linux/release/ferrofire models/hil-loopback.yaml <user>@<jetson ip>:`.
 3. On the Jetson, edit the `endpoint` in `hil-loopback.yaml` to `<uno q ip>:502` and run `./ferrofire run hil-loopback.yaml` (REP on port 5555).

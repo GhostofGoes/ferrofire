@@ -10,7 +10,17 @@ CARGO_JOBS ?= 4
 # 64 GiB VM, two clean instrumented builds (cargo build --tests under cargo llvm-cov's flags) at once in separate containers at 4 jobs: the largest
 # link is 1.10 GiB resident (studio_mcp; 256 links, none above 1.1 GiB), a container peaks at 6.2 GiB, both together 12.3 GiB, no kill. The kills were the VM
 # running out under several workflows' builds and test runs at 31 GiB, not one link: keep Docker Desktop's memory at 64 GiB; lld, mold and a debuginfo cut are not needed.
-IN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src -w /src -e CARGO_TARGET_DIR=/src/target-linux -e CARGO_BUILD_JOBS=$(CARGO_JOBS) $(IMAGE)
+# Where cargo builds (ferrofire-649): TARGET_VOLUME=1 (default) puts target-linux on a per-worktree Docker named volume (ff-target-<dir>-<hash>, mounted
+# over /src/target-linux after the /src bind mount, so the in-container path is unchanged), which removes the virtiofs cause described above.
+# `make TARGET_VOLUME=0 ...` restores the plain bind mount. Host-side readers get binaries through PUBLISH (copies into the host's target-linux/).
+TARGET_VOLUME ?= 1
+TARGET_VOL := $(shell tools/target-volume.sh $(CURDIR))
+VOLMNT := $(if $(filter 1,$(TARGET_VOLUME)),-v $(TARGET_VOL):/src/target-linux)
+DOCKER_RUN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src $(VOLMNT) -w /src -e CARGO_TARGET_DIR=/src/target-linux -e CARGO_BUILD_JOBS=$(CARGO_JOBS)
+IN := $(DOCKER_RUN) $(IMAGE)
+# $(call PUBLISH,debug/ferrofire ...): copy those files from the container's target-linux to the host's target-linux/, for what runs outside the build
+# container (conformance, bench and hil scripts, scp to a board). Nothing to do with TARGET_VOLUME=0, where the host dir is the build dir.
+PUBLISH = $(if $(VOLMNT),$(DOCKER_RUN) -v $(CURDIR)/target-linux:/out $(IMAGE) sh -c 'for f in $(1); do mkdir -p /out/$$(dirname $$f) && cp -f target-linux/$$f /out/$$f; done')
 # ub-mode thresholds: CRAP < 10 per function (worst allowed 9.99), dryer similarity < 0.8.
 CRAP_MAX := 9.99
 DRY_MIN := 0.8
@@ -52,6 +62,7 @@ zeek-iccp-coexist:   # ICCP analyzer next to CISA ICSNPP s7comm on tcp/102: DPD 
 	tools/zeek/iccp/test-coexist.sh
 dut: image src-free   # debug linux binaries the conformance targets run (target-linux/debug/ferrofire, examples/iccp-client); incremental, so a stale DUT is rebuilt (ww-tyc)
 	$(IN) cargo build --bins --examples
+	$(call PUBLISH,debug/ferrofire debug/examples/iccp-client)
 linux: src-free   # glibc aarch64 binaries -> dist/ferrofire, dist/simulinksolver
 	./build-linux.sh
 rtu-image: linux   # Buildroot arm64 RTU image -> image/out/ferrofire-rtu-arm64.qc2 (clean build ~20 min; image/build.sh)
@@ -90,10 +101,12 @@ bench-maxrate-control: image   # grid flip latency at each engine dt (bench/run_
 	for d in 50 20 10 5 2 1; do DT_MS=$$d REPS=3 RS=1,10 CELLS=breaker:seq:100,breaker:sim:100 OUTDIR=docs/bench/results/maxrate/control/dt$$d python3 bench/run_control.py || exit 1; done
 hil-arduino-fake: src-free   # the UNO Q loopback check against a software fake (bench/hil/run.sh): local, ferrofire in another container, and a broken-DAC negative control
 	$(IN) cargo build --release --bin ferrofire
+	$(call PUBLISH,release/ferrofire)
 	sh bench/hil/run.sh
 hil-arduino: image src-free   # the loopback check against the real board: make hil-arduino HOST=<board ip> [PORT=502] [FERROFIRE_HOST=<jetson ip>] [PWM=1]
 	@test -n "$(HOST)" || { echo "usage: make hil-arduino HOST=<board ip> [PORT=502] [FERROFIRE_HOST=<jetson ip>] [PWM=1]"; exit 2; }
 	$(IN) cargo build --release --bin ferrofire
+	$(call PUBLISH,release/ferrofire)
 	docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src:ro -w /src ff-physics:22.04 python3 -B bench/hil/arduino_check.py --uno $(HOST):$(or $(PORT),502) \
 	  --ferrofire-bin target-linux/release/ferrofire $(if $(FERROFIRE_HOST),--ferrofire-host $(FERROFIRE_HOST)) $(if $(PWM),--pwm)
 bench-dg-report:   # docs/bench/datagram-v1-bench.md from the datagram v1 raw results
@@ -127,9 +140,11 @@ ieee8500-baseline:   # bennu's OpenDSS provider on the IEEE 8500: solve and publ
 	sh bench/ieee8500/run.sh
 physics: src-free   # bennu's OpenDSS and HELICS providers drive our field device and stock's, same registers (ww-82n; bench/physics/README.md)
 	$(IN) cargo build --release --bin ferrofire
+	$(call PUBLISH,release/ferrofire)
 	sh bench/physics/run.sh $(SCENARIO)
 siren-check: src-free   # bennu's unchanged pybennu-siren on a software LabJack against ferrofire on models/soap.yaml, both directions (docs/siren.md; SAMPLES=300 for the report numbers)
 	$(IN) cargo build --release --bin ferrofire
+	$(call PUBLISH,release/ferrofire)
 	sh bench/siren/run.sh
 conformance-selftest:   # prove the harness fails on a damaged and on an empty capture (negative control)
 	$(TP) SELFTEST=1 conformance/run.sh dnp3
@@ -177,10 +192,11 @@ web-check:   # editor gates: tsc --noEmit (strict), vitest, licence check
 web-e2e: web   # browser proof: release studio in a container on 127.0.0.1:17654, Playwright on the host in Chrome
 	$(IN) cargo build --release
 	-docker stop ff-e2e >/dev/null 2>&1
-	docker run -d --rm --name ff-e2e --platform $(PLATFORM) -p 127.0.0.1:17654:7654 -v $(CURDIR):/src -w /src $(IMAGE) \
+	docker run -d --rm --name ff-e2e --platform $(PLATFORM) -p 127.0.0.1:17654:7654 -v $(CURDIR):/src $(VOLMNT) -w /src $(IMAGE) \
 	  sh -c 'mkdir -p /tmp/e2e && cp models/ieee9.yaml models/lock-and-dam.yaml /tmp/e2e/ && exec target-linux/release/ferrofire studio --dir /tmp/e2e --listen 0.0.0.0:7654 --token e2e' >/dev/null
 	n=0; until curl -sf http://127.0.0.1:17654/ >/dev/null; do n=$$((n+1)); [ $$n -lt 60 ] || { docker logs ff-e2e; docker stop ff-e2e; exit 1; }; sleep 1; done
 	cd studio/web && npx playwright test; rc=$$?; docker stop ff-e2e >/dev/null; exit $$rc
 
 clean:   # remove build output and metrics
 	rm -rf target target-linux dist .metrics
+	-docker volume rm $(TARGET_VOL) >/dev/null 2>&1   # this worktree's build volume (ff-target-*), if any

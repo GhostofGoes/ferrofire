@@ -146,6 +146,7 @@ writes come in through `WRITE`. No `hello`, no per-write ack beyond the reply.
 
     make modbac-image dut
     docker run -d --name bacnet-rtu ff-modbac:22.04 sleep infinity
+    make dut   # builds on the volume and copies the binary to the host's target-linux/
     docker cp target-linux/debug/ferrofire bacnet-rtu:/usr/local/bin/ferrofire
     docker cp conformance/stock/bacnet-server.xml bacnet-rtu:/tmp/cfg.xml
     docker exec bacnet-rtu ferrofire field-device --file /tmp/cfg.xml

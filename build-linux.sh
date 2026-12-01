@@ -12,7 +12,9 @@ plat="${PLATFORM:-linux/arm64}"
 if [ "$plat" = linux/arm64 ]; then sfx=""; out=dist; else sfx="-${plat#linux/}"; out="dist/linux-${plat#linux/}"; fi
 img="ff-rust:22.04$sfx"; tgt="target-linux$sfx"
 docker image inspect "$img" >/dev/null 2>&1 || docker build --platform "$plat" -t "$img" "$here/docker"
-docker run --rm --platform "$plat" -v "$here":/src -w /src -e CARGO_TARGET_DIR="/src/$tgt" -e CARGO_FLAGS="${CARGO_FLAGS:-}" -e TGT="$tgt" -e OUT="$out" ${CARGO_BUILD_JOBS:+-e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$img" bash -c '
+# TARGET_VOLUME=0: bind-mount target-linux (slow on Docker Desktop virtiofs); default: a named volume, see the Makefile (ferrofire-649). dist/ stays a bind mount.
+vol=""; [ "${TARGET_VOLUME:-1}" = 0 ] || vol="-v $("$here/tools/target-volume.sh" "$here" "$sfx"):/src/$tgt"
+docker run --rm --platform "$plat" -v "$here":/src $vol -w /src -e CARGO_TARGET_DIR="/src/$tgt" -e CARGO_FLAGS="${CARGO_FLAGS:-}" -e TGT="$tgt" -e OUT="$out" ${CARGO_BUILD_JOBS:+-e CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"} "$img" bash -c '
   cargo build --release $CARGO_FLAGS
   mkdir -p $OUT && cp $TGT/release/ferrofire $OUT/ferrofire && cp $TGT/release/ferrofire $OUT/simulinksolver
   file $OUT/ferrofire; objdump -T $OUT/ferrofire | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; echo "needed: $(readelf -d $OUT/ferrofire | grep -o "lib[a-z0-9_.+-]*\.so[0-9.]*" | tr "\n" " ")"'
