@@ -275,42 +275,65 @@ fn reply(req: &[u8], meta: &Meta, sh: &Mutex<Shared>) -> String {
     match op.to_ascii_lowercase().as_str() {
         "query" => meta.query.clone(),
         "read" => read(payload, sh),
-        "write" => {
-            let mut batch = vec![];
-            for point in payload.split(',').filter(|p| !p.is_empty()) {
-                let Some((tag, val)) = point.split_once(':') else {
-                    return format!("ERR=Malformed point '{}'", show(point));
-                };
-                if !meta.writable.contains(tag) {
-                    return refuse(meta, tag);
-                }
-                let Some(v) = parse_value(val) else {
-                    return format!("ERR=Bad value '{}' for '{tag}'", show(val));
-                };
-                if let Some(Err(msg)) = meta.specs.get(tag).map(|s| s.check(tag, v)) {
-                    return format!("ERR={msg}");
-                }
-                batch.push((tag.to_string(), v));
-            }
+        "write" => match check_write_text(meta, payload) {
             // all-or-nothing: the field device's retry logic isolates a bad point
-            lock(sh).queue.extend(batch);
-            "ACK=".into()
-        }
+            Ok(batch) => {
+                lock(sh).queue.extend(batch);
+                "ACK=".into()
+            }
+            Err(e) => {
+                if e.refused && meta.warn.allow(Instant::now()) {
+                    tracing::warn!("rejected WRITE: {}", e.msg);
+                }
+                format!("ERR={}", e.msg)
+            }
+        },
         _ => format!("ERR=Unknown command type '{}'", show(op)),
     }
 }
 
-/// The ERR for a WRITE to a tag that is unknown or read-only, with a suggestion; the warning is rate limited.
-fn refuse(meta: &Meta, tag: &str) -> String {
+/// Why a write text was refused. `refused`: a tag that is unknown or read-only (the REP also logs those, rate limited).
+pub struct WriteError {
+    pub msg: String,
+    pub refused: bool,
+}
+
+/// `point:value,point:value` (the body of a REP `WRITE=` and of a HELICS command message) judged as a unit: every point
+/// must be writable, parse and pass its `WriteSpec`, or nothing is applied.
+pub fn check_write_text(meta: &Meta, text: &str) -> Result<Vec<(String, Value)>, WriteError> {
+    let err = |msg: String| WriteError {
+        msg,
+        refused: false,
+    };
+    let mut batch = vec![];
+    for point in text.split(',').filter(|p| !p.is_empty()) {
+        let Some((tag, val)) = point.split_once(':') else {
+            return Err(err(format!("Malformed point '{}'", show(point))));
+        };
+        if !meta.writable.contains(tag) {
+            return Err(WriteError {
+                msg: refusal(meta, tag),
+                refused: true,
+            });
+        }
+        let Some(v) = parse_value(val) else {
+            return Err(err(format!("Bad value '{}' for '{tag}'", show(val))));
+        };
+        if let Some(Err(msg)) = meta.specs.get(tag).map(|s| s.check(tag, v)) {
+            return Err(err(msg));
+        }
+        batch.push((tag.to_string(), v));
+    }
+    Ok(batch)
+}
+
+/// The message for a write to a tag that is unknown or read-only, with a suggestion.
+fn refusal(meta: &Meta, tag: &str) -> String {
     let hint = did_you_mean(tag, meta.writable.iter().map(String::as_str));
-    let msg = match meta.refused.get(tag) {
+    match meta.refused.get(tag) {
         Some(why) => format!("Tag '{}' is read-only: {why}", show(tag)),
         None => format!("Tag '{}' is unknown or read-only{hint}", show(tag)),
-    };
-    if meta.warn.allow(Instant::now()) {
-        tracing::warn!("rejected WRITE: {msg}");
     }
-    format!("ERR={msg}")
 }
 
 // ---- sockets and threads -------------------------------------------------------------------------------------

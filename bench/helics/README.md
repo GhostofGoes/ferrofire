@@ -8,6 +8,8 @@ is the worked example: a tank (`example.yaml`) and a bang-bang level controller 
 make helics            # = make dut, then sh bench/helics/run.sh
 ```
 
+`run.sh` runs three scenarios, each in a fresh container: this controller one, then the field-device bench three times (below: plain, delay, latest).
+
 `run.sh` starts one `ff-physics:22.04` container (HELICS 3.6.1 wheel, `helics_broker`, pyzmq; built from
 [`bench/physics/Dockerfile`](../physics/Dockerfile) when missing) holding
 
@@ -41,3 +43,22 @@ The REP check holds ferrofire at a grant (the controller waits half a second bef
 Output goes to `target/helics/` (`controller.txt`, `ferrofire.out`, `broker.out`). Env: `FF_BIN` (default
 `target-linux/debug/ferrofire`), `IMAGE`, `OUT`, `GRANTS` (600), `PFX` (container name prefix, `ff-helics`). Only the container
 `<PFX>-run` is created and removed.
+
+## Field devices (`rtu.xml`, `fdcheck.py`)
+
+Two more runs, one broker each (`helics_broker -f 3`: the physics and two devices), all real time:
+
+| process | role |
+|---|---|
+| `ferrofire run tank-fed.yaml` | federate `tank` from `physics.json`: publishes level, a clock, and the valve and drain tags; `tank/cmd` endpoint receives the RTUs' commands |
+| `ferrofire field-device` (`rtu.xml` filled by `sed` for rtu1 and rtu2) | federates `rtu1` (Modbus 5021, commands `valve.open`) and `rtu2` (5022, commands `drain.open`); each reads the other's tag back |
+| `fdcheck.py plain` / `delay` / `latest` | raw Modbus/TCP client (function 3 read, 6 write) that judges the run |
+
+`plain` uses `rtu1.json`; `delay` uses `rtu1-delay.json` (a 0.5 s `delay` filter on rtu1's endpoint). Both check: a physics value served
+over Modbus, the physics clock following the wall clock (a 5 s window, 15 percent bound), a Modbus write reaching the physics as a
+message (read back on the other RTU), and SIGTERM ending an RTU that is blocked because the physics is stopped (SIGSTOP). `plain`
+requires both commands to land alike; `delay` requires rtu1's to land 0.3 to 0.9 s later. Output: `fd-<mode>.txt` and the process logs
+in `target/helics/`.
+
+`latest` uses `rtu1-latest.json`/`rtu2-latest.json` (no `realtime`, `rt_*` or `period`) with `<pace>latest</pace>`: the physics clock must
+advance at least 3 simulated seconds per wall second (measured 90 to 110x), commands still land (about 0.01 s), SIGTERM still works.

@@ -144,6 +144,24 @@ Config generation (`A:templates/fd_server.mako`): tag names are `var_<host>_I<ad
 `tcp://<ip>:2404` + `rpoll-rate` 2 + `subtype` (`fd_server.mako:44-71`). The generator **never** emits DNP3 `sgvar/egvar/class/deadband`
 or `sbo`, so the defaults of §4.2 are what a generated config gets; the keys themselves load (4.2.0).
 
+#### 3.1.1 `<helics>` (ferrofire extension, not in stock)
+
+A child of `<field-device>`, beside `<input>`/`<output>`; stock configs never have it, so `--strict` does not flag it. It makes the
+device a HELICS combination federate (design: `docs/superpowers/specs/2026-11-28-field-device-helics-design.md`). Every HELICS-side
+setting (federate name, core, broker, period, flags, the interfaces, filters) lives in the HELICS JSON that `<config>` names; the XML
+holds only the map from HELICS keys and endpoints to points.
+
+- `<config>` (required): the HELICS JSON, relative to the XML file's directory; it must exist and be readable at load.
+- `<library>` (optional): path of libhelics. `<pace>`: `realtime` (default) or `latest`; anything else is a load error.
+- `<subscribe>`: `<analog>`/`<binary>` points (`<id>`, `<name>`, optional `<key>`, default the point name); the value of the
+  subscription `key` fills the point. Duplicate keys are a load error.
+- `<command>` (any number): `<endpoint>` plus the points whose queued writes leave as messages to it. All command points share one
+  store owner, numbered after the `<output>` elements.
+- A point in both `<input>` and `<subscribe>`, or `<output>` and `<command>`, is a load error naming it; subscribe plus command of
+  one point is allowed.
+- `<name>`, `<core>`, `<broker>`, `<period>`, `<rt-tolerance>` are load errors ("set it in the HELICS config"); other unknown
+  elements are errors with a did-you-mean hint. A build without the `helics` feature fails to load a config with `<helics>`.
+
 ### 3.2 Datastore
 
 - External store: `point → variant<int,double,bool>` + a per-point timestamp (seconds since epoch, set only by

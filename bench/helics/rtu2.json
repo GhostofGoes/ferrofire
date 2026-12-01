@@ -1,0 +1,5 @@
+{"name":"rtu2","coreType":"zmq","realtime":true,"rt_lag":0.2,"rt_lead":0.2,"period":0.1,"uninterruptible":true,
+ "subscriptions":[
+  {"key":"tank/level","type":"double"},{"key":"tank/clock","type":"double"},
+  {"key":"tank/valve","type":"double"},{"key":"tank/drain","type":"double"}],
+ "endpoints":[{"name":"out","destinationTarget":"tank/cmd"}]}

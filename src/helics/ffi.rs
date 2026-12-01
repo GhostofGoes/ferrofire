@@ -77,6 +77,28 @@ api! {
     fi_time: "helicsFederateInfoSetTimeProperty" unsafe extern "C" fn(P, c_int, f64, *mut HErr),
     fi_flag: "helicsFederateInfoSetFlagOption" unsafe extern "C" fn(P, c_int, c_int, *mut HErr),
     fed_new: "helicsCreateValueFederate" unsafe extern "C" fn(*const c_char, P, *mut HErr) -> P,
+    fed_cfg: "helicsCreateCombinationFederateFromConfig" unsafe extern "C" fn(*const c_char, *mut HErr) -> P,
+    set_flag: "helicsFederateSetFlagOption" unsafe extern "C" fn(P, c_int, c_int, *mut HErr),
+    get_flag: "helicsFederateGetFlagOption" unsafe extern "C" fn(P, c_int, *mut HErr) -> c_int,
+    set_time: "helicsFederateSetTimeProperty" unsafe extern "C" fn(P, c_int, f64, *mut HErr),
+    get_time: "helicsFederateGetTimeProperty" unsafe extern "C" fn(P, c_int, *mut HErr) -> f64,
+    input_count: "helicsFederateGetInputCount" unsafe extern "C" fn(P) -> c_int,
+    input_at: "helicsFederateGetInputByIndex" unsafe extern "C" fn(P, c_int, *mut HErr) -> P,
+    input_target: "helicsInputGetTarget" unsafe extern "C" fn(P) -> *const c_char,
+    input_name: "helicsInputGetName" unsafe extern "C" fn(P) -> *const c_char,
+    input_type: "helicsInputGetType" unsafe extern "C" fn(P) -> *const c_char,
+    pub_count: "helicsFederateGetPublicationCount" unsafe extern "C" fn(P) -> c_int,
+    pub_at: "helicsFederateGetPublicationByIndex" unsafe extern "C" fn(P, c_int, *mut HErr) -> P,
+    pub_name: "helicsPublicationGetName" unsafe extern "C" fn(P) -> *const c_char,
+    pub_type: "helicsPublicationGetType" unsafe extern "C" fn(P) -> *const c_char,
+    ep_count: "helicsFederateGetEndpointCount" unsafe extern "C" fn(P) -> c_int,
+    ep_at: "helicsFederateGetEndpointByIndex" unsafe extern "C" fn(P, c_int, *mut HErr) -> P,
+    ep_name: "helicsEndpointGetName" unsafe extern "C" fn(P) -> *const c_char,
+    ep_has: "helicsEndpointHasMessage" unsafe extern "C" fn(P) -> c_int,
+    ep_get: "helicsEndpointGetMessage" unsafe extern "C" fn(P) -> P,
+    ep_send: "helicsEndpointSendBytes" unsafe extern "C" fn(P, *const c_void, c_int, *mut HErr),
+    msg_len: "helicsMessageGetByteCount" unsafe extern "C" fn(P) -> c_int,
+    msg_bytes: "helicsMessageGetBytes" unsafe extern "C" fn(P, *mut c_void, c_int, *mut c_int, *mut HErr),
     fed_free: "helicsFederateFree" unsafe extern "C" fn(P),
     fed_finalize: "helicsFederateFinalize" unsafe extern "C" fn(P, *mut HErr),
     reg_pub: "helicsFederateRegisterGlobalPublication" unsafe extern "C" fn(P, *const c_char, c_int, *const c_char, *mut HErr) -> P,
@@ -223,6 +245,49 @@ const T_DOUBLE: c_int = 1;
 const T_BOOL: c_int = 7;
 const PROP_PERIOD: c_int = 140;
 const FLAG_UNINTERRUPTIBLE: c_int = 1;
+/// `HELICS_FLAG_REALTIME`, `HELICS_PROPERTY_TIME_RT_LAG` / `_RT_LEAD` (helics_enums.h, HELICS 3.6.1).
+const FLAG_REALTIME: c_int = 16;
+const PROP_RT_LAG: c_int = 143;
+const PROP_RT_LEAD: c_int = 144;
+/// `HELICS_FLAG_EVENT_TRIGGERED`, `HELICS_PROPERTY_TIME_INPUT_DELAY` / `_OUTPUT_DELAY` (helics_enums.h, HELICS 3.6.1).
+const FLAG_EVENT_TRIGGERED: c_int = 81;
+const PROP_INPUT_DELAY: c_int = 148;
+const PROP_OUTPUT_DELAY: c_int = 150;
+
+/// A grant-wait stop test that may capture state (a token, a counter).
+pub type Stop = Box<dyn Fn() -> bool + Send>;
+
+/// The flags ferrofire sets on a federate made from a config: the realtime flag when asked for, whatever the JSON says.
+pub fn flags_of(realtime: bool) -> Vec<(c_int, c_int)> {
+    if realtime {
+        vec![(FLAG_REALTIME, 1)]
+    } else {
+        vec![]
+    }
+}
+
+/// True when a federate's period is HELICS's own default (1 ns, unverified: the getter was not read for an unset one) or less.
+/// An explicit config period under 1 us therefore counts as unset: a limit, far below any field-device period.
+fn period_unset(p: f64) -> bool {
+    p < 1e-6
+}
+
+fn text(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: libhelics returns NUL-terminated strings owned by the interface object, valid for this call; copied here.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// The kind a HELICS type name stands for: booleans are binary, everything else (double, unset) analog.
+fn kind_of(ty: &str) -> Kind {
+    if matches!(ty, "boolean" | "bool") {
+        Kind::Binary
+    } else {
+        Kind::Analog
+    }
+}
 
 /// A value federate. Subscriptions and publications are indexed in the order they were added.
 pub struct Fed {
@@ -230,7 +295,13 @@ pub struct Fed {
     h: P,
     subs: Vec<(P, Kind)>,
     pubs: Vec<P>,
-    stop: fn() -> bool,
+    eps: Vec<P>,
+    /// Interface names read back after a config create: subscription targets (or input names), publication names and kinds,
+    /// full endpoint names. Empty for a federate built by `new`.
+    sub_keys: Vec<(String, Kind)>,
+    pub_keys: Vec<(String, Kind)>,
+    ep_names: Vec<String>,
+    stop: Stop,
     finalized: bool,
     /// A stop request cut short an async call: HELICS cannot finalize or free a federate in that state without blocking.
     abandoned: bool,
@@ -248,7 +319,7 @@ impl Fed {
         core: &str,
         init: &str,
         period: f64,
-        stop: fn() -> bool,
+        stop: impl Fn() -> bool + Send + 'static,
     ) -> Result<Fed, String> {
         let api = &lib.api;
         // SAFETY: plain constructor, no arguments.
@@ -267,14 +338,149 @@ impl Fed {
             h: made?,
             subs: vec![],
             pubs: vec![],
-            stop,
+            eps: vec![],
+            sub_keys: vec![],
+            pub_keys: vec![],
+            ep_names: vec![],
+            stop: Box::new(stop),
             finalized: false,
             abandoned: false,
         })
     }
 
+    /// A combination federate made from a HELICS JSON or TOML config. `realtime` sets the realtime flag whatever the file
+    /// says; `default_period` is set when the federate reports no period of its own. The interfaces the file defines are
+    /// listed by `subs`, `pubs` and `endpoints`, in the index order `Federate::read`, `publish`, `recv` and `send` use.
+    pub fn from_config(
+        lib: &Arc<Lib>,
+        config: &std::path::Path,
+        realtime: bool,
+        default_period: Option<f64>,
+        stop: Stop,
+    ) -> Result<Fed, String> {
+        let path = config
+            .to_str()
+            .ok_or_else(|| format!("helics: config path {} is not UTF-8", config.display()))?;
+        let h = call!(lib.api, fed_cfg(cstr(path)?.as_ptr()))?;
+        let mut f = Fed {
+            lib: lib.clone(),
+            h,
+            subs: vec![],
+            pubs: vec![],
+            eps: vec![],
+            sub_keys: vec![],
+            pub_keys: vec![],
+            ep_names: vec![],
+            stop,
+            finalized: false,
+            abandoned: false,
+        };
+        for (flag, v) in flags_of(realtime) {
+            call!(f.lib.api, set_flag(h, flag, v))?;
+        }
+        f.default_period(default_period)?;
+        f.discover()?;
+        Ok(f)
+    }
+
+    /// Set `default` as the period when the federate reports none; a failed getter is an error, not "unset".
+    fn default_period(&self, default: Option<f64>) -> Result<(), String> {
+        match default {
+            Some(d) if period_unset(self.period()?) => {
+                call!(self.lib.api, set_time(self.h, PROP_PERIOD, d)).map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn discover(&mut self) -> Result<(), String> {
+        let api = &self.lib.api;
+        // SAFETY (all counts): `self.h` is a live federate.
+        for i in 0..unsafe { (api.input_count)(self.h) } {
+            let h = call!(api, input_at(self.h, i))?;
+            // SAFETY: `h` is an input of this live federate.
+            let (target, name, ty) = unsafe {
+                (
+                    text((api.input_target)(h)),
+                    text((api.input_name)(h)),
+                    text((api.input_type)(h)),
+                )
+            };
+            let kind = kind_of(&ty);
+            self.subs.push((h, kind));
+            self.sub_keys
+                .push((if target.is_empty() { name } else { target }, kind));
+        }
+        for i in 0..unsafe { (api.pub_count)(self.h) } {
+            let h = call!(api, pub_at(self.h, i))?;
+            // SAFETY: `h` is a publication of this live federate.
+            let (name, ty) = unsafe { (text((api.pub_name)(h)), text((api.pub_type)(h))) };
+            self.pubs.push(h);
+            self.pub_keys.push((name, kind_of(&ty)));
+        }
+        for i in 0..unsafe { (api.ep_count)(self.h) } {
+            let h = call!(api, ep_at(self.h, i))?;
+            // SAFETY: `h` is an endpoint of this live federate.
+            self.ep_names.push(unsafe { text((api.ep_name)(h)) });
+            self.eps.push(h);
+        }
+        Ok(())
+    }
+
+    /// Subscription targets (the key a peer publishes under) and the kind HELICS reports for each.
+    pub fn subs(&self) -> Vec<(String, Kind)> {
+        self.sub_keys.clone()
+    }
+
+    pub fn pubs(&self) -> Vec<(String, Kind)> {
+        self.pub_keys.clone()
+    }
+
+    /// Full endpoint names (`federate/local`).
+    pub fn endpoints(&self) -> Vec<String> {
+        self.ep_names.clone()
+    }
+
+    pub fn period(&self) -> Result<f64, String> {
+        call!(self.lib.api, get_time(self.h, PROP_PERIOD))
+    }
+
+    /// The realtime flag as the federate reports it.
+    pub fn realtime(&self) -> Result<bool, String> {
+        Ok(call!(self.lib.api, get_flag(self.h, FLAG_REALTIME))? != 0)
+    }
+
+    pub fn input_delay(&self) -> Result<f64, String> {
+        call!(self.lib.api, get_time(self.h, PROP_INPUT_DELAY))
+    }
+
+    pub fn output_delay(&self) -> Result<f64, String> {
+        call!(self.lib.api, get_time(self.h, PROP_OUTPUT_DELAY))
+    }
+
+    /// Make the federate event triggered (granted a time when data reaches it), with `input_delay` set when given.
+    pub fn event_driven(&self, input_delay: Option<f64>) -> Result<(), String> {
+        call!(self.lib.api, set_flag(self.h, FLAG_EVENT_TRIGGERED, 1))?;
+        match input_delay {
+            Some(d) => call!(self.lib.api, set_time(self.h, PROP_INPUT_DELAY, d)).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn rt_lag(&self) -> Result<f64, String> {
+        call!(self.lib.api, get_time(self.h, PROP_RT_LAG))
+    }
+
+    pub fn rt_lead(&self) -> Result<f64, String> {
+        call!(self.lib.api, get_time(self.h, PROP_RT_LEAD))
+    }
+
     /// The federate a `Plan` describes, with its publications and subscriptions registered.
-    pub fn from_plan(lib: &Arc<Lib>, plan: &Plan, stop: fn() -> bool) -> Result<Fed, String> {
+    pub fn from_plan(
+        lib: &Arc<Lib>,
+        plan: &Plan,
+        stop: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Fed, String> {
         let init = plan
             .broker
             .as_ref()
@@ -363,6 +569,31 @@ impl Federate for Fed {
         call!(self.lib.api, time_done(self.h)).map(Some)
     }
 
+    fn recv(&mut self, i: usize) -> Result<Option<Vec<u8>>, String> {
+        let e = self.eps[i];
+        // SAFETY: `e` is an endpoint of this live federate.
+        if unsafe { (self.lib.api.ep_has)(e) } == 0 {
+            return Ok(None);
+        }
+        // SAFETY: as above; the message is owned by the endpoint and read before the next call on it.
+        let m = unsafe { (self.lib.api.ep_get)(e) };
+        // SAFETY: `m` is the message just taken.
+        let n = unsafe { (self.lib.api.msg_len)(m) }.max(0);
+        let mut buf = vec![0u8; n as usize];
+        let mut got = 0;
+        call!(
+            self.lib.api,
+            msg_bytes(m, buf.as_mut_ptr().cast(), n, &mut got)
+        )?;
+        buf.truncate(got.max(0) as usize);
+        Ok(Some(buf))
+    }
+
+    fn send(&mut self, i: usize, data: &[u8]) -> Result<(), String> {
+        let n = c_int::try_from(data.len()).map_err(|_| "helics: message too long".to_string())?;
+        call!(self.lib.api, ep_send(self.eps[i], data.as_ptr().cast(), n))
+    }
+
     fn finalize(&mut self) {
         if !std::mem::replace(&mut self.finalized, true) && !self.abandoned {
             let _ = call!(self.lib.api, fed_finalize(self.h));
@@ -378,5 +609,36 @@ impl Drop for Fed {
         }
         // SAFETY: `h` is this struct's own handle and is not used again.
         unsafe { (self.lib.api.fed_free)(self.h) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_of_sets_realtime() {
+        assert_eq!(flags_of(true), vec![(16, 1)]);
+        assert!(flags_of(false).is_empty());
+    }
+
+    #[test]
+    fn a_period_below_a_microsecond_counts_as_unset() {
+        assert!(period_unset(0.0) && period_unset(1e-9));
+        assert!(!period_unset(1e-6) && !period_unset(0.1));
+    }
+
+    #[test]
+    fn hdr_types_map_to_kinds() {
+        assert_eq!(kind_of("boolean"), Kind::Binary);
+        assert_eq!(kind_of("bool"), Kind::Binary);
+        assert_eq!(kind_of("double"), Kind::Analog);
+        assert_eq!(kind_of(""), Kind::Analog);
+    }
+
+    #[test]
+    fn a_null_name_is_empty() {
+        assert_eq!(text(std::ptr::null()), "");
+        assert_eq!(text(c"k".as_ptr()), "k");
     }
 }

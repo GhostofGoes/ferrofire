@@ -4,6 +4,7 @@
 pub mod cmdif;
 pub mod config;
 pub mod eventlog;
+pub mod helics;
 pub mod input;
 pub mod logic;
 #[cfg(any(feature = "proto-iec61850", feature = "proto-iccp"))]
@@ -22,7 +23,9 @@ const PROVIDER_TIMEOUT_MS: i32 = 5000;
 /// How long the device's stop waits for its external modules.
 const MODULES_STOP: std::time::Duration = std::time::Duration::from_millis(5500);
 
-#[derive(clap::Args)]
+/// (the group id is named: `crate::helics::Cli` is flattened in and is also called `Cli`)
+#[derive(clap::Args, Default)]
+#[group(id = "FieldDeviceCli")]
 pub struct Cli {
     /// The sceptre config.xml (an absolute path, or searched in ., .., /etc/sceptre, /usr/share, /usr/local/share)
     #[arg(long, required_unless_present = "list_protocols")]
@@ -39,6 +42,9 @@ pub struct Cli {
     /// Where installed external modules live (default $FERROFIRE_MODULES, else /opt/ferrofire/modules)
     #[arg(long)]
     modules_dir: Option<std::path::PathBuf>,
+    /// HELICS overrides for a device with a `<helics>` section
+    #[command(flatten)]
+    helics: crate::helics::Cli,
 }
 
 /// Entry point of the subcommand; returns the process exit code.
@@ -70,7 +76,7 @@ pub fn main(cli: Cli) -> i32 {
         }
     };
     crate::log::start("field-device");
-    let code = match run(cfg, CancellationToken::new(), true) {
+    let code = match run_with(cfg, &cli.helics, CancellationToken::new(), true) {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!("{e}");
@@ -90,23 +96,33 @@ pub fn load(
         .ok_or_else(|| config::ConfigError(format!("{file}: not found")))?;
     let xml = std::fs::read_to_string(&path)
         .map_err(|e| config::ConfigError(format!("{}: {e}", path.display())))?;
-    Config::parse(&xml, registry, opts)
+    let dir = std::path::absolute(&path)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    Config::parse_in(&xml, &dir, registry, opts)
 }
 
 /// Run the device until `stop` is cancelled (and, with `signals`, until SIGINT/SIGTERM). A receiver or provider link that cannot
 /// start is logged and left out; the rest keeps running.
 pub fn run(cfg: Config, stop: CancellationToken, signals: bool) -> Result<(), String> {
+    run_with(cfg, &crate::helics::Cli::default(), stop, signals)
+}
+
+/// `run` with the `--helics-*` flags, which need a `<helics>` section. A federate that fails ends the device and is its error.
+pub fn run_with(
+    cfg: Config,
+    flags: &crate::helics::Cli,
+    stop: CancellationToken,
+    signals: bool,
+) -> Result<(), String> {
+    // the runtime first: a failure to build it must not leave a federate thread running
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut threads = vec![];
-    for spec in &cfg.inputs {
-        match input::spawn(spec, cfg.store.clone(), stop.clone()) {
-            Ok(t) => threads.push(t),
-            Err(e) => tracing::error!("input {e}"),
-        }
-    }
+    let fed = federate(&cfg, flags, &stop)?;
+    let mut threads = receivers(&cfg, &stop);
     let outputs = cfg
         .outputs
         .iter()
@@ -132,12 +148,65 @@ pub fn run(cfg: Config, stop: CancellationToken, signals: bool) -> Result<(), St
     threads.into_iter().for_each(|t| {
         let _ = t.join();
     });
+    let fed_end = federate_end(fed);
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     #[cfg(feature = "external")]
     if let Some(msg) = proto::external::take_fatal() {
         return Err(msg);
     }
-    Ok(())
+    fed_end
+}
+
+/// The input receivers that start; one that cannot is logged and left out.
+fn receivers(cfg: &Config, stop: &CancellationToken) -> Vec<std::thread::JoinHandle<()>> {
+    let mut threads = vec![];
+    for spec in &cfg.inputs {
+        match input::spawn(spec, cfg.store.clone(), stop.clone()) {
+            Ok(t) => threads.push(t),
+            Err(e) => tracing::error!("input {e}"),
+        }
+    }
+    threads
+}
+
+/// The device's federate thread when the config has `<helics>`; the `--helics-*` flags without it are an error.
+fn federate(
+    cfg: &Config,
+    flags: &crate::helics::Cli,
+    stop: &CancellationToken,
+) -> Result<Option<std::thread::JoinHandle<Result<(), String>>>, String> {
+    let Some(h) = cfg.helics.clone() else {
+        return flags_need_helics(flags).map(|()| None);
+    };
+    let owner = cfg.outputs.len(); // the command points' owner follows the outputs
+    helics::spawn(
+        h,
+        flags,
+        owner,
+        cfg.cycle_ms,
+        cfg.store.clone(),
+        stop.clone(),
+    )
+    .map(Some)
+}
+
+/// The `--helics-*` flags are an error without a `<helics>` section to apply to.
+fn flags_need_helics(flags: &crate::helics::Cli) -> Result<(), String> {
+    match [&flags.broker, &flags.name, &flags.lib]
+        .iter()
+        .any(|f| f.is_some())
+    {
+        true => Err("--helics-* flags need a <helics> section in the device config".into()),
+        false => Ok(()),
+    }
+}
+
+/// How the device's federate thread ended (`Ok` when there is none).
+fn federate_end(t: Option<std::thread::JoinHandle<Result<(), String>>>) -> Result<(), String> {
+    t.map_or(Ok(()), |t| {
+        t.join()
+            .unwrap_or_else(|_| Err("helics: the federate thread panicked".into()))
+    })
 }
 
 /// Give the external modules until `MODULES_STOP` after the stop to end (stopping one may take 5 s); the runtime's shutdown drops
@@ -266,13 +335,66 @@ mod tests {
     }
 
     #[test]
+    fn flag_without_a_helics_section_is_an_error() {
+        use crate::helics::Cli as H;
+        let flags = [
+            H {
+                broker: Some("tcp://b".into()),
+                ..H::default()
+            },
+            H {
+                name: Some("n".into()),
+                ..H::default()
+            },
+            H {
+                lib: Some("l".into()),
+                ..H::default()
+            },
+        ];
+        for f in flags {
+            let cfg = Config::parse(
+                "<field-device><name>d</name></field-device>",
+                &[],
+                &Opts::default(),
+            )
+            .unwrap();
+            let e = run_with(cfg, &f, CancellationToken::new(), false).unwrap_err();
+            assert!(e.contains("--helics-*") && e.contains("<helics>"), "{e}");
+        }
+        // no flag, no section: runs (and stops at once)
+        let cfg = Config::parse(
+            "<field-device><name>d</name></field-device>",
+            &[],
+            &Opts::default(),
+        )
+        .unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert_eq!(
+            run_with(cfg, &crate::helics::Cli::default(), stop, false),
+            Ok(())
+        );
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn a_federate_that_cannot_start_is_the_devices_error_and_nothing_runs() {
+        let dir = std::env::temp_dir().join(format!("fd-helics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rtu.json"), "{}").unwrap();
+        let xml = "<field-device><name>d</name><helics><config>rtu.json</config><library>/nonexistent/libhelics.so</library></helics></field-device>";
+        let cfg = Config::parse_in(xml, &dir, &[], &Opts::default()).unwrap();
+        let e = run(cfg, CancellationToken::new(), false).unwrap_err();
+        assert!(e.starts_with("helics: "), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn main_lists_protocols_loads_files_and_reports_errors() {
         let cli = |file: Option<&str>, list| Cli {
             file: file.map(String::from),
-            strict: false,
-            compat_wrap: false,
             list_protocols: list,
-            modules_dir: None,
+            ..Default::default()
         };
         assert_eq!(main(cli(None, true)), 0);
         assert_eq!(main(cli(Some("/nonexistent/fd.xml"), false)), 1);

@@ -1,0 +1,33 @@
+<!-- A field-device RTU on the HELICS bench (sed fills @RTU@ rtu1|rtu2, @JSON@ the HELICS config, @PACE@ realtime|latest, @PORT@ the Modbus port, @CMD@ the
+     tag this RTU commands: valve.open | drain.open). Holding registers: 0 tank level (0..10 m), 1 the command (0..1, writable),
+     2 valve.open read back, 3 drain.open read back, 4 the physics clock in seconds (0..600). -->
+<SCEPTRE><field-device>
+  <name>@RTU@</name>
+  <cycle-time>100</cycle-time>
+  <tags>
+    <external-tag><name>level</name><io>I0</io><type>analog</type></external-tag>
+    <external-tag><name>clock</name><io>I1</io><type>analog</type></external-tag>
+    <external-tag><name>vfb</name><io>I2</io><type>analog</type></external-tag>
+    <external-tag><name>dfb</name><io>I3</io><type>analog</type></external-tag>
+    <external-tag><name>cmd</name><io>O0</io><type>analog</type></external-tag>
+  </tags>
+  <comms><modbus-server>
+    <endpoint>tcp://127.0.0.1:@PORT@</endpoint><event-logging>/tmp/@RTU@-modbus.log</event-logging>
+    <holding-register><address>0</address><tag>level</tag><min-value>0</min-value><max-value>10</max-value></holding-register>
+    <holding-register><address>1</address><tag>cmd</tag><min-value>0</min-value><max-value>1</max-value></holding-register>
+    <holding-register><address>2</address><tag>vfb</tag><min-value>0</min-value><max-value>1</max-value></holding-register>
+    <holding-register><address>3</address><tag>dfb</tag><min-value>0</min-value><max-value>1</max-value></holding-register>
+    <holding-register><address>4</address><tag>clock</tag><min-value>0</min-value><max-value>600</max-value></holding-register>
+  </modbus-server></comms>
+  <helics>
+    <config>@JSON@</config>
+    <pace>@PACE@</pace>
+    <subscribe>
+      <analog><id>I0</id><name>tank.level</name><key>tank/level</key></analog>
+      <analog><id>I1</id><name>clock.t</name><key>tank/clock</key></analog>
+      <analog><id>I2</id><name>valve.fb</name><key>tank/valve</key></analog>
+      <analog><id>I3</id><name>drain.fb</name><key>tank/drain</key></analog>
+    </subscribe>
+    <command><endpoint>out</endpoint><analog><id>O0</id><name>@CMD@</name></analog></command>
+  </helics>
+</field-device></SCEPTRE>

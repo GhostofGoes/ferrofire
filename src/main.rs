@@ -174,7 +174,11 @@ fn inspect(cmd: Cmd) -> Option<Cmd> {
 /// The subcommands that act as the field device, exiting with its status.
 fn device(cmd: Cmd) -> Option<Cmd> {
     match cmd {
-        Cmd::FieldDevice(a) => std::process::exit(ferrofire::fd::main(a)),
+        Cmd::FieldDevice(a) => {
+            let code = ferrofire::fd::main(a);
+            ferrofire::helics::finish(); // leaves the process itself when a federate call was abandoned
+            std::process::exit(code)
+        }
         Cmd::Watch(a) => std::process::exit(ferrofire::watch::main(a)),
         Cmd::Bench(a) => std::process::exit(ferrofire::bench::main(a)),
         other => Some(other),
