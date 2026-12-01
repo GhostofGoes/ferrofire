@@ -1,0 +1,459 @@
+//! The inverter-based resource blocks: `pv`, `wind_turbine`, `battery` and `inverter`. This module recognises them and
+//! checks their parameters and wiring and lowers them; the inverter's lowering lands with its own task and until then errors.
+
+use super::{freq, num, num_text, power, signal, text, Block, Diagram, Doc, Drivers, Param};
+
+pub(super) fn is_ibr(ty: &str) -> bool {
+    matches!(ty, "pv" | "wind_turbine" | "battery" | "inverter")
+}
+
+fn list<'a>(b: &'a Block, k: &str) -> Option<&'a [f64]> {
+    let Param::List(v) = b.params.get(k)? else {
+        return None;
+    };
+    Some(v)
+}
+
+fn bad(b: &Block, p: &str, m: &str) -> Result<(), String> {
+    Err(format!("block {}: param `{p}` {m}", b.id))
+}
+
+/// A number param that must satisfy `ok`, when it is given as a number (expressions are not evaluated here).
+fn must(b: &Block, p: &str, ok: fn(f64) -> bool, m: &str) -> Result<(), String> {
+    match num(b, p) {
+        Some(v) if !ok(v) => bad(b, p, m),
+        _ => Ok(()),
+    }
+}
+
+/// Block-specific parameter checks that need no other block.
+pub(super) fn check(b: &Block) -> Result<(), String> {
+    match b.ty.as_str() {
+        "pv" => must(b, "kwp", |v| v > 0.0, "must be greater than 0"),
+        "wind_turbine" => wind(b),
+        "battery" => battery(b),
+        _ => inverter(b),
+    }
+}
+
+fn battery(b: &Block) -> Result<(), String> {
+    must(b, "e_mwh", |v| v > 0.0, "must be greater than 0")?;
+    must(b, "p_dis_max_mw", |v| v >= 0.0, "must not be negative")?;
+    must(b, "p_chg_max_mw", |v| v >= 0.0, "must not be negative")?;
+    let eta = |v: f64| v > 0.0 && v <= 1.0;
+    must(b, "eta_rt", eta, "must be above 0 and at most 1")?;
+    soc_limits(b)
+}
+
+/// A param that, when given, must be a literal number (it is read as one, so an expression would silently fall back).
+fn literal(b: &Block, p: &str) -> Result<(), String> {
+    match b.params.contains_key(p) && num(b, p).is_none() {
+        true => bad(b, p, "must be a number, not an expression"),
+        false => Ok(()),
+    }
+}
+
+fn soc_limits(b: &Block) -> Result<(), String> {
+    literal(b, "soc_min")?;
+    literal(b, "soc_max")?;
+    let (lo_v, hi_v) = (
+        num(b, "soc_min").unwrap_or(0.0),
+        num(b, "soc_max").unwrap_or(1.0),
+    );
+    let unit = |v: f64| (0.0..=1.0).contains(&v);
+    must(b, "soc_min", unit, "must be from 0 to 1")?;
+    must(b, "soc_max", unit, "must be from 0 to 1")?;
+    if lo_v >= hi_v {
+        return bad(b, "soc_min", "must be below `soc_max`");
+    }
+    match num(b, "soc_init") {
+        Some(v) if v < lo_v || v > hi_v => {
+            bad(b, "soc_init", "must lie between `soc_min` and `soc_max`")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `rrpwr` and `rrpwr_dn`: literal numbers above 0 (`ramp` reads them as numbers, so an expression would drop the ramp).
+fn ramp_rates(b: &Block) -> Result<(), String> {
+    ["rrpwr", "rrpwr_dn"].iter().try_for_each(|k| {
+        literal(b, k)?;
+        must(b, k, |v| v > 0.0, "must be greater than 0")
+    })
+}
+
+fn inverter(b: &Block) -> Result<(), String> {
+    must(b, "mbase", |v| v > 0.0, "must be greater than 0")?;
+    must(b, "fw_k", |v| v > 0.0, "must be greater than 0")?;
+    must(b, "fw_db_hz", |v| v >= 0.0, "must not be negative")?;
+    ramp_rates(b)?;
+    match text(b, "priority") {
+        Some(p) if !matches!(p, "p" | "q") => {
+            bad(b, "priority", &format!("is `{p}` (expected p | q)"))
+        }
+        _ => curve(b),
+    }
+}
+
+/// `vv_v` and `vv_q`: both or neither, four points each, voltages strictly increasing.
+fn curve(b: &Block) -> Result<(), String> {
+    match (list(b, "vv_v"), list(b, "vv_q")) {
+        (None, None) => Ok(()),
+        (Some(_), None) => bad(b, "vv_q", "is required with `vv_v`"),
+        (None, Some(_)) => bad(b, "vv_v", "is required with `vv_q`"),
+        (Some(v), Some(_)) if v.len() != 4 => bad(b, "vv_v", "must have 4 points"),
+        (Some(_), Some(q)) if q.len() != 4 => bad(b, "vv_q", "must have 4 points"),
+        (Some(v), Some(_)) if !increasing(v) => bad(b, "vv_v", "must be strictly increasing"),
+        _ => Ok(()),
+    }
+}
+
+fn increasing(v: &[f64]) -> bool {
+    v.windows(2).all(|w| w[0] < w[1])
+}
+
+fn wind(b: &Block) -> Result<(), String> {
+    match (list(b, "curve_v"), list(b, "curve_p")) {
+        (None, None) => wind_curve(b),
+        (Some(_), None) => bad(b, "curve_p", "is required with `curve_v`"),
+        (None, Some(_)) => bad(b, "curve_v", "is required with `curve_p`"),
+        (Some(v), Some(p)) => wind_table(b, v, p),
+    }
+}
+
+/// The cubic curve: all four parameters present and ordered.
+fn wind_curve(b: &Block) -> Result<(), String> {
+    for p in ["cut_in", "rated_speed", "p_rated_mw"] {
+        if !b.params.contains_key(p) {
+            return bad(b, p, "is required without a `curve_v` table");
+        }
+    }
+    must(b, "p_rated_mw", |v| v > 0.0, "must be greater than 0")?;
+    must(b, "cut_in", |v| v >= 0.0, "must not be negative")?;
+    let (ci, rs, co) = (num(b, "cut_in"), num(b, "rated_speed"), num(b, "cut_out"));
+    if ci.zip(rs).is_some_and(|(a, c)| a >= c) {
+        return bad(b, "cut_in", "must be below `rated_speed`");
+    }
+    match rs.zip(co).is_some_and(|(a, c)| a >= c) {
+        true => bad(b, "rated_speed", "must be below `cut_out`"),
+        false => Ok(()),
+    }
+}
+
+fn wind_table(b: &Block, v: &[f64], p: &[f64]) -> Result<(), String> {
+    if v.len() < 2 {
+        return bad(b, "curve_v", "needs at least 2 points");
+    }
+    if v.len() != p.len() {
+        return bad(b, "curve_p", "must be as long as `curve_v`");
+    }
+    if !increasing(v) {
+        return bad(b, "curve_v", "must be strictly increasing");
+    }
+    if p.iter().any(|x| *x < 0.0) {
+        return bad(b, "curve_p", "must not be negative");
+    }
+    match num(b, "cut_out") {
+        Some(c) if c <= v[0] => bad(b, "cut_out", "must be above the first `curve_v` point"),
+        _ => Ok(()),
+    }
+}
+
+/// Wiring checks that need the diagram: an inverter has a power source, and one DC source or storage limits, not both.
+pub(super) fn check_wires(d: &Diagram) -> Result<(), String> {
+    for b in d.blocks.iter().filter(|b| b.ty == "inverter") {
+        let wired = |p: &str| d.wires.iter().any(|w| w.to == format!("{}.{p}", b.id));
+        if !wired("p_dc") && !wired("p_set") {
+            return Err(format!(
+                "block {}: wire `p_dc` or `p_set`; an inverter needs a power source",
+                b.id
+            ));
+        }
+        if let Some(p) = ["p_hi", "p_lo"].into_iter().find(|p| wired(p)) {
+            if wired("p_dc") {
+                return Err(format!(
+                    "block {}: `p_dc` and `{p}` are both wired; a DC source and storage limits do not mix",
+                    b.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
+    let buses = power::inverter_buses(d)?;
+    for b in d.blocks.iter().filter(|b| is_ibr(&b.ty)) {
+        match b.ty.as_str() {
+            "pv" => pv(b, drv, doc),
+            "wind_turbine" => wind_turbine(b, drv, doc),
+            "battery" => battery_state(d, b, drv, doc),
+            _ => inverter_lower(d, b, buses[&b.id], drv, doc)?,
+        }
+    }
+    Ok(())
+}
+
+fn input(b: &Block, drv: &Drivers, port: &str) -> Option<String> {
+    drv.get(&format!("{}.{port}", b.id)).map(|d| d.1.clone())
+}
+
+/// `p_dc` and `p_avail` (the same number) and `status` of a source block.
+fn source_outs(doc: &mut Doc, b: &Block, p: String, on: String) {
+    freq::out(doc, b, "p_dc", p.clone());
+    freq::out(doc, b, "p_avail", p);
+    freq::out(doc, b, "status", format!("(({on}) ? 1 : 0)"));
+}
+
+/// Solar farm: `kwp/1000 * G/1000 * (1 + gamma * (Tcell - 25))` MW, each factor floored at 0.
+/// `gamma` -0.004 per degC and `noct` 45 are typical crystalline-silicon values, unverified (no datasheet read).
+/// `status` is 1 whenever `G > 0`, even if the temperature factor floors the output to 0.
+/// `Tcell` is `t_cell`, else `t_amb + (noct - 20) / 800 * G` (the NOCT relation, 800 W/m2 at NOCT), else 25.
+fn pv(b: &Block, drv: &Drivers, doc: &mut Doc) {
+    let g = format!("max({}, 0)", input(b, drv, "g").expect("g is wired"));
+    let (gamma, noct) = (freq::opt(b, "gamma", -0.004), freq::opt(b, "noct", 45.0));
+    let t = match (input(b, drv, "t_cell"), input(b, drv, "t_amb")) {
+        (Some(c), _) => c,
+        (None, Some(a)) => format!("(({a}) + ({noct} - 20) / 800 * ({g}))"),
+        (None, None) => "25".to_string(),
+    };
+    let p = format!(
+        "({} / 1000 * ({g}) / 1000 * max(1 + {gamma} * (({t}) - 25), 0))",
+        num_text(b, "kwp")
+    );
+    source_outs(doc, b, p, format!("({g}) > 0"));
+}
+
+/// Piecewise-linear through `(xs, ys)` in `x`, the end values held.
+fn pwl(x: &str, xs: &[f64], ys: &[f64]) -> String {
+    let seg = (0..xs.len() - 1).map(|i| {
+        let slope = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+        format!(
+            "({x}) <= ({:?}) ? ({:?}) + ({slope:?}) * (({x}) - ({:?})) : ",
+            xs[i + 1],
+            ys[i],
+            xs[i]
+        )
+    });
+    format!(
+        "(({x}) <= ({:?}) ? ({:?}) : {}({:?}))",
+        xs[0],
+        ys[0],
+        seg.collect::<String>(),
+        ys[ys.len() - 1]
+    )
+}
+
+/// Wind farm: cubic between `cut_in` and `rated_speed`, `p_rated_mw` to `cut_out`, 0 outside; or the `curve_v` /
+/// `curve_p` table (0 below its first point, last value held). Hard cut-out, no hysteresis.
+fn wind_turbine(b: &Block, drv: &Drivers, doc: &mut Doc) {
+    let v = input(b, drv, "v").expect("v is wired");
+    let cut_out = num_text(b, "cut_out");
+    let (p, lo) = match (list(b, "curve_v"), list(b, "curve_p")) {
+        (Some(xs), Some(ys)) => (pwl(&v, xs, ys), format!("{:?}", xs[0])),
+        _ => {
+            let (ci, rs) = (num_text(b, "cut_in"), num_text(b, "rated_speed"));
+            let (cube, rated) = (|x: &str| format!("pow({x}, 3)"), num_text(b, "p_rated_mw"));
+            let ramp = format!(
+                "{rated} * ({} - {}) / ({} - {})",
+                cube(&v),
+                cube(&ci),
+                cube(&rs),
+                cube(&ci)
+            );
+            (format!("(({v}) >= {rs} ? {rated} : {ramp})"), ci)
+        }
+    };
+    let on = format!("({v}) >= ({lo}) && ({v}) < {cut_out}");
+    source_outs(doc, b, format!("(({on}) ? {p} : 0)"), on);
+}
+
+/// Battery: `soc' = -(p / eta_d if p > 0 else p * eta_c) / (e_mwh * 3600)`, `p` in MW with discharge positive, the
+/// state hard-clamped to `[soc_min, soc_max]`. `eta_c = eta_d = sqrt(eta_rt)`, `eta_rt` 0.9. Availability is what the
+/// charge left above `soc_min` (below `soc_max`) delivers (takes) in one step `dt`, capped at the power rating, so
+/// following it never crosses a limit. `status` is 1 while it can discharge or charge.
+fn battery_state(d: &Diagram, b: &Block, drv: &Drivers, doc: &mut Doc) {
+    let x = format!("{}.soc", b.id);
+    let p = input(b, drv, "p").expect("p is wired");
+    let (e, eta) = (num_text(b, "e_mwh"), freq::opt(b, "eta_rt", 0.9));
+    let (lo, hi) = (
+        num(b, "soc_min").unwrap_or(0.0),
+        num(b, "soc_max").unwrap_or(1.0),
+    );
+    // the default start is 0.5, pulled inside the limits when they exclude it
+    let init = match b.params.contains_key("soc_init") {
+        true => num_text(b, "soc_init"),
+        false => format!("({:?})", 0.5f64.clamp(lo, hi)),
+    };
+    let sq = format!("sqrt({eta})");
+    let f = format!("-(({p}) > 0 ? ({p}) / {sq} : ({p}) * {sq}) / ({e} * 3600)");
+    signal::ode(doc, &x, init, f);
+    let s = doc.states.0.last_mut().expect("just pushed");
+    (s.1.min, s.1.max) = (Some(lo), Some(hi));
+    let dt = format!("{:?}", d.dt);
+    let dis = format!(
+        "min(max(({x} - {lo:?}) * {e} * 3600 * {sq} / {dt}, 0), {})",
+        num_text(b, "p_dis_max_mw")
+    );
+    let chg = format!(
+        "min(max(({hi:?} - {x}) * {e} * 3600 / ({sq} * {dt}), 0), {})",
+        num_text(b, "p_chg_max_mw")
+    );
+    // `{id}.soc` is published as the state itself
+    freq::out(doc, b, "p_dis_avail", dis);
+    freq::out(doc, b, "p_chg_avail", chg);
+    let on = format!("({0}.p_dis_avail > 0 || {0}.p_chg_avail > 0)", b.id);
+    freq::out(doc, b, "status", format!("({on} ? 1 : 0)"));
+}
+
+/// `lo <= x <= hi`; a reversed pair gives `hi`.
+fn clamp(x: &str, lo: &str, hi: &str) -> String {
+    format!("clamp({x}, {lo}, {hi})")
+}
+
+/// The room the other axis leaves inside a circle of radius `mb`: `sqrt(mb^2 - used^2)`.
+fn room(mb: &str, used: &str) -> String {
+    format!("sqrt(max({mb} * {mb} - ({used}) * ({used}), 0))")
+}
+
+/// Grid-following inverter on a pq bus: injects `p` and `q` as a negative share of the bus load (see
+/// `power::drive_inverters`), each the lag (`tg`, default 0.02 s, at least `2*dt`) of its target.
+/// P target: `p_dc` (floored at 0) or `min(p_set, p_dc)` for a DC source; else `p_set` clamped to `[p_lo, p_hi]`,
+/// which default to `[pmin, pmax] * mbase` (pmin -1, pmax 1). Q target: `q_set` (0 when unwired) clamped to
+/// `[qmin, qmax] * mbase` (-1, 1). Then the MVA limit, `priority` p (default) or q keeping its axis whole and the
+/// other inside the circle `sqrt(mbase^2 - kept^2)`. Both lags share one time constant, so the lagged pair stays
+/// inside the circle too. A dead bus (`voltage < 0.01`) or `enable` 0 targets 0 and reads 0; `p_curt` is then the
+/// whole `p_avail` of a DC source and 0 otherwise.
+/// Grid response: volt-var adds `mbase * pwl(v)` to the Q demand before its clamp (`vv_v`/`vv_q`, 4 points, end values
+/// held; IEEE 1547-2018 Cat B points 0.92/+0.44, 0.98/0, 1.02/0, 1.08/-0.44 are from memory and unverified); frequency-
+/// watt (see `freq_watt`) acts on the P target before the MVA limit; `rrpwr` / `rrpwr_dn` (pu of `mbase` per s, WECC
+/// REGC_A Rrpwr name, semantics unverified) clamp the P state's derivative. `hz` is the bus's island frequency.
+fn inverter_lower(
+    d: &Diagram,
+    b: &Block,
+    n: i64,
+    drv: &Drivers,
+    doc: &mut Doc,
+) -> Result<(), String> {
+    let id = &b.id;
+    let (volt, mb) = (power::bus_tag(n, "voltage"), num_text(b, "mbase"));
+    let enable = input(b, drv, "enable").map_or(String::new(), |e| format!(" && ({e}) != 0"));
+    let live = format!("({volt} >= 0.01{enable})");
+    let unit = |k: &str, default: f64| format!("{} * {mb}", freq::opt(b, k, default));
+    let (avail, want, floor) = p_target(b, drv, &mb);
+    let (hz, f0) = hz_of(d, n)?;
+    let want = freq_watt(b, &want, &floor, &hz, &f0);
+    let vv = match (list(b, "vv_v"), list(b, "vv_q")) {
+        (Some(xs), Some(ys)) => format!(" + {mb} * {}", pwl(&volt, xs, ys)),
+        _ => String::new(),
+    };
+    let q = clamp(
+        &format!("{}{vv}", input(b, drv, "q_set").unwrap_or("0".into())),
+        &unit("qmin", -1.0),
+        &unit("qmax", 1.0),
+    );
+    let (pt, qt) = mva_limit(text(b, "priority") == Some("q"), &want, &q, &mb);
+    let tg = format!("max({}, {:?})", freq::opt(b, "tg", 0.02), 2.0 * d.dt);
+    for (axis, target) in [("p", pt), ("q", qt)] {
+        let x = format!("{id}.{axis}st");
+        let lag = format!("(({live} ? {target} : 0) - {x}) / {tg}");
+        let f = match axis {
+            "p" => ramp(b, &mb, lag),
+            _ => lag,
+        };
+        signal::ode(doc, &x, "0".into(), f);
+        freq::out(doc, b, axis, format!("({live} ? {x} : 0)"));
+    }
+    let dead_curt = if input(b, drv, "p_dc").is_some() {
+        avail.clone()
+    } else {
+        "0".into()
+    };
+    freq::out(doc, b, "p_avail", avail.clone());
+    freq::out(
+        doc,
+        b,
+        "p_curt",
+        format!("({live} ? max({avail} - {id}.p, 0) : {dead_curt})"),
+    );
+    freq::out(doc, b, "status", format!("({live} ? 1 : 0)"));
+    freq::out(doc, b, "v", volt);
+    freq::out(doc, b, "hz", hz);
+    Ok(())
+}
+
+/// `(hz, f0)` of the inverter's island: `f0 * (1 + dw)` of its bus's island with a `system_frequency` block, else 60.
+fn hz_of(d: &Diagram, n: i64) -> Result<(String, String), String> {
+    Ok(match freq::the_frequency(d)? {
+        Some(sf) => {
+            let f0 = freq::opt(sf, "f0", 60.0);
+            let dw = freq::island_dw(d, sf, &power::bus_tag(n, "island"));
+            (format!("({f0} * (1 + {dw}))"), f0)
+        }
+        None => ("60".into(), "60".into()),
+    })
+}
+
+/// Over-frequency frequency-watt (on when `fw_db_hz` or `fw_k` is given; deadband 0.036 Hz and droop 0.05 by default,
+/// IEEE 1547-2018 defaults, unverified): above `f0 + db` a positive target falls by `target * (hz - f0 - db) /
+/// (f0 * k)`, no lower than `floor`. A target at or below 0 and under-frequency are left alone.
+fn freq_watt(b: &Block, want: &str, floor: &str, hz: &str, f0: &str) -> String {
+    if !b.params.contains_key("fw_db_hz") && !b.params.contains_key("fw_k") {
+        return want.to_string();
+    }
+    let (db, k) = (freq::opt(b, "fw_db_hz", 0.036), freq::opt(b, "fw_k", 0.05));
+    let cut = format!("(({hz}) - {f0} - {db})");
+    format!(
+        "(({want}) > 0 && {cut} > 0 ? max(({want}) - ({want}) * {cut} / ({f0} * {k}), {floor}) : ({want}))"
+    )
+}
+
+/// The P state's derivative limited to `rrpwr` pu of `mbase` per second up and `rrpwr_dn` (default `rrpwr`) down.
+fn ramp(b: &Block, mb: &str, lag: String) -> String {
+    let rate = |k: &str| num(b, k).map(|v| format!("{v:?} * {mb}"));
+    let up = rate("rrpwr");
+    let dn = rate("rrpwr_dn").or_else(|| up.clone());
+    match (up, dn) {
+        (None, None) => lag,
+        (up, dn) => format!(
+            "clamp({lag}, -({}), {})",
+            dn.unwrap_or("1e9".into()),
+            up.unwrap_or("1e9".into())
+        ),
+    }
+}
+
+/// `(p_avail, P target, lower floor)` before frequency-watt and the MVA limit.
+fn p_target(b: &Block, drv: &Drivers, mb: &str) -> (String, String, String) {
+    let unit = |k: &str, default: f64| format!("{} * {mb}", freq::opt(b, k, default));
+    let (pset, hi) = (input(b, drv, "p_set"), input(b, drv, "p_hi"));
+    let Some(dc) = input(b, drv, "p_dc") else {
+        let lo = input(b, drv, "p_lo").unwrap_or_else(|| unit("pmin", -1.0));
+        let want = clamp(
+            &pset.unwrap_or_default(),
+            &lo,
+            &hi.clone().unwrap_or_else(|| unit("pmax", 1.0)),
+        );
+        return (hi.map_or("0".into(), |h| format!("({h})")), want, lo);
+    };
+    let avail = format!("max({dc}, 0)");
+    let want = pset.map_or(avail.clone(), |s| format!("max(min({s}, {avail}), 0)"));
+    (avail, want, "0".into())
+}
+
+/// The targets `(p, q)` inside the circle of radius `mb`: the priority axis keeps its value (cut to `mb`), the other
+/// takes what is left.
+fn mva_limit(q_first: bool, p: &str, q: &str, mb: &str) -> (String, String) {
+    let neg = format!("-{mb}");
+    let (kept, other) = match q_first {
+        true => (q, p),
+        false => (p, q),
+    };
+    let kept = clamp(kept, &neg, mb);
+    let r = room(mb, &kept);
+    let other = clamp(other, &format!("-{r}"), &r);
+    match q_first {
+        true => (other, kept),
+        false => (kept, other),
+    }
+}

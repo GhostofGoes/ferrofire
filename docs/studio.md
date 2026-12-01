@@ -39,7 +39,7 @@ DELETE need `Content-Type: application/json`.
 
 | Method and path | Body | Returns |
 |---|---|---|
-| `GET /api/blocks` | | the block registry: type, `group` (`signal`, `control`, `power`, `frequency`, `water`, `hardware`), one-sentence `doc`, ports, params, and for `bus` a drawing hint `shape: "bar"` (absent on every other block) |
+| `GET /api/blocks` | | the block registry: type, `group` (`signal`, `control`, `power`, `frequency`, `ibr`, `water`, `hardware`), one-sentence `doc`, ports, params, and for `bus` a drawing hint `shape: "bar"` (absent on every other block) |
 | `GET /api/diagrams` | | `[{name, rev, blocks}]` |
 | `POST /api/diagrams` | `{name, diagram?}` | `{rev}` |
 | `GET /api/diagrams/{name}` | | `{diagram, rev, ports}`; `ports` maps each block id to its ports (variadic inputs expanded) as `{name, dir, kind, optional}` (`kind` is `Signal`, `Electrical` or `Fluid`) |
@@ -104,7 +104,7 @@ It is deterministic.
 drive and below the block they read. `geographic` needs `coords`, a map of block id or bus `number` to `[x, y]`: they are
 scaled to fit 4000 x 3000 keeping the aspect ratio (y up), blocks without coordinates sit next to the block they are
 wired to, and the rest go in a column to the right; a non-finite coordinate or no match is a 422. `subsystem` lays grid
-(`power`, `frequency`), plant (`water`) and controls (everything else) out as `one_line`, `flow` and `layered`, left to
+(`power`, `frequency`, `ibr`), plant (`water`) and controls (everything else) out as `one_line`, `flow` and `layered`, left to
 right, 200 apart. `force` is Fruchterman-Reingold from the current positions and refuses more than 2000 blocks.
 
 `one_line` draws power diagrams: one row per voltage level (`base_kv`, high first) and distance from the generator
@@ -236,6 +236,93 @@ solved once per step and the `toward` states (rate limits) are held at their sta
 the coupling to the power flow is first order in `dt`. Measured on `models/ieee9.yaml` with unit 3 tripped at 1 s and
 run to 20 s against a run at dt 0.003125: the largest frequency error on a 0.1 s grid is 3.93e-4 Hz at dt 0.1, 1.90e-4
 at 0.05, 8.85e-5 at 0.025 and 3.79e-5 at 0.0125 (fitted order 1.12); the nadir (59.439 Hz) is off by 3.81e-4 Hz at dt 0.1 (the test pins both below 4.33e-4 Hz). First order is the measured end-to-end order of the whole run, which also includes the zero-order-hold and the time-constant blocks; the rate-limit part is isolated by the separate `toward` test.
+
+## IBR blocks
+
+The `ibr` palette group (inverter-based resources). `pv` and `wind_turbine` are closed-form expressions with no state;
+`battery` has one state of charge; `inverter` has two lagged states (P, Q). Powers are MW; the DC wire is an ordinary signal wire carrying MW.
+
+| Block | Ports | Params |
+|---|---|---|
+| `pv` | in `g` (W/m2), `t_cell` or `t_amb` (degC, optional); out `p_dc`, `p_avail` (same number), `status` | `kwp` (kW), `gamma` (-0.004 per degC), `noct` (45) |
+| `wind_turbine` | in `v` (m/s); out `p_dc`, `p_avail` (same number), `status` | `cut_in`, `rated_speed`, `p_rated_mw`, `cut_out`; or `curve_v` and `curve_p` with `cut_out` |
+| `battery` | in `p` (MW, discharge positive); out `soc` (0 to 1), `p_dis_avail`, `p_chg_avail` (MW), `status` | `e_mwh`, `p_dis_max_mw`, `p_chg_max_mw`, `eta_rt` (0.9), `soc_min` (0), `soc_max` (1), `soc_init` (0.5) |
+| `inverter` | terminal `t` (a `pq` bus); in `p_dc`, `p_set`, `p_hi`, `p_lo`, `q_set`, `enable` (all optional); out `p`, `q`, `p_avail`, `p_curt`, `status`, `hz`, `v` | `mbase` (MVA), `pmax` (1), `pmin` (-1), `qmax` (1), `qmin` (-1) in pu of `mbase`, `tg` (0.02 s), `priority` (`p`), `rrpwr`, `rrpwr_dn` (pu of `mbase` per s; numbers, not expressions), `vv_v`, `vv_q`, `fw_db_hz`, `fw_k` |
+
+`pv`: `p_dc = kwp/1000 * (G/1000) * (1 + gamma * (Tcell - 25))`, with `G` and the temperature factor each floored at
+0. `Tcell` is `t_cell` if wired, else `t_amb + (noct - 20) / 800 * G`, else 25. `status` is 1 while `G > 0`. `gamma`
+-0.004 and `noct` 45 are typical crystalline-silicon values and are unverified (no datasheet was read).
+
+`wind_turbine`: 0 below `cut_in` and at or above `cut_out` (hard cut-out, no hysteresis); `p_rated_mw` from
+`rated_speed` up; between them `p_rated_mw * (v^3 - cut_in^3) / (rated_speed^3 - cut_in^3)`. With a table, `cut_in`,
+`rated_speed` and `p_rated_mw` are ignored: 0 below the first `curve_v` point, linear between points, the last value
+held up to `cut_out`. `status` is 1 from `cut_in` (the first table point) up to `cut_out`. Example: cut-in 3, rated 12,
+`p_rated_mw` 3, 7.5 m/s gives 3 * (421.875 - 27) / (1728 - 27) = 0.6964 MW.
+
+`battery`: `soc' = -(p / eta_d if p > 0, else p * eta_c) / (e_mwh * 3600)`, time in seconds, `eta_c = eta_d =
+sqrt(eta_rt)`; the state is hard-clamped to `[soc_min, soc_max]` (numbers, not expressions). `p_dis_avail =
+clamp((soc - soc_min) * e_mwh * 3600 * eta_d / dt, 0, p_dis_max_mw)` and `p_chg_avail = clamp((soc_max - soc) * e_mwh *
+3600 / (eta_c * dt), 0, p_chg_max_mw)`, with `dt` the diagram step, so following either for one step never crosses a
+limit. `status` is 1 while either is above 0. A default `soc_init` of 0.5 is pulled inside `[soc_min, soc_max]` when
+the limits exclude it. Pairing with an inverter: `p_dis_avail` to `p_hi`, `-p_chg_avail` to `p_lo`, the inverter's `p`
+back to the battery's `p`. Example: 100 MWh, `eta_rt` 0.81, 10 MW charged for an hour from 0.5 reads 0.59.
+
+`inverter`: grid-following, no inertia. It needs `p_dc` (from a `pv` or `wind_turbine`) or `p_set` (MW, discharge
+positive); `p_dc` with `p_hi` or `p_lo` is refused. P target: with `p_dc`, `p_dc` floored at 0, or `min(p_set, p_dc)`
+floored at 0 (a curtailment command); `p_set` alone is clamped to `[p_lo, p_hi]` (wired from a battery) or, unwired,
+`[pmin, pmax] * mbase`. Q target: `q_set` (0 unwired, Mvar injecting positive) clamped to `[qmin, qmax] * mbase`. Then
+the MVA limit: `priority: p` keeps P (cut to `mbase`) and limits `|q|` to `sqrt(mbase^2 - p^2)`; `priority: q` the
+mirror. Example: `mbase` 10, `p_set` 9, `q_set` 6 gives p 9, q 4.359 with P priority and q 6, p 8 with Q priority. P and
+Q are each a first-order lag of their target with time constant `tg` (at least twice the diagram step); one constant
+for both keeps the pair inside the MVA circle. `p_avail` is `max(p_dc, 0)`, else `p_hi`, else 0; `p_curt =
+max(p_avail - p, 0)`. The bus voltage read is the last solve's: a bus below 0.01 pu or `enable` 0 reads `p`, `q`,
+`status` 0 and `p_curt` the whole `p_avail` of a DC source (0 for a `p_set`-only one); the inverter keeps no island
+alive (an island with no generator is at 0 V as before).
+
+Caveat on a battery's inverter: `p_avail` there is `p_hi` (the discharge limit), so `p_curt` stays at that limit (2 MW in
+the sample) while the battery is idle or charging. It is not curtailment; ignore it on a SCADA trend of a battery.
+
+Grid response. `hz` is `f0 * (1 + dw)` of the island the inverter's bus is in (`f0` from the `system_frequency` block,
+whose island speeds the generators drive), 60 with no such block. Volt-var: `vv_v` (4 strictly increasing voltages, pu of bus
+nominal) and `vv_q` (Q as a fraction of `mbase`, injecting positive) give `q = mbase * pwl(v)`, linear between points and
+the end values held outside them; it is added to `q_set` before the `[qmin, qmax]` clamp and is off when the curves are
+absent. Frequency-watt is on when `fw_db_hz` (0.036) or `fw_k` (0.05) is given: for `hz > f0 + fw_db_hz` a positive P
+target falls to `P_pre * (1 - (hz - f0 - fw_db_hz) / (f0 * fw_k))`, floored at 0 for a DC source and at `p_lo` for a
+set-point-only one; at or below the edge, for under-frequency and for a charging (negative) target nothing changes (v1 has
+no under-frequency response). WECC `ddn` is about 1/`fw_k` pu.
+
+Ramp: `rrpwr` limits dP/dt up to that many pu of `mbase` per second, `rrpwr_dn` (default `rrpwr`) down; P only, inside
+the `tg` lag. Both must be literal numbers. Order: volt-var Q, frequency-watt P, ramp, MVA limit.
+
+Sources: IEEE 1547-2018 clauses 5.3 (volt-var, Table 8) and 5.4 (frequency-droop, Table 24) and the WECC REGC_A/REEC_A
+parameter documents were not reachable from the build host, so the curve points above (Cat B 0.92/+0.44, 0.98/0, 1.02/0,
+1.08/-0.44; deadband 0.036 Hz, droop 0.05) and the `Tg` and `Rrpwr` names are from memory and **unverified**.
+
+Injection rule (a deliberate deviation from the design's one load row per inverter, so that diagrams without an
+inverter publish unchanged bytes): the bus has one load device, `load-1_bus-N`, so its `mw` and `mvar` are driven as the bus's own load (its `load` block, else 0) less every
+inverter's `p` and `q`; the load block's `p` and `q` outputs still read its own value, and a write to that tag is
+refused. A raw write to the bus-wide `load-1_bus-N.active` also switches off every inverter's share of that bus (one load
+device per bus), so do not write it on a bus that has an inverter. Several inverters per bus add up; a `slack` or `pv`
+bus is refused. Diagrams without an inverter lower as before.
+
+Recipes. A solar or wind plant: `pv.p_dc` (or `wind_turbine.p_dc`) to `inverter.p_dc`, the inverter's `t` on a `pq` bus; wire
+`inverter.p_set` as well to curtail it (`p_curt` reads what was held back). A battery: a command to `inverter.p_set`,
+`battery.p_dis_avail` to `inverter.p_hi`, `battery.p_chg_avail` through a `gain` of -1 to `inverter.p_lo`, and
+`inverter.p` back to `battery.p`.
+
+Tags exist only for blocks you publish with an `output` block, and every inverter, battery and source value is read-only
+(a write to `<inv>.p` or a breaker tag is refused); to operate a plant, wire an `input` block to the port. Typical reads:
+`<inv>.p`, `.q`, `.p_avail`, `.p_curt`, `.status`, and `.hz` and `.v`, which are not published unless an `output`
+block is wired to them; `<battery>.soc`; `<pv>.p_dc` and `<wind_turbine>.p_dc`.
+
+`models/ibr-plant.yaml` is the worked example: a slack bus and three `pq` buses over lines, a 5 MW solar farm (`env.g`,
+`env.t_cell` inputs), a 3 MW wind farm (`env.v` input) and a 2 MW / 10 MWh battery (`bess.cmd` input, MW, discharge
+positive) each behind an inverter, two more inputs to try curtailment (`pv.cap`, a MW cap wired to the solar inverter's
+`p_set`, default 6 so nothing is held back; `wind.en`, 1 on and 0 trips the wind inverter), a 4 MW town load and a `system_frequency` block, with `output` blocks republishing
+every inverter's P, Q, `p_avail`, `p_curt` and `status` and the battery's SOC. At `env.g` 1000, `env.t_cell` 25 and `env.v` 12 the
+solar inverter reads 5 MW and the wind inverter 3 MW. Not modelled: the WECC generic models (no REGC/REEC/REPC claim is
+made; names only align), grid-forming control or inertia, a hybrid DC bus, weather or wake models, battery ageing or
+thermal behaviour, converter losses beyond `eta_rt`, unbalanced detail. Under-frequency response is not in v1.
 
 ## Water blocks
 

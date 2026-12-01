@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 mod fluid;
 mod freq;
 mod hw;
+mod ibr;
 pub mod import;
 pub mod layout;
 mod power;
@@ -145,7 +146,7 @@ pub struct ParamSpec {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct BlockType {
     pub name: &'static str,
-    /// Where the palette files it: `signal`, `control`, `power`, `frequency`, `water` or `hardware`.
+    /// Where the palette files it: `signal`, `control`, `power`, `frequency`, `ibr`, `water` or `hardware`.
     pub group: &'static str,
     /// One sentence on what the block does.
     pub doc: &'static str,
@@ -237,7 +238,7 @@ const fn block(
     }
 }
 
-static REGISTRY: [BlockType; 42] = [
+static REGISTRY: [BlockType; 46] = [
     BlockType {
         name: "constant",
         group: "signal",
@@ -533,6 +534,91 @@ static REGISTRY: [BlockType; 42] = [
             opt_num("ki"),
             req_num("bias_mw_per_hz"),
             req_const("limit_mw"),
+        ],
+    ),
+    block(
+        "pv",
+        "ibr",
+        "A solar farm: irradiance and temperature in, the DC power it can make out.",
+        &[
+            port("g", Dir::In),
+            opt_in("t_cell"),
+            opt_in("t_amb"),
+            out("p_dc"),
+            out("p_avail"),
+            out("status"),
+        ],
+        &[req_num("kwp"), opt_num("gamma"), opt_num("noct")],
+    ),
+    block(
+        "wind_turbine",
+        "ibr",
+        "A wind farm: wind speed in, the power it can make out, from a power curve or a lookup table.",
+        &[port("v", Dir::In), out("p_dc"), out("p_avail"), out("status")],
+        &[
+            opt_num("cut_in"),
+            opt_num("rated_speed"),
+            opt_num("p_rated_mw"),
+            req_num("cut_out"),
+            spec("curve_v", false, ParamKind::List),
+            spec("curve_p", false, ParamKind::List),
+        ],
+    ),
+    block(
+        "battery",
+        "ibr",
+        "A battery whose state of charge follows the power it gives or takes, within its limits.",
+        &[
+            port("p", Dir::In),
+            out("soc"),
+            out("p_dis_avail"),
+            out("p_chg_avail"),
+            out("status"),
+        ],
+        &[
+            req_num("e_mwh"),
+            req_num("p_dis_max_mw"),
+            req_num("p_chg_max_mw"),
+            opt_num("eta_rt"),
+            opt_num("soc_min"),
+            opt_num("soc_max"),
+            opt_num("soc_init"),
+        ],
+    ),
+    block(
+        "inverter",
+        "ibr",
+        "An inverter that injects P and Q on a bus from a DC source or a set point, within its MVA limit.",
+        &[
+            T,
+            opt_in("p_dc"),
+            opt_in("p_set"),
+            opt_in("p_hi"),
+            opt_in("p_lo"),
+            opt_in("q_set"),
+            opt_in("enable"),
+            out("p"),
+            out("q"),
+            out("p_avail"),
+            out("p_curt"),
+            out("status"),
+            out("hz"),
+            out("v"),
+        ],
+        &[
+            req_num("mbase"),
+            opt_num("pmax"),
+            opt_num("pmin"),
+            opt_num("qmax"),
+            opt_num("qmin"),
+            opt_num("tg"),
+            opt_num("rrpwr"),
+            opt_num("rrpwr_dn"),
+            spec("priority", false, ParamKind::Text),
+            spec("vv_v", false, ParamKind::List),
+            spec("vv_q", false, ParamKind::List),
+            opt_num("fw_db_hz"),
+            opt_num("fw_k"),
         ],
     ),
     block(
@@ -892,6 +978,7 @@ fn check_kind(b: &Block) -> Result<(), String> {
     match b.ty.as_str() {
         t if power::is_power(t) => power::check(b),
         t if freq::is_freq(t) => freq::check(b),
+        t if ibr::is_ibr(t) => ibr::check(b),
         t if fluid::is_fluid(t) => fluid::check(b),
         t if hw::is_hw(t) => hw::check(b),
         _ => signal::check(b),
@@ -1059,13 +1146,20 @@ fn inputs(b: &Block, drv: &HashMap<String, (String, String)>) -> Result<Vec<Stri
 fn check_blocks(d: &Diagram) -> Result<(), String> {
     check_ids(d)?;
     let names: Vec<String> = d.params.iter().map(|p| p.0.clone()).collect();
-    (d.blocks.iter()).try_for_each(|b| check_params(b, find_type(b)?, &names))?;
+    d.blocks
+        .iter()
+        .try_for_each(|b| check_params(b, find_type(b)?, &names))?;
+    ibr::check_wires(d)?;
     hw::check_all(d)
 }
 
 /// Blocks `signal::lower` handles: every one that no other module lowers.
 fn is_signal(ty: &str) -> bool {
-    !(power::is_power(ty) || freq::is_freq(ty) || fluid::is_fluid(ty) || hw::is_hw(ty))
+    !(power::is_power(ty)
+        || freq::is_freq(ty)
+        || ibr::is_ibr(ty)
+        || fluid::is_fluid(ty)
+        || hw::is_hw(ty))
 }
 
 pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
@@ -1083,9 +1177,10 @@ pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
     Ok(doc)
 }
 
-/// The blocks that carry no power-flow state: frequency, water and hardware.
+/// The blocks that carry no power-flow state: frequency, ibr, water and hardware.
 fn lower_devices(d: &Diagram, drv: &Drivers, doc: &mut Doc) -> Result<(), String> {
     freq::lower(d, drv, doc)?;
+    ibr::lower(d, drv, doc)?;
     fluid::lower(d, drv, doc)?;
     hw::lower(d, drv, doc)
 }

@@ -582,3 +582,20 @@ fn check_predicts_the_worst_tick() {
     let o = ff(&["check", MODEL, "--steps", "1"]);
     assert!(!text(&o.stderr).contains("predicted"));
 }
+
+#[test]
+fn ibr_plant_checks_offline() {
+    let m = concat!(env!("CARGO_MANIFEST_DIR"), "/models/ibr-plant.yaml");
+    let o = ff(&["check", m, "--steps", "50", "--write", "bess.cmd=2@0"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    for want in ["pv_inv.p=5.0", "wind_inv.p=3.0", "bess_inv.p=2.0"] {
+        assert!(out.contains(want), "{want} missing: {out}");
+    }
+    let soc: f64 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("bess.soc="))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("bess.soc line");
+    assert!(soc > 0.49 && soc < 0.5, "soc {soc}");
+}

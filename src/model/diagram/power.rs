@@ -98,6 +98,38 @@ impl<'a> Net<'a> {
     }
 }
 
+/// Each inverter with the number of the bus it sits on; the bus must be a pq bus.
+fn inverters<'a>(net: &Net<'a>) -> Result<Vec<(&'a Block, i64)>, String> {
+    net.blocks(&["inverter"])
+        .map(|b| {
+            let bus = net.bus(b, "t")?;
+            match text(bus, "type") {
+                Some("pq") | None => Ok((b, net.numbers[bus.id.as_str()])),
+                Some(t) => Err(format!(
+                    "block {}: terminal `t` is on {t} bus {}; an inverter needs a pq bus",
+                    b.id, bus.id
+                )),
+            }
+        })
+        .collect()
+}
+
+/// The bus number of every inverter block, by block id (empty with no inverter).
+pub(super) fn inverter_buses(d: &Diagram) -> Result<HashMap<String, i64>, String> {
+    if !d.blocks.iter().any(|b| b.ty == "inverter") {
+        return Ok(HashMap::new());
+    }
+    let net = Net {
+        d,
+        at: attachments(d)?,
+        numbers: numbers(d)?,
+    };
+    Ok(inverters(&net)?
+        .into_iter()
+        .map(|(b, n)| (b.id.clone(), n))
+        .collect())
+}
+
 fn numbers(d: &Diagram) -> Result<HashMap<&str, i64>, String> {
     let mut seen: Vec<(i64, &str)> = vec![];
     for b in d.blocks.iter().filter(|b| b.ty == "bus") {
@@ -378,8 +410,21 @@ fn outputs(b: &Block, net: &Net, dev: &Devices, drv: &Drivers) -> Result<Ports, 
     })
 }
 
+/// What a load block alone asks of its bus: its wired `p` or `q`, else its `p_mw` or `q_mvar`.
+fn load_base(b: &Block, drv: &Drivers, port: &str, param: &str) -> String {
+    drv.get(&format!("{}.{port}", b.id))
+        .map_or_else(|| lit(opt(b, param, 0.0)), |d| format!("({})", d.1))
+}
+
 fn load_outputs(b: &Block, net: &Net, drv: &Drivers) -> Result<Ports, String> {
     let n = net.number(b, "t")?;
+    // inverters on the bus take part of the one bus load; the block still reads its own
+    if inverters(net)?.iter().any(|i| i.1 == n) {
+        return Ok(vec![
+            ("p", load_base(b, drv, "p", "p_mw")),
+            ("q", load_base(b, drv, "q", "q_mvar")),
+        ]);
+    }
     let name = format!("load-1_bus-{n}");
     let live = opt(b, "p_mw", 0.0) != 0.0 || opt(b, "q_mvar", 0.0) != 0.0;
     // a load of 0 with nothing wired has no bennu device, so nothing to read
@@ -458,10 +503,65 @@ fn drive_block(
 
 fn drives(net: &Net, dev: &Devices, drv: &Drivers) -> Result<Drive, String> {
     let mut out = Drive::default();
+    let shared: Vec<i64> = inverters(net)?.iter().map(|i| i.1).collect();
     for b in net.blocks(&["breaker", "generator", "load"]) {
+        // a bus with inverters is driven as a whole (`drive_inverters`)
+        if b.ty == "load" && shared.contains(&net.number(b, "t")?) {
+            continue;
+        }
         drive_block(net, dev, drv, b, &mut out)?;
     }
+    drive_inverters(net, drv, &mut out)?;
     Ok(out)
+}
+
+/// The one load of a bus with inverters is the bus's own load (its `load` block, else 0) less what the inverters
+/// inject: bennu has one `load-1_bus-N` per bus, so an inverter is a negative share of it, not a row of its own.
+fn drive_inverters(net: &Net, drv: &Drivers, out: &mut Drive) -> Result<(), String> {
+    let invs = inverters(net)?;
+    let mut buses: Vec<i64> = invs.iter().map(|i| i.1).collect();
+    buses.sort_unstable();
+    buses.dedup();
+    let base = ld_of(net, &buses, drv)?;
+    for n in buses {
+        let here: Vec<&Block> = invs.iter().filter(|i| i.1 == n).map(|i| i.0).collect();
+        for (field, port, base) in [("mw", "p", &base[&n].0), ("mvar", "q", &base[&n].1)] {
+            let less: String = here.iter().map(|i| format!(" - {}.{port}", i.id)).collect();
+            let wire = format!("{}.{port} -> bus {n} load", here[0].id);
+            out.put(
+                format!("load-1_bus-{n}.{field}"),
+                &format!("{base}{less}"),
+                wire,
+                here[0],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// For each bus in `buses`, the (p, q) its load block asks for.
+fn ld_of(
+    net: &Net,
+    buses: &[i64],
+    drv: &Drivers,
+) -> Result<HashMap<i64, (String, String)>, String> {
+    let mut at = HashMap::new();
+    for l in net.blocks(&["load"]) {
+        let n = net.number(l, "t")?;
+        if buses.contains(&n) {
+            at.insert(
+                n,
+                (
+                    load_base(l, drv, "p", "p_mw"),
+                    load_base(l, drv, "q", "q_mvar"),
+                ),
+            );
+        }
+    }
+    for n in buses {
+        at.entry(*n).or_insert_with(|| ("0".into(), "0".into()));
+    }
+    Ok(at)
 }
 
 /// The tag names a case publishes, in bennu order.

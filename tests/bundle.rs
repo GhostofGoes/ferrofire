@@ -423,3 +423,14 @@ fn bundle_carries_the_feeder() {
     assert!(e.contains("gone.json"), "{e}");
     assert!(!d.join("o2").exists());
 }
+
+#[test]
+fn ibr_plant_bundles() {
+    let out = bundle("ibr", &model("ibr-plant.yaml"));
+    let b = embedded(&out).unwrap().unwrap();
+    assert_eq!(b.files[0].0, "ibr-plant.yaml");
+    assert_eq!(
+        b.files[0].1,
+        std::fs::read(model("ibr-plant.yaml")).unwrap()
+    );
+}
