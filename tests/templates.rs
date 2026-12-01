@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 fn scratch(tag: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("templates-{tag}-{n}"));
+    // The process id keeps tests apart when each runs in its own process (cargo-nextest), where every counter starts at 0.
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("templates-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

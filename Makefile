@@ -74,8 +74,14 @@ rtu-image-smoke:   # boot the RTU image in QEMU (container, TCG) and run the SSH
 	image/test/smoke.sh
 # The instrumented tests run first and on their own: when one fails, cargo llvm-cov exits non-zero here with that test's name and output, before
 # crapper reads any coverage. Left to crapper, a failing test made it score every function 0% and print "CRAP threshold exceeded: 90.0 > 10.0" (ferrofire-qc5).
+# The coverage build links with the toolchain's rust-lld and keeps only line tables (coverage needs neither GNU ld nor full
+# debug info), and runs the tests with cargo-nextest when the image has it: every test of every binary at once.
+COV_ENV = S=$$(rustc --print sysroot); H=$$(rustc -vV | sed -n "s/^host: //p"); \
+	export RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-B$$S/lib/rustlib/$$H/bin/gcc-ld" CARGO_PROFILE_DEV_DEBUG=line-tables-only; \
+	RUNNER=$$(command -v cargo-nextest >/dev/null && echo "nextest --no-fail-fast")
 crap: golden image src-free   # crapper: CRAP score per function, fails above $(CRAP_MAX); writes .metrics/crap.edn
-	$(IN) bash -c 'mkdir -p target/coverage/rust && rm -f target/coverage/rust/lcov.info && cargo llvm-cov --lcov --output-path target/coverage/rust/lcov.info \
+	$(IN) bash -c '$(COV_ENV); mkdir -p target/coverage/rust && rm -f target/coverage/rust/lcov.info \
+	  && cargo llvm-cov $$RUNNER --lcov --output-path target/coverage/rust/lcov.info \
 	  && crapper --use-existing-coverage --threshold $(CRAP_MAX) src'
 dry: image src-free   # dryer: duplicate candidates scoring >= $(DRY_MIN), fails if any (dryer itself always exits 0)
 	$(IN) bash -c 'dryer --threshold $(DRY_MIN) src | tee /tmp/dry.out; ! grep -q ^DUPLICATE /tmp/dry.out'
