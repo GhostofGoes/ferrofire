@@ -34,7 +34,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check feeder-fixtures ieee13-export ieee123-export ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
+.PHONY: siren-check feeder-fixtures ieee13-export ieee123-export ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke fuzz-smoke-ci check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
 help:    # list targets
 	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -120,6 +120,11 @@ FUZZ_TARGETS := request datagram expr model fd_datagram fd_config fd_cmdif fd_mo
 FUZZ_SECS ?= 10
 fuzz-smoke: image   # every fuzz target for $(FUZZ_SECS)s each (CI); crashes land in fuzz/artifacts, turn each into a test
 	$(IN) bash -c 'cd fuzz && for t in $(FUZZ_TARGETS); do cargo +nightly fuzz run $$t -- -max_total_time=$(FUZZ_SECS) -max_len=4096 || exit 1; done'
+# CI form of fuzz-smoke: build every target once, then run the prebuilt binaries two at a time (any failing target fails the make).
+# cargo-fuzz puts the binaries in <target dir>/<host triple>/release; corpus and artifacts live under fuzz/ as in fuzz-smoke.
+fuzz-smoke-ci: image
+	$(IN) bash -c 'set -e; cd fuzz && cargo +nightly fuzz build; d=/src/target-linux/$$(rustc +nightly -vV | sed -n "s/^host: //p")/release; \
+	  printf "%s\n" $(FUZZ_TARGETS) | xargs -P2 -I{} bash -c "test -x $$d/{} && mkdir -p corpus/{} artifacts/{} && $$d/{} -max_total_time=$(FUZZ_SECS) -max_len=4096 -artifact_prefix=artifacts/{}/ corpus/{}"'
 fuzz: image   # one target until it finds something: make fuzz T=expr (T defaults to request); Ctrl-C to stop
 	$(IN) bash -c 'cd fuzz && cargo +nightly fuzz run $(or $(T),request)'
 check: fmt-check lint test crap dry deny   # every gate except mutate

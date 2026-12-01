@@ -10,22 +10,105 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR (or a re-dispatch) cancels the run it supersedes. Pushes to main are never cancelled (cancel only for
+# pull_request/workflow_dispatch, and dispatch has its own group so it cannot hit a main push). GitHub keeps one pending run per
+# group, so a burst of main pushes can drop the middle commits' runs; the last one always runs.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+# The Linux gates run as three parallel jobs (each builds the ff-rust image). Tests run once, under coverage, in the coverage job;
+# `make test` and `make check` stay for local use. TARGET_VOLUME=0 puts target-linux on the host so actions/cache can tar it.
+# Caches are restored on every run and saved from main only (PR-written caches would churn the repository's quota). They hold
+# dependency builds only: the workspace's own artefacts are deleted before the save, so the ferrofire crate rebuilds every run.
 jobs:
-  check:
+  static:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the dependency build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-static-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-static-
+      - name: Format, clippy, dryer, cargo-deny
+        run: make TARGET_VOLUME=0 fmt-check lint dry deny
+      - name: Prune workspace artefacts from the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: tools/ci-prune-target.sh target-linux
+      - name: Save the dependency build cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-static-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+
+  coverage:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - name: Build the ff-rust container
-        run: make image
-      - name: PYPOWER golden results
-        run: make golden
-      - name: Quality gates (fmt, clippy, tests, CRAP, dryer, cargo-deny)
-        run: make check
-      - name: Fuzz smoke run (10 s per target)
-        run: make fuzz-smoke
+      - name: Restore the dependency build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-coverage-
+      # crap depends on golden and image; its cargo llvm-cov run is the only test run in CI (no doctests exist in src).
+      - name: Tests under coverage, then the CRAP gate
+        run: make TARGET_VOLUME=0 crap
+      - name: Prune workspace artefacts from the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: tools/ci-prune-target.sh target-linux
+      - name: Save the dependency build cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+
+  fuzz:
+    # Main only: PRs skip the smoke run. A newer push to main cancels an older run still going.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    concurrency:
+      group: fuzz-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the dependency build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-fuzz-
+      - name: Fuzz smoke run (10 s per target, built once)
+        run: make TARGET_VOLUME=0 fuzz-smoke-ci
+      - name: Prune workspace artefacts from the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: tools/ci-prune-target.sh target-linux
+      - name: Save the dependency build cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile', 'fuzz/Cargo.lock') }}
 
   macos:
     # Native Apple Silicon build and the test files that pass on macOS (bead ferrofire-r4z tracks the rest: multicast
@@ -35,8 +118,8 @@ jobs:
     # its real-time latency bounds (p99 under a tick, watchdog rewrites every 250 ms) miss on the shared runner, and so
     # does studio_run's step_time_and_overruns_are_reported (an easy model logged an overrun in 0.6 s of wall clock).
     runs-on: macos-15
-    # A hang fails within the hour instead of the 6 h default.
-    timeout-minutes: 60
+    # A hang fails within 40 minutes instead of the 6 h default.
+    timeout-minutes: 40
     env:
       # One test thread: the runner has 3 cores, and parallel tests that run providers and clocks starve each other.
       # tests/ports.rs is left out: its child processes inherit this and the parent waits for them for ever.
@@ -52,17 +135,39 @@ jobs:
       - name: Build the studio editor
         working-directory: studio/web
         run: npm ci --ignore-scripts && npm run build
-      - name: Build
-        run: cargo build --release --locked
-      - name: Unit tests
+      - name: Restore the dependency build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-15-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-macos-15-
+      # Catches a plain-feature compile break without a separate release build.
+      - name: Check
+        run: cargo check --release --locked
+      # Unit and integration tests in one call, so the crate compiles once (the studio binary is built along with them).
+      # The skip names are unique, so applying them to every test binary is harmless.
+      - name: Unit and integration tests that run on macOS
         run: >-
-          cargo test --release --locked --lib --
+          cargo test --release --locked --lib --test bench --test bennu --test cli --test cmdif_net --test diagram --test dnp3_golden --test dnp3_robust --test dnp3_udp --test elastic_tls --test explain --test fd_flap --test fd_robust --test feeder --test feeder_log --test fielddevice --test gt --test health --test helics --test hil_diagram --test hil_fd --test iccp_net --test iec104_master --test iec104_net --test iec61850_net --test iec61850_robust --test iec61850_rtu --test lu --test modbus_clients --test modbus_emfile --test modbus_golden --test modbus_net --test netns --test pull --test robust --test scpi_client --test scpi_controller --test scpi_golden --test scpi_hislip --test scpi_net --test scpi_transport_golden --test scpi_vxi11 --test simulink --test snapshots --test studio_hw --test studio_run --test studio_workspace --test toolchain --test trace --test water --test waterway --
           --skip fd::input::tests::serve_receives_from_a_multicast_group
           --skip fd::net::tests::a_serial_port_is_opened_again_after_its_session_ends
           --skip hw::device::tests::the_thread_polls_at_its_period_and_a_disarm_does_not_wait_for_the_next_one
           --skip hw::device::tests::a_watchdog_device_is_rewritten_every_200_ms_whatever_the_period
-      - name: Integration tests that run on macOS
-        run: cargo test --release --locked --test bench --test bennu --test cli --test cmdif_net --test diagram --test dnp3_golden --test dnp3_robust --test dnp3_udp --test elastic_tls --test explain --test fd_flap --test fd_robust --test feeder --test feeder_log --test fielddevice --test gt --test health --test helics --test hil_diagram --test hil_fd --test iccp_net --test iec104_master --test iec104_net --test iec61850_net --test iec61850_robust --test iec61850_rtu --test lu --test modbus_clients --test modbus_emfile --test modbus_golden --test modbus_net --test netns --test pull --test robust --test scpi_client --test scpi_controller --test scpi_golden --test scpi_hislip --test scpi_net --test scpi_transport_golden --test scpi_vxi11 --test simulink --test snapshots --test studio_hw --test studio_run --test studio_workspace --test toolchain --test trace --test water --test waterway -- --skip step_time_and_overruns_are_reported
+          --skip step_time_and_overruns_are_reported
+      # Only relinks the bin if the tests did not leave target/release/ferrofire.
+      - name: Build the studio binary
+        run: cargo build --release --locked
+      - name: Prune workspace artefacts from the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: tools/ci-prune-target.sh target/release
+      - name: Save the dependency build cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-15-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: Studio serves the editor
         run: |
           mkdir -p "$RUNNER_TEMP/studio"
