@@ -788,12 +788,12 @@ fn authoring_doc_names_every_schema_key() {
 }
 
 #[test]
-fn readme_lists_every_lesson() {
-    let readme = std::fs::read_to_string("README.md").expect("README.md");
+fn studio_md_lists_every_lesson() {
+    let readme = std::fs::read_to_string("docs/studio.md").expect("docs/studio.md");
     for l in lessons::all() {
         assert!(
             readme.contains(&format!("`{}`", l.name)),
-            "README.md does not list lesson `{}`",
+            "docs/studio.md does not list lesson `{}`",
             l.name
         );
     }

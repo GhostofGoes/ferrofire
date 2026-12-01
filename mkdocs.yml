@@ -1,0 +1,134 @@
+site_name: ferrofire
+site_description: The simulated plant behind a phenix / SCEPTRE cyber range
+site_url: https://adamsrnmsu.github.io/ferrofire/
+repo_url: https://github.com/adamsrnmsu/ferrofire
+repo_name: adamsrnmsu/ferrofire
+docs_dir: docs
+site_dir: target/site
+strict: true
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: img/brand/logo.png
+  favicon: img/brand/favicon.png
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.indexes
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.highlight
+    - search.suggest
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: amber
+      toggle: {icon: material/weather-night, name: Switch to dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: deep orange
+      toggle: {icon: material/weather-sunny, name: Switch to light mode}
+
+extra_css:
+  - stylesheets/extra.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/adamsrnmsu/ferrofire
+      name: ferrofire on GitHub
+
+# Internal plans, specs, session logs and raw bench data stay in the repository only.
+exclude_docs: |
+  superpowers/
+  lessons/
+  live-tools/
+  bench/results/
+  field-device-spec.md
+  field-device-protocols-plan.md
+  profiling.md
+  quality.md
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: docs
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Quick start: quickstart.md
+      - Install: install.md
+  - Models and studio:
+      - Studio guide: studio-guide.md
+      - Templates: templates.md
+      - Model format: model-format.md
+      - Ladder logic: ladder.md
+      - Water coefficients: water-coefficients.md
+      - Bundles: bundles.md
+      - Studio reference: studio.md
+  - Integrations:
+      - HELICS: helics.md
+      - Hardware in the loop: hil.md
+      - External modules: modules.md
+  - Field devices:
+      - "Field device: config.xml": field-device-config.md
+      - Protocols: protocols.md
+      - Clients and gateways: field-device-clients.md
+      - IEC 61850: field-device-iec61850.md
+      - ICCP / TASE.2: field-device-iccp.md
+      - ICCP parsers: iccp-parsers.md
+      - MQTT and Sparkplug B: field-device-mqtt.md
+      - SCPI: field-device-scpi.md
+  - Operating:
+      - Tools: tools.md
+      - Frontends: frontends.md
+      - Pull-bridge: pull-bridge.md
+      - Ground truth in Elasticsearch: ground-truth-elastic.md
+      - Siren compatibility: siren.md
+  - Reference:
+      - Datagram v1 wire format: datagram-v1.md
+      - Architecture: architecture.md
+  - Verification and benchmarks:
+      - Verification report: verification.md
+      - Results at a glance: results.md
+      - Findings: findings.md
+      - Testing: testing.md
+      - Benchmarks:
+          - Datagram v1: bench/datagram-v1-bench.md
+          - Transport comparison: bench/transport-comparison.md
+          - Control latency: bench/control-latency.md
+          - Field device: bench/field-device.md
+          - Maximum publish rate: bench/max-rate.md
+          - C++ provider: bench/cpp-provider.md
+  - Development:
+      - Development: development.md

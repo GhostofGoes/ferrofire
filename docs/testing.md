@@ -2,18 +2,17 @@
 
 This page says, for each component and protocol, what is checked, against what, how to run it, what is not covered, and what
 could cover it. It is written so the gaps are as visible as the coverage. Where a claim rests on a committed file, the file is
-named. Numbers come from [results.md](results.md) and the raw data under `docs/bench/results/`.
+named. Numbers come from [Results at a glance](results.md) and the raw data under `docs/bench/results/`.
 
-Terms. An **oracle** is something other than our own code that decides whether our output is right (stock bennu, PYPOWER, a
-third-party client, a packet dissector). A **peer** is an independent program that talks to ours. A test that only compares our
-code with our own reading of a standard shows consistency, not correctness; the table marks which is which.
+!!! note "Terms"
+    An **oracle** is something other than our own code that decides whether our output is right (stock bennu, PYPOWER, a third-party client, a packet dissector). A **peer** is an independent program that talks to ours. A test that only compares our code with our own reading of a standard shows consistency, not correctness; the table marks which is which.
 
 ## Summary
 
 | Component | Strategy | Independent oracle | Status |
 |---|---|---|---|
-| Provider engine, waterway model | Unit tests; trace golden; closed-loop transit test | None: the golden was captured from ferrofire's own earlier `physics.rs`. Live: stock bennu RTUs read the values over Modbus | Covered; verification only (the code computes its stated equations, plant fidelity is not claimed), see [verification.md](verification.md) |
-| Power flow | Goldens from PYPOWER 5.1.19 (case9, 14, 30, 57, 118, 300; DC; a branch outage); properties; drop-in test against stock pybennu | PYPOWER (stock pybennu's solver) | Covered for AC and DC power flow; PYPOWER, pandapower and MATPOWER's case9 solution agree, see [verification.md](verification.md) |
+| Provider engine, waterway model | Unit tests; trace golden; closed-loop transit test | None: the golden was captured from ferrofire's own earlier `physics.rs`. Live: stock bennu RTUs read the values over Modbus | Covered; verification only (the code computes its stated equations, plant fidelity is not claimed), see [Verification report](verification.md) |
+| Power flow | Goldens from PYPOWER 5.1.19 (case9, 14, 30, 57, 118, 300; DC; a branch outage); properties; drop-in test against stock pybennu | PYPOWER (stock pybennu's solver) | Covered for AC and DC power flow; PYPOWER, pandapower and MATPOWER's case9 solution agree, see [Verification report](verification.md) |
 | Datagram v1 | Wire-spec test vector; receiver rules; `tc netem` bench; one hour on the live range; Wireshark dissector | Stock bennu RTUs consume it; tshark with `ferrofire_datagram.lua`; the hash vector is checked in Rust and in Python | Covered; no real network loss measured |
 | Request/reply (REP) robustness | Every-request-gets-one-reply tests; fuzz target; fault injection on the bench and range | libzmq client in the interop tests; stock bennu clients on the range | Covered; fuzz is a smoke run |
 | Tools (`probe`, `doctor`, `top`, `log`, `explain`) | insta snapshot tests of text and `--json`; integration tests against a real `run`; live captures | The live range (stock RTUs, OVS) | Covered; snapshots pin format, not correctness |
@@ -22,10 +21,12 @@ code with our own reading of a standard shows consistency, not correctness; the 
 | IEC 61850 MMS + GOOSE | libiec61850 client examples and GOOSE subscriber; tshark `mms`/`goose`; in-process client; fuzz | libiec61850 (GPL, test peers only), tshark. No stock oracle: bennu has no 61850 server | Covered against one independent stack; the server library is young |
 | ICCP / TASE.2 server | `mms_utility` browse and read; our thin ICCP client; tshark `mms`; fuzz; igs-iec-tase2 and telcon-tase2 as clients and as servers | Two independent, young TASE.2 stacks (igs, telcon) plus two real captures (checked by the parsers); libiec61850 and tshark for the MMS layer | Better: three readings of the standard agree on most of block 1; known disagreements are marked (below). Still no oracle |
 | ICCP parsers (Zeek, Wireshark) | btest baselines and field goldens over `tests/pcaps/iccp`; the two real captures when fetched | tshark's own MMS dissector underneath; the Wireshark wiki `mms.pcap` and the chaugan capture (real ICCP) | Tested on synthetic captures and, locally, on two real ones |
-| Modbus client and DNP3 master (`bennu` and `fep` modes) | Stock transcripts (command-interface replies and wire bytes) recorded from the stock fd-clients and replayed in-process; conformance with our client against the stock server (`modbus-client`, `dnp3-client`); whole-device FEP tests (gateway, echo rule, peer down or silent); fuzz of the response decoders | Stock bennu fd-client and servers (v2026.11.03), tshark and Zeek as observers | `bennu` mode: transcript equal to stock's, divergences listed in [conformance/README.md](../conformance/README.md#field-device-clients). `fep` mode has no oracle: tested against our own servers only |
-| MQTT client + Sparkplug B | Unit tests of the engine and the payload codec; integration tests against a real Mosquitto child process; conformance with mosquitto_pub/sub, Eclipse Paho, an Eclipse Tahu host, tshark and Zeek; fuzz of the NCMD decoder | Mosquitto (broker), Paho and mosquitto clients (MQTT), Tahu (Sparkplug payload codec), tshark `mqtt`, Zeek `mqtt_*` logs. No stock oracle: bennu has no MQTT | Covered for the subset in [field-device-mqtt.md](field-device-mqtt.md); Sparkplug host behaviour is only as good as one Tahu run |
-| SCPI instrument server (raw socket, HiSLIP, VXI-11) + `ferrofire scpi` client | Unit tests of the syntax, the status model, the routes, the HiSLIP state machine and the XDR/RPC service; transcript goldens (`tests/golden/scpi.transcript`, `hislip.transcript` frame by frame, `vxi11.transcript` XDR word by word); socket tests per transport (`scpi_net`, `scpi_hislip`, `scpi_vxi11`); the client binary against all three; conformance with PyVISA (socket, HiSLIP, VXI-11), lxi-tools (raw and VXI-11) and our client; fuzz of the line buffer and parser, the HiSLIP header and state machine, the RPC record reader and XDR decoder | PyVISA 1.16.2 + pyvisa-py 0.8.1 and lxi-tools 2.8-1 (independent clients, and independent HiSLIP and ONC RPC implementations), tshark (its HiSLIP, portmap and VXI-11 dissectors judge the framing) and Zeek as observers. No stock oracle: bennu has no SCPI, and the expected texts are our reading of SCPI-99 and IEEE 488.2 | Covered for the subset in [field-device-scpi.md](field-device-scpi.md); the standards are not independently executable, so the transcript is consistency with our reading, plus what two client stacks accept |
-| Ground truth to Elasticsearch/OpenSearch (`ferrofire groundtruth`, the provider `[elastic]` export) | Unit tests of every pure piece; a fake-server test file; real Elasticsearch 8, OpenSearch 2 and a secured Elasticsearch 8 in containers; a field-by-field differential against the stock `groundtruth_monitor.py`; the SCORCH `providerdata` check | Stock pybennu (monitor, mapping), the servers themselves, the SCORCH component's own code | Covered for the documented subset; see [ground-truth-elastic.md](ground-truth-elastic.md); the stock side runs with two shims (below) |
+| Modbus client and DNP3 master (`bennu` and `fep` modes) | Stock transcripts (command-interface replies and wire bytes) recorded from the stock fd-clients and replayed in-process; conformance with our client against the stock server (`modbus-client`, `dnp3-client`); whole-device FEP tests (gateway, echo rule, peer down or silent); fuzz of the response decoders | Stock bennu fd-client and servers (v2026.11.03), tshark and Zeek as observers | `bennu` mode: transcript equal to stock's, divergences listed in [the conformance README](https://github.com/adamsrnmsu/ferrofire/blob/main/conformance/README.md#field-device-clients). `fep` mode has no oracle: tested against our own servers only |
+| MQTT client + Sparkplug B | Unit tests of the engine and the payload codec; integration tests against a real Mosquitto child process; conformance with mosquitto_pub/sub, Eclipse Paho, an Eclipse Tahu host, tshark and Zeek; fuzz of the NCMD decoder | Mosquitto (broker), Paho and mosquitto clients (MQTT), Tahu (Sparkplug payload codec), tshark `mqtt`, Zeek `mqtt_*` logs. No stock oracle: bennu has no MQTT | Covered for the subset in [MQTT and Sparkplug B](field-device-mqtt.md); Sparkplug host behaviour is only as good as one Tahu run |
+| SCPI instrument server (raw socket, HiSLIP, VXI-11) + `ferrofire scpi` client | Unit tests of the syntax, the status model, the routes, the HiSLIP state machine and the XDR/RPC service; transcript goldens (`tests/golden/scpi.transcript`, `hislip.transcript` frame by frame, `vxi11.transcript` XDR word by word); socket tests per transport (`scpi_net`, `scpi_hislip`, `scpi_vxi11`); the client binary against all three; conformance with PyVISA (socket, HiSLIP, VXI-11), lxi-tools (raw and VXI-11) and our client; fuzz of the line buffer and parser, the HiSLIP header and state machine, the RPC record reader and XDR decoder | PyVISA 1.16.2 + pyvisa-py 0.8.1 and lxi-tools 2.8-1 (independent clients, and independent HiSLIP and ONC RPC implementations), tshark (its HiSLIP, portmap and VXI-11 dissectors judge the framing) and Zeek as observers. No stock oracle: bennu has no SCPI, and the expected texts are our reading of SCPI-99 and IEEE 488.2 | Covered for the subset in [SCPI](field-device-scpi.md); the standards are not independently executable, so the transcript is consistency with our reading, plus what two client stacks accept |
+| Ground truth to Elasticsearch/OpenSearch (`ferrofire groundtruth`, the provider `[elastic]` export) | Unit tests of every pure piece; a fake-server test file; real Elasticsearch 8, OpenSearch 2 and a secured Elasticsearch 8 in containers; a field-by-field differential against the stock `groundtruth_monitor.py`; the SCORCH `providerdata` check | Stock pybennu (monitor, mapping), the servers themselves, the SCORCH component's own code | Covered for the documented subset; see [Ground truth in Elasticsearch](ground-truth-elastic.md); the stock side runs with two shims (below) |
+| Studio (API, MCP, live runs, ladder, lessons, templates, tutor) | Rust tests `tests/studio_*.rs`, `tests/ladder.rs`, `tests/tc6.rs`, `tests/lessons.rs`, `tests/templates.rs`; Playwright in a browser (`make web-e2e`) | None for the editor; lessons cite their sources | Covered; see [studio](studio.md) and [verification](verification.md) |
+| HELICS, islands, IBR, hardware in the loop | `tests/helics.rs`, `tests/fd_helics.rs`, `tests/islands.rs`, `tests/ibr.rs`, `tests/hil_model.rs`, `tests/hil_fd.rs`; `make hil-arduino-fake` | HELICS broker; closed forms and PYPOWER for islands; see [verification](verification.md) | Covered by tests; hardware runs are manual ([hil](hil.md)) |
 | Whole system | Burger range boards, live range runs | Stock bennu, phēnix, OVS | Covers stock bennu fixes and ferrofire runs; see below |
 
 Everything below is in the repo and runs from `make`. Make targets that need docker run in the `ff-rust:22.04` container or
@@ -46,13 +47,13 @@ in the `ferrofire-testpeers` image (`make testpeers`, about 10 minutes the first
 - Drop-in: `tests/pypower-conformance.sh` installs ferrofire as `pybennu-power-solver` in a `bennu:arm64` container and compares
   it with the stock pybennu `PyPower` class on case9 and the soap case300 (needs a Lima VM; `make linux` first). Also
   `tests/conformance.sh`.
-- Q limits (bead ww-1df.2): `tests/power.rs` checks the four goldens, that the unconstrained solve violates the limits while the enforced one does
+- Q limits: `tests/power.rs` checks the four goldens, that the unconstrained solve violates the limits while the enforced one does
   not (so each case proves something), the "every generator out of range" no-solution result, the multi-slack refusal, and a live `mvar_max` write
   through `Power`. **PYPOWER 5.1.19 cannot run its own Q-limit branch** (it indexes arrays with float bus numbers, so the first violation raises
   `IndexError`; the slack-conversion line sets a bus type to a bus index; `a == PV | b == REF` is a chained comparison). `gen_pypower.py` therefore runs
   `runpf` with exactly those lines repaired (index casts, parentheses, `PV`), asserting each replaced line exists; the algorithm is PYPOWER's. The golden
   files carry the tightened `QMAX`/`QMIN` they were made with, and the Rust test applies those. Not covered: `ENFORCE_Q_LIMS = 2` (one gen per pass).
-- Ground-truth page (bead ww-1df.3): unit tests of the routes, HTML and JSON (escaping, staleness at the limit, `null` for non-finite values) in
+- Ground-truth page: unit tests of the routes, HTML and JSON (escaping, staleness at the limit, `null` for non-finite values) in
   `src/gt.rs`; `tests/gt.rs` serves a real listener over the live table, checks 404/405, that silent clients do not stop other clients or
   `top::publish`, and that a real `ferrofire run --gt-addr` lists its own tags. No stock oracle: `simulinkgt` has no source and is x86 only, so the page
   is specified by what this task needed (value, age, staleness, JSON), not diffed against it.
@@ -78,13 +79,13 @@ waterway transit against the original Simulink model output where it exists.
 ## Datagram v1
 
 **Checked.**
-- Wire format: the test vector in [datagram-v1.md](datagram-v1.md) (endpoint, `H(endpoint)`, group, one complete datagram in hex)
+- Wire format: the test vector in [Datagram v1](datagram-v1.md) (endpoint, `H(endpoint)`, group, one complete datagram in hex)
   is asserted in `tests/bennu.rs` and, with a separate Python hash, in `tools/wireshark/test.sh`.
 - Receiver rules (`ferrofire::datagram::Receiver`), `tests/robust.rs`: garbage, truncated, wrong-group, duplicate and old
   datagrams are dropped, reordered chunks of one cycle all apply, a late old cycle does not overwrite newer values, a restarted
   provider is detected after reordering, shuffled chunks give the state of in-order delivery, random datagrams never panic.
 - Sender: UDP send errors are counted and never block the tick.
-- Netem bench ([datagram-v1-bench.md](bench/datagram-v1-bench.md), 117 runs in `docs/bench/results/raw-datagram-v1/`): sequence
+- Netem bench ([Datagram v1 benchmark](bench/datagram-v1-bench.md), 117 runs in `docs/bench/results/raw-datagram-v1/`): sequence
   numbers against injected loss (0.1 / 1 / 5 % read as 0.10-0.17 / 1.07-1.34 / 5.07-5.14 %), cycle completeness against the
   (1-p)^D model, jitter and reordering, per-RTU fan-out, restarts, faults, pull-bridge.
 - Live range, section G: one hour, two stock bennu RTUs, one OVS bridge: 35 993 / 35 993 / 35 994 datagrams, 0 lost, duplicated
@@ -95,7 +96,7 @@ waterway transit against the original Simulink model output where it exists.
 **Oracle.** Stock bennu RTUs (they accept the datagrams and publish the values over Modbus, which a Modbus client reads); `tc
 netem` for loss (the injected rate is the reference for the measured one); tshark.
 
-- Sender (ww-1df.27): `tests/bennu.rs` (`*` sets IP_MULTICAST_IF, `send_all` waits on EAGAIN with a bounded budget and counts drops, a full 8112-tag cycle
+- Sender: `tests/bennu.rs` (`*` sets IP_MULTICAST_IF, `send_all` waits on EAGAIN with a bounded budget and counts drops, a full 8112-tag cycle
   loses nothing) and `tests/netns.rs`: a private network namespace holding one TUN interface address and no multicast or default route; the
   publish must leave through it. It needs CAP_SYS_ADMIN, so `make netns` runs it in a privileged container (plain `make test` skips it).
 
@@ -108,7 +109,7 @@ report, with captures in `docs/live-tools/`.
 - The bench is one VM with one clock, so transit times from `_ff.t` are real only there. Two live RTUs only.
 - The receiver and the bench client are ours. The only third-party consumer is stock bennu's reader, which ignores what it
   does not subscribe to; it does not check sequence numbers.
-- The finding that the first receiver dropped reordered chunks (ww-d4a) came from the bench, not from a unit test: the unit
+- The finding that the first receiver dropped reordered chunks came from the bench, not from a unit test: the unit
   tests had not modelled reordering.
 
 **Ideas.** Run the same streams across a physical switch and a second host. Replay a bursty-loss trace instead of uniform loss.
@@ -122,7 +123,7 @@ multipart and oversize requests get one `ERR`, a client survives a lost reply, m
 keys get a "did you mean" (`tests/robust.rs`, 19 tests). Fuzz targets under `fuzz/fuzz_targets/` (`request`, `datagram`, `expr`,
 `model`, and `fd_*` for the field device) run on random bytes. On the bench and range: provider killed and restarted, all
 replies dropped for 4 s, about 3 000 random requests of up to 12 MB, non-UTF-8, `nan` and `1e999`: every request answered,
-provider up ([results.md](results.md)).
+provider up ([Results at a glance](results.md)).
 
 **Oracle.** The property is "no panic and a reply", which needs no oracle. Interop tests use a libzmq client against the
 pure-Rust `zeromq` crate; stock bennu clients talk to it on the range.
@@ -144,7 +145,7 @@ for the commands both implement.
 **Checked.** `probe`, `doctor`, `explain`, `log` and `top --once` text and `--json` output are pinned by insta snapshots in
 `tests/snapshots/` (`tests/snapshots.rs`, `tests/log.rs`); `tests/probe.rs`, `doctor.rs`, `top.rs`, `log.rs` and `explain.rs` run the
 real commands against a real `run` process, and `top` is also driven through a pty. Live captures in
-[live-tools/README.md](live-tools/README.md) (`docs/live-tools/captures/`): writes reaching rtu-1's Modbus registers within
+[the live-tools notes](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/live-tools/README.md) (`docs/live-tools/captures/`): writes reaching rtu-1's Modbus registers within
 577 ms, timed `play`, 60 s `record` (601 rows, no gaps), `diff` catching a register written straight onto an RTU, `top` showing
 `STALE` when the provider stops, `doctor` catching a wrong multicast route, a starved member and a 1.0 s clock skew.
 
@@ -163,8 +164,8 @@ range; they are not repeated in CI. `doctor` was shown on the three faults above
 
 The core is the config loader, datastore, logic, provider link and module registry (`src/fd`), shared by all protocol modules.
 
-**Checked.** `tests/fielddevice.rs`, `tests/fd_robust.rs` (hostile configs and inputs), `tests/fd_flap.rs` (a stale datagram after the provider's ACK must not flap the Modbus read-back, ww-1df.32), fuzz targets `fd_config` and `fd_datagram`,
-and the gates below. Semantics come from [field-device-spec.md](field-device-spec.md), which records what the stock bennu field
+**Checked.** `tests/fielddevice.rs`, `tests/fd_robust.rs` (hostile configs and inputs), `tests/fd_flap.rs` (a stale datagram after the provider's ACK must not flap the Modbus read-back), fuzz targets `fd_config` and `fd_datagram`,
+and the gates below. Semantics come from [the field-device specification](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/field-device-spec.md), which records what the stock bennu field
 device does, with probes in `conformance/stock/` (`probe_modbus.py`, `probe_modbus_overflow.py`, `probe_dnp3.py`, `probe_104.py`,
 `logic_corpus.xml`) run against `ffc-stock-2026.11.03:22.04` (`STOCK_IMAGE` overrides) on Docker Desktop by `conformance/stock/run-stock.sh`.
 
@@ -192,7 +193,7 @@ datastore after each step, as the DNP3 transcripts do for the wire.
   expert Error or Warn (a bad checksum is only a Warn, so Warns count); Zeek's ICSNPP `dnp3.log` and `dnp3_control.log` rows are
   asserted. `conformance/dnp3/smoke.sh` runs the stock `dnp3-client` against ours and reads `brkr:true` and `load-power:400.5`.
 - **dnp3py 0.6.0** ([craigpnnl/dnp3py](https://github.com/craigpnnl/dnp3py), PNNL, MIT, pure Python, 2026), a master written independently
-  of opendnp3 (ww-otj.55): `conformance/dnp3/dnp3py_master.py` does an integrity poll, a class poll, a direct operate (g41 idx 2), a
+  of opendnp3: `conformance/dnp3/dnp3py_master.py` does an integrity poll, a class poll, a direct operate (g41 idx 2), a
   select + operate (g41 idx 1) and a direct CROB (g12 idx 5), and asserts the point sets it decoded (binary inputs 2 and 5, analog inputs
   0 to 2). It exposes no control statuses, so `check.sh` reads them off the wire: four responses, all status 0 (SUCCESS). Result: it
   passes against the stock device and against ours, with tshark expert info clean. No disagreement found.
@@ -217,12 +218,12 @@ same bridge, and one probe's publishes land on the other (this contaminated the 
   standard, so do we.
 - Only the stock configuration shapes in the probes are covered; other object groups, unsolicited responses and secure
   authentication are not.
-- The testpeers image has been built for arm64 only. The publish workflow builds amd64 too, but it runs only on a `v*` tag and
-  none exists yet, so an amd64 build has not been exercised.
+- The testpeers image has been built for arm64 only here. The publish workflow builds amd64 too and ran once, on a test tag; no
+  conformance run on amd64 is recorded in this report.
 
 **Ideas.** Run opendnp3's own outstation test suite or a DNP3 conformance tool against ours (the DNP3 Users Group publishes
 conformance test procedures; whether a free tool exists was not checked). Build and run the testpeers image on amd64. More
-independent masters, found by the ww-otj.55 search and not yet run: [otfabric/dnp3-interop](https://github.com/otfabric/dnp3-interop)
+independent masters, found by the peer search below and not yet run: [otfabric/dnp3-interop](https://github.com/otfabric/dnp3-interop)
 (MIT; ghcr.io images of five stacks with a JSON-lines contract: opendnp3, DSC go-dnp3, dnp3py, cB-Sigma dnp3, nfm-dnp3; arm64
 manifests unchecked), [cB-Sigma/dnp3](https://github.com/cB-Sigma/dnp3) (Apache-2.0, Go, Secure Authentication v5, file transfer),
 [otfabric/go-dnp3](https://github.com/otfabric/go-dnp3) (MIT; possibly the same author family as cB-Sigma, so not two opinions) and
@@ -239,7 +240,7 @@ our server on `lo`; `check.sh` asserts tshark's `mms` Initiate, GetNameList, Rea
 (appid, gocbRef, data set, entries) and what the peers printed. Values are not asserted, because the device's inputs come from
 whatever publishes on the multicast group. 0 malformed frames and no expert warnings.
 
-Two further clients, independent of libiec61850 and of `iec61850-rs` (ww-otj.55), run in the same capture:
+Two further clients, independent of libiec61850 and of `iec61850-rs`, run in the same capture:
 - **iec61850bean 1.9.0** ([beanit/iec61850bean](https://github.com/beanit/iec61850bean), Apache-2.0, Java, own ASN.1 codec, Maven Central,
   sha256-pinned in the Dockerfile; last commit 2023-06, stable). `ConsoleClient` with `m` and `ga`: association, GetNameList and
   GetVariableAccessAttributes for the whole model, the `LLN0.Events` data set, and a read of all data. `check.sh` fails on a missing model,
@@ -261,7 +262,7 @@ client and GOOSE subscriber); `make conformance PROTO=iec61850`; `cargo +nightly
 - Three clients now (libiec61850, bean, go-iec61850), but none of them is a server, and none was run against a differently-configured model
   (all use libiec61850's `simpleIOGenericIO` names). The Go stack's author cross-tests it against libiec61850 and bean, so its agreement
   is partly theirs. An agreement between `iec61850-rs` and ferrofire's use of it is not independent of the library.
-- GOOSE: libiec61850's `goose_subscriber_example` receives nothing on `lo` (ww-otj.72). Cause found: its Linux receiver attaches the kernel
+- GOOSE: libiec61850's `goose_subscriber_example` receives nothing on `lo`. Cause found: its Linux receiver attaches the kernel
   filter `ether proto 0x88b8` (offset 12), which drops VLAN priority-tagged frames when the tag is inline, as on `lo` and virtual links; a
   NIC with VLAN offload strips the tag first. Our frames are tagged (VID 0, priority 4, as the standard recommends) and so are libiec61850's
   own publisher's: its publisher and subscriber examples do not hear each other on `lo` either. Not a ferrofire fault; the step is
@@ -307,28 +308,28 @@ bits and `TASE2_Version` {2000;8} on every read.
 
 **What still fails, and why** (all marked `xfail`):
 
-| Check | Peer | Why | Bead |
+| Check | Peer | Why | Status |
 |---|---|---|---|
-| telcon `read --kind real_q_time_tag` / `state_q_time_tag` | telcon | telcon decodes the QTimeTag structures as {value, flags, time}; ours and igs's are {time, value, flags}; no real capture holds one | ww-otj.69 |
-| telcon `transfer-set` against our server; our `arm` against telcon's server | telcon | telcon wants a 2-member `Transfer_Set_Name`; both real captures and ours have 3 (scope, domain, name) | ww-otj.70 |
-| our GetNameList / variables against igs's server | igs | the server does not serve GetNameList (its docs) | peer limit, ww-c43 |
-| our Identify, `Bilateral_Table_ID`, `TASE2_Version`, `Supported_Features`, data set members against telcon's server | telcon | the test daemon does not serve them (its own `blt-id` fails) | peer limit, ww-c43 |
+| telcon `read --kind real_q_time_tag` / `state_q_time_tag` | telcon | telcon decodes the QTimeTag structures as {value, flags, time}; ours and igs's are {time, value, flags}; no real capture holds one | open |
+| telcon `transfer-set` against our server; our `arm` against telcon's server | telcon | telcon wants a 2-member `Transfer_Set_Name`; both real captures and ours have 3 (scope, domain, name) | open |
+| our GetNameList / variables against igs's server | igs | the server does not serve GetNameList (its docs) | peer limit |
+| our Identify, `Bilateral_Table_ID`, `TASE2_Version`, `Supported_Features`, data set members against telcon's server | telcon | the test daemon does not serve them (its own `blt-id` fails) | peer limit |
 
 Skipped with a reason: igs writing a `Data_State` (its CLI sends a boolean), telcon reading `TASE2_Version` / `Supported_Features` (no
 command). igs `start` (interval and RBE) now passes: igs neither defines a data set nor reads `Next_DSTransfer_Set` and each CLI call is its own
-association, so `conformance/iccp/server.xml` presets `PRESET_DS` and two transfer sets in the partner row (ww-otj.71). The Transfer_Set_Name
-scope is `unsigned` on our side now (ww-otj.64; igstase2-server still refuses an unsigned scope in a *write*, DataAccessError 7, so our thin
+association, so `conformance/iccp/server.xml` presets `PRESET_DS` and two transfer sets in the partner row. The Transfer_Set_Name
+scope is `unsigned` on our side now (igstase2-server still refuses an unsigned scope in a *write*, DataAccessError 7, so our thin
 client writes an integer; our server takes both). The 12- and 13-member DSTransferSet, Buffer_Time and data sets that list
-`Transfer_Set_Name` / `DSConditions_Detected` with `variableListName` reports (ww-otj.65) are proved by two unit tests in
+`Transfer_Set_Name` / `DSConditions_Detected` with `variableListName` reports are proved by two unit tests in
 `src/fd/proto/iccp/mod.rs` that replay the real captures' client requests (mms.pcap frame 80, chaugan frames 81, 100 and 125, with the
 captures' domain names) and assert the structure of the server's answers against the captures (frames 101 and 515: unsigned scope,
 `variableListName`, one result per member). The captures themselves are not committed, so the requests are transcribed.
-Conclude and release (ww-otj.73): ISO 9506 Conclude only agrees that the association may end; the ACSE release (RLRQ, ISO 8650) follows from the
+Conclude and release: ISO 9506 Conclude only agrees that the association may end; the ACSE release (RLRQ, ISO 8650) follows from the
 concluding side and gets an RLRE, so the server no longer closes on the Conclude (the vendored `iec61850-rs` waits for the RLRQ, or the handshake
 budget). igs also sends one more session SPDU (an abort with the transport-disconnect bit) after our RLRE, so `src/fd/mms.rs` closes with a FIN and
 reads until the peer's FIN (`linger`, at most 1 s) instead of dropping the socket, which answered it with a reset. `proto.env` no longer allows
 'Connection reset'; it still allows the Wireshark decode gaps ('zero-byte MMS PDU', 'OID not implemented' on the peers' RLRQ data SPDU).
-`make conformance PROTO=iec61850` fails its GOOSE-subscriber step on the Lima daemon with the old binary and image too (ww-otj.72); the MMS steps pass.
+`make conformance PROTO=iec61850` fails its GOOSE-subscriber step on the Lima daemon with the old binary and image too; the MMS steps pass.
 `Bilateral_Table_ID` is domain-scoped on the wire in both real captures and in igs; we serve it in the VMD scope as well (a superset).
 
 **The real captures.** `tests/pcaps/iccp/fetch-real.sh` downloads the Wireshark wiki `mms.pcap` (ICCP between two utilities, 2005,
@@ -340,7 +341,7 @@ TASE2_Version above, and the Zeek analyzer with an empty weird.log and reporter.
 
 **Oracle.** None for the TASE.2 layer, but now three readings: ours, igs-iec-tase2 (clean-room from 60870-6-503/802 with clause
 references in its PROVENANCE.md) and telcon-tase2, plus two real captures for the wire shapes. **These peers are young and possibly
-AI-assisted, so agreement is evidence, not proof;** where they disagree with each other (ww-otj.69) the standard decides, and it is not
+AI-assisted, so agreement is evidence, not proof;** where they disagree with each other the standard decides, and it is not
 in the repo. Bit meanings of `Supported_Features` (bit n = block n+1; ours sets blocks 1 and 2) are from igs's model and four real
 `Supported_Features` values; the real ones set blocks 1, 2, 4, 5, 7 and others, never contradicting that numbering, but the numbering
 itself is still not checked against the text of 503 8.2.9.
@@ -351,17 +352,17 @@ itself is still not checked against the text of 503 8.2.9.
 **Gaps.**
 - IEC 60870-6-503 and -802 are paywalled and not in the repo. Only the validity and current-source codes were corroborated by a vendor
   document (Ipesoft D2000); the three stacks and the captures now corroborate the version, the 12-bit features, and most of block 1,
-  but not the QTimeTag order. Everything else is unverified ([field-device-iccp.md](field-device-iccp.md)).
+  but not the QTimeTag order. Everything else is unverified ([ICCP / TASE.2](field-device-iccp.md)).
 - Both new peers are test daemons, not products: telcon's does not serve the special variables, igs's does not serve GetNameList.
 - Conformance blocks 1 and 2 are reported; blocks 3 to 9 are not built. Operator request and critical reports are
   refused. No TLS (62351-3) or 62351-4.
 - The peer is identified by remote IP; the ACSE AP-title is not checked, because the pinned crate does not expose it. Our client
   does send one (igs's table requires it).
-- `iec61850-rs` 0.4.0 is patched in `third_party/` (Initiate nesting; see its PATCHES.md, ww-otj.68).
+- `iec61850-rs` 0.4.0 is patched in `third_party/` (Initiate nesting; see its PATCHES.md).
 
 **Ideas.**
 1. Buy the standard (IEC 60870-6-503 for the services and protocol, -802 for the object models) and check every layout line by
-   line against `model.rs` and `transfer.rs`. This settles ww-otj.69 and the feature bits.
+   line against `model.rs` and `transfer.rs`. This settles the QTimeTag order and the feature bits.
 2. More real captures: the other public collections ([automayt/ICS-pcap](https://github.com/automayt/ICS-pcap),
    [tjcruz-dei/ICS_PCAPS](https://github.com/tjcruz-dei/ICS_PCAPS)) were not read in full; none has been checked for QTimeTag objects.
 3. More open implementations as further readings: [FreeTase2](https://github.com/aklira/FreeTase2) (Python on libiec61850, GPL-3.0, blocks
@@ -398,11 +399,11 @@ bug in a layout. Compare the Wireshark script's output with a vendor tool's deco
 
 ## MQTT client and Sparkplug B
 
-`<mqtt-client>` ([field-device-mqtt.md](field-device-mqtt.md)); engine and codec in `src/fd/proto/mqtt/`.
+`<mqtt-client>` ([MQTT and Sparkplug B](field-device-mqtt.md)); engine and codec in `src/fd/proto/mqtt/`.
 
 **Strategy.** The module is split so that most of it needs no socket: `engine.rs` (what to publish when, command validation),
 `sparkplug.rs` (payload encode and decode) and the config parser are unit tested; `tests/mqtt_net.rs` runs the real client against
-a real Mosquitto started as a child process (`mosquitto` and `openssl` are in the `ff-rust` image (an image built before ww-otj.56 must be rebuilt: `docker build -t ff-rust:22.04 docker`, because `make image` only builds when the image is missing), so it runs under `make test` and
+a real Mosquitto started as a child process (`mosquitto` and `openssl` are in the `ff-rust` image (an image built before Mosquitto was added to it must be rebuilt: `docker build -t ff-rust:22.04 docker`, because `make image` only builds when the image is missing), so it runs under `make test` and
 under the mutator); `make conformance PROTO=mqtt` runs two `<mqtt-client>` elements (plain and Sparkplug) on one device against
 Mosquitto inside the `ferrofire-testpeers` image with the peers below.
 
@@ -446,7 +447,7 @@ and `mqtt_net.rs` use `rumqttc` on both sides.
 
 ## SCPI instrument server and client
 
-`<scpi-server>`, `<scpi-client>` and `ferrofire scpi` ([field-device-scpi.md](field-device-scpi.md)); `src/scpi/` (message syntax, the HiSLIP
+`<scpi-server>`, `<scpi-client>` and `ferrofire scpi` ([SCPI](field-device-scpi.md)); `src/scpi/` (message syntax, the HiSLIP
 frame format and the ONC RPC/XDR code, shared, and the client with its HiSLIP and VXI-11 wires in `transport.rs`) and `src/fd/proto/scpi/`
 (config and the raw socket in `mod.rs`, the I/O-free instrument in `device.rs`, the HiSLIP and VXI-11 servers in `hislip.rs` and
 `vxi11.rs`, the controller in `client.rs`).
@@ -553,7 +554,7 @@ not freely executable); `scpi_net.rs` and `scpi_client.rs` use our own client on
 
 ## Ground truth to Elasticsearch and OpenSearch
 
-What it is: [ground-truth-elastic.md](ground-truth-elastic.md). Beads: ww-1df.19 (monitor), ww-1df.20 (provider export).
+What it is: [Ground truth in Elasticsearch](ground-truth-elastic.md).
 
 **Checked.**
 - Pure pieces, as unit tests in `src/elastic/*.rs` and `src/groundtruth.rs`: UTC date arithmetic (leap day, the millisecond either side of midnight),
@@ -610,26 +611,23 @@ bulk push run as shipped. What this does not prove: that the real DISH socket an
 **Ideas.** Pause and unpause the container mid-run and count the documents; run both monitors against Malcolm's OpenSearch image
 already on the Lima VM; replay a recorded datagram capture through both monitors.
 
-## Independent peers and public captures (ww-otj.55)
+## Independent peers and public captures
 
 Several of our tests are circular (our client against our server; ICCP layouts recalled once and shared by the server, the test client and
-both parsers). ww-otj.55 searched GitHub, Maven, PyPI, crates.io and the literature (November 2026) for peers and captures that are not our
+both parsers). We searched GitHub, Maven, PyPI, crates.io and the literature (November 2026) for peers and captures that are not our
 code and not libiec61850, then ran the ones that built. Dates, licences and activity below come from the GitHub and crates.io APIs on
-2026-11-10; behaviour claims are from READMEs unless the table says we ran it. Smoke report: `/var/tmp/peer-smoke.md` (not committed).
+2026-11-10; behaviour claims are from READMEs unless the table says we ran it. The smoke report was kept outside the repository.
 
 **In the testpeers image and the harness now** (all separate processes, pinned, never in the Cargo graph):
 
 | Peer | Licence | Protocol | Check | Result |
 |---|---|---|---|---|
 | iec61850bean 1.9.0 | Apache-2.0 | IEC 61850 MMS client | `conformance/iec61850` (6 assertions) | agrees |
-| otfabric/go-iec61850 1.16.2 via `ffgoiec` | MIT | MMS client, GOOSE subscriber | `conformance/iec61850` (5 assertions) | agrees; replaces the libiec61850 GOOSE step (ww-otj.72) |
+| otfabric/go-iec61850 1.16.2 via `ffgoiec` | MIT | MMS client, GOOSE subscriber | `conformance/iec61850` (5 assertions) | agrees; replaces the libiec61850 GOOSE step |
 | dnp3py 0.6.0 | MIT | DNP3 master | `conformance/dnp3` (8 + 2 assertions) | agrees, against stock and against ours |
-| igs-iec-tase2, telcon-tase2 | Apache-2.0; MIT OR Apache-2.0 | ICCP client and server | `conformance/iccp` (ww-otj.67; section above) | found F1 to F3 and F8, fixed; see below |
+| igs-iec-tase2, telcon-tase2 | Apache-2.0; MIT OR Apache-2.0 | ICCP client and server | `conformance/iccp` (section above) | found F1 to F3 and F8, fixed; see below |
 
-**ICCP smoke findings** (filed and tracked in the ICCP section, not repeated here): F1 and F7 nesting level and service-error access code,
-ww-otj.61 (fixed); F2 12-bit `Supported_Features`, ww-otj.62 (fixed); F3 `TASE2_Version` 2000.8, ww-otj.63 (fixed); F4 Transfer_Set_Name
-scope as `unsigned`, ww-otj.64 (fixed); F5 and F6 12- and 13-member `DSTransferSet`, Buffer_Time, data sets with `Transfer_Set_Name` members and
-`variableListName` reports, ww-otj.65 (fixed); F8 calling AP-title, ww-otj.66 (fixed). Related: ww-otj.71 (preset data sets, fixed); open: ww-otj.69 (QTimeTag order), .70, .73.
+**ICCP smoke findings** (all fixed except where noted): nesting level and service-error access code (F1, F7); 12-bit `Supported_Features` (F2); `TASE2_Version` 2000.8 (F3); Transfer_Set_Name scope as `unsigned` (F4); 12- and 13-member `DSTransferSet`, Buffer_Time, data sets with `Transfer_Set_Name` members and `variableListName` reports (F5, F6); calling AP-title (F8); preset data sets. Still open: the QTimeTag field order and the 2-member `Transfer_Set_Name` (the table above).
 
 **Gaps this closed.** DNP3 had one master family (opendnp3); IEC 61850 had one client stack (libiec61850) under a server built on one young
 library; both now have independent clients that agree. ICCP's recalled layouts now meet two independent stacks and two real captures (the
@@ -639,7 +637,7 @@ flag-octet layout decodes about 190 000 real quality octets sensibly; the other 
 
 | Capture | Source and terms | Contents | Used |
 |---|---|---|---|
-| `mms.pcap.gz` | [Wireshark wiki](https://wiki.wireshark.org/MMS); no terms stated | 2005 ICCP between two utilities: association, 12-bit `Supported_Features`, TASE2_Version 1996.8, 12-member DSTransferSet writes, 115 reports | ICCP fetch script (ww-otj.67), never committed |
+| `mms.pcap.gz` | [Wireshark wiki](https://wiki.wireshark.org/MMS); no terms stated | 2005 ICCP between two utilities: association, 12-bit `Supported_Features`, TASE2_Version 1996.8, 12-member DSTransferSet writes, 115 reports | ICCP fetch script, never committed |
 | `iccp_with_switchover_anon.pcap` | [chaugan/wireshark-iccp-dissector](https://github.com/chaugan/wireshark-iccp-dissector), repo GPL-2.0; origin unconfirmed | 7972 frames, 9 associations, TASE2_Version 2000.8, 13-member transfer sets, 1895 `variableListName` reports | same |
 | ITI/ICS-Security-Tools `pcaps/dnp3`, `pcaps/IEC61850` | [ITI/ICS-Security-Tools](https://github.com/ITI/ICS-Security-Tools), repo CC-BY-4.0; per-capture terms unstated | 188 DNP3 files (authentication, file transfer, restart, unsolicited, CROB, malformed), 21 single-service MMS PDUs (cancel, kill, takeControl, getDomainAttributes...), GOOSE, one MMS+GOOSE session | `tests/pcaps/public/fetch.sh` (pinned commit, sha256 per file) and `check-parsers.sh`; not committed |
 | DNP3 Intrusion Detection Dataset | [Zenodo 7348493](https://zenodo.org/records/7348493), CC BY 4.0 | nine attack scenarios; benign traffic is opendnp3, so not an oracle | not used |
@@ -692,13 +690,13 @@ None gives the byte layouts of `Bilateral_Table`, `Transfer_Set`, DS conditions 
 and -802 text (ICCP section, idea 1).
 
 **Still open.** ICCP layouts are not checked against the standard. j60870 and go-iec104 are not yet run against our IEC 60870-5-104 server (stock's
-lib60870 is the oracle). Nothing was run on amd64. The "remaining options" above are untried; every one is a young single-author project except the
+lib60870 is the oracle). No conformance run on amd64 is recorded here. The "remaining options" above are untried; every one is a young single-author project except the
 bacnet-stack, open62541, OpENer, Mosquitto, python-snap7 and lib60870 group, which are the ones to prefer when the Tier 2 modules land.
 
 ## Quality gates
 
 These apply to the whole of `src/`, from [ub-mode](https://github.com/unclebob/ub-mode); numbers and history are in
-[quality.md](quality.md).
+[the quality report](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/quality.md).
 
 | Gate | What it checks | Run |
 |---|---|---|
@@ -737,9 +735,9 @@ Limits: each board is one run on one host; none exercises ferrofire's own field 
 
 ## Known gaps in one list
 
-1. ICCP/TASE.2 object layouts are from recall, checked against two young peers (igs, telcon) and two real captures but not the standard; the QTimeTag member order is disputed between the peers (ww-otj.69).
+1. ICCP/TASE.2 object layouts are from recall, checked against two young peers (igs, telcon) and two real captures but not the standard; the QTimeTag member order is disputed between the peers.
 2. IEC 61850 server rests on a young single-author library; three independent client stacks (libiec61850, bean, go-iec61850) agree with it, but no independent server has been used against our client side, and none has run a model other than libiec61850's example.
-3. No amd64 testpeers build exercised (the new peers are multi-arch: bean is Java, go-iec61850 pure Go, dnp3py pure Python) (the publish workflow exists, no tag has been pushed).
+3. No amd64 testpeers build exercised (the new peers are multi-arch: bean is Java, go-iec61850 pure Go, dnp3py pure Python) (the publish workflow ran once on a test tag; no amd64 conformance run is recorded).
 4. Fuzzing needs a nightly toolchain, and the CI run is 10 s per target.
 5. No loss measured on a real network; netem loss is uniform.
 6. Waterway physics golden comes from ferrofire's own earlier code; PYPOWER is the only power-flow reference.

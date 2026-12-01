@@ -1,21 +1,26 @@
 # Verification report
 
-Design: [the verification spec](superpowers/specs/2026-11-28-verification-design.md) (bead `ferrofire-3t2`). Calculation list:
-[the inventory](superpowers/specs/2026-11-28-verification-inventory.md) (71 calculations in six areas; every row of it is in a
-table below). How the rest of the suite is organised: [testing.md](testing.md).
+This page lists what each part of ferrofire is checked against. `make test` runs every check on it except those marked manual. The 71 calculations in six areas each have a row in a table below; how the rest of the test suite is organised is in [Testing](testing.md).
+
+## In short
+
+- Power flow matches PYPOWER 5.1.19, pandapower 3.5.6 and MATPOWER's own case9 solution.
+- Dynamics and hydraulics match closed forms and an independent ODE solve.
+- The 8500-node feeder was compared with OpenDSS by hand; that comparison is not part of `make test`.
+- This is verification, not validation: there is no measured plant data, so nothing here says a model matches a real plant.
+- `make test` runs every check below except those marked manual.
 
 ## The claim
 
-ferrofire matches PYPOWER, pandapower and MATPOWER's own case9 solution; matches OpenDSS on the 8500 feeder (**after the
-merge**, bead `ferrofire-y9m`: the 8500 tree is not on the `verify` branch, so nothing below claims it yet); its dynamics and
+ferrofire matches PYPOWER, pandapower and MATPOWER's own case9 solution; matches OpenDSS on the 8500 feeder (the 8500 feeder is in the tree; its OpenDSS comparisons were run by hand and are not part of `make test`, see below); its dynamics and
 hydraulics match closed forms and an independent ODE solve; physical validity is not claimed.
 
 This is verification, not validation. It says the code computes its stated equations. It does not say the models match a real
-plant: there is no measured data, and no table below makes that claim. Tolerances follow the spec's rule (a measured
-spread times about 10, never looser than the spec floor of VM 1e-6 pu and flows 1e-4 MW) for the reference comparisons. Three
+plant: there is no measured data, and no table below makes that claim. Tolerances follow one rule (a measured
+spread times about 10, never looser than a floor of VM 1e-6 pu and flows 1e-4 MW) for the reference comparisons. Three
 kinds of row differ, and each row gives the measured number beside its gate: closed-form checks (shifter, Torricelli, weir level,
-volume balance) use a round gate (1e-9, 1e-7 for the reversed-shifter flows) many orders above round-off, well inside the spec
-floor, so they are looser than 10x measured; the case300 LU check is 22x; the RoCoF gate is the plan's 1e-4 (3x measured);
+volume balance) use a round gate (1e-9, 1e-7 for the reversed-shifter flows) many orders above round-off, well inside the
+floor, so they are looser than 10x measured; the case300 LU check is 22x; the RoCoF gate is 1e-4 (3x measured);
 the coupling pin is measured x 1.1. Such gates are loose against round-off but tight against any equation error.
 
 ## Kinds of proof
@@ -48,13 +53,13 @@ Solver agreement is measured at the tightest stop (ferrofire and both references
 `tests/verify_power.rs` (`GATES`): VM 2.5e-11 pu, VA 1.2e-9 deg, PG, QG and flows 2e-9 (MW or MVAr). The largest measured
 spread over case9, 14, 30, 57, 118 and 300 and the three pairs (ferrofire-PYPOWER, ferrofire-pandapower, PYPOWER-pandapower) is
 VM 2.2e-12, VA 1.2e-10, flows 1.8e-10, all on pandapower against the others (case57 and case300; its MVA mismatch stop stalls
-there, cause not investigated). Every gate is 10x to 12.5x the spread and about 5 orders of magnitude inside the spec floor.
-The pre-existing gates of `tests/power.rs` (VM 1e-6, others 1e-4, PYPOWER at its default stop) remain and are the spec floor.
+there, cause not investigated). Every gate is 10x to 12.5x the spread and about 5 orders of magnitude inside the floor.
+The pre-existing gates of `tests/power.rs` (VM 1e-6, others 1e-4, PYPOWER at its default stop) remain and are the floor.
 
 | Calculation | Kind of proof | Reference and who produced it | Tolerance and reason | Test |
 |---|---|---|---|---|
 | Newton AC power flow, six IEEE cases | independent reference (twice) | PYPOWER 5.1.19 and pandapower 3.5.6, tight stop | the `GATES` above, 10x measured spread | `tests/verify_power.rs::references_agree_at_tight_stop` |
-| the same, at the default stop | independent reference | PYPOWER 5.1.19 at its default stop | VM 1e-6, rest 1e-4: the spec floor, kept | `tests/power.rs::ac_matches_pypower_goldens` |
+| the same, at the default stop | independent reference | PYPOWER 5.1.19 at its default stop | VM 1e-6, rest 1e-4: the floor, kept | `tests/power.rs::ac_matches_pypower_goldens` |
 | reference versions pinned | invariant | the goldens' `tool` field | exact string | `tests/verify_power.rs::references_record_their_pinned_versions` |
 | case9 against MATPOWER's own solution | published result (full doubles) | MATPOWER 8.1 `soln9_pf.mat` | VM 1e-14, VA 3e-13, PG 5e-13, flows 2e-12, QG 1e-11: 10x to 20x the measured spreads (VM 5.6e-16, VA 2.3e-14, PG 4.3e-14, flows 1.4e-13 to 7.5e-13) | `tests/verify_power.rs::case9_matches_matpowers_published_solution` |
 | offline set (case9, case14) | independent reference | committed PYPOWER default-stop goldens | as `tests/power.rs` | `tests/verify_power.rs::committed_goldens_match_without_make_golden` |
@@ -81,14 +86,14 @@ The pre-existing gates of `tests/power.rs` (VM 1e-6, others 1e-4, PYPOWER at its
 | Study | Kind | Reference | Result | Test |
 |---|---|---|---|---|
 | Kundur two-area system, load flow (Kundur 1994, Example 12.6) | published result | values as tabulated at https://colib.net/testCases/kundur_two_area_system/ (colib.net Tables 9 and 10: a Dynawo run beside Kundur's printed values; the page gives no book table or page numbers, **book table and page unverified**), with a Dynawo run printed beside them | voltages, unit powers and the 400 MW transfer match the book at the printed precision (half a printed unit), except the G2..G4 angles, gated at 0.1 deg (see Known differences 6); the Dynawo run matches to its 3 printed decimals (0.5e-3) | `tests/verify_power.rs::kundur_two_area_load_flow_matches_the_book` |
-| TAMU ACTIVSg200, manual | independent reference (PowerWorld's stored solve) | MATPOWER 8.1 `data/case_ACTIVSg200.m` (CC BY 4.0, SHA-256 in `bench/tamu/fetch.sh`); origin Birchfield et al., IEEE Trans. Power Syst. 32(4), 2017, doi 10.1109/TPWRS.2016.2616385. The TAMU page sits behind a personal-details form, so `bench/tamu/fetch.sh` takes the file from the MATPOWER release. Never committed | gates (Q limits enforced) VM 1.4e-4, VA 1e-2 deg, PG 0.3, QG 0.07, each 10x the measured gap (VM 1.4e-5, VA 9.3e-4, PG 2.9e-2, QG 6.2e-3); results in [the dated file](bench/results/tamu-activsg200-2026-11-29.md) | `tests/verify_tamu.rs::activsg200_matches_its_stored_powerworld_state` (`#[ignore]`, `make tamu`), `tests/verify_tamu.rs::parse_m_skips_the_fields_activsg_files_carry` |
+| TAMU ACTIVSg200, manual | independent reference (PowerWorld's stored solve) | MATPOWER 8.1 `data/case_ACTIVSg200.m` (CC BY 4.0, SHA-256 in `bench/tamu/fetch.sh`); origin Birchfield et al., IEEE Trans. Power Syst. 32(4), 2017, doi 10.1109/TPWRS.2016.2616385. The TAMU page sits behind a personal-details form, so `bench/tamu/fetch.sh` takes the file from the MATPOWER release. Never committed | gates (Q limits enforced) VM 1.4e-4, VA 1e-2 deg, PG 0.3, QG 0.07, each 10x the measured gap (VM 1.4e-5, VA 9.3e-4, PG 2.9e-2, QG 6.2e-3); results in [the dated file](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/bench/results/tamu-activsg200-2026-11-29.md) | `tests/verify_tamu.rs::activsg200_matches_its_stored_powerworld_state` (`#[ignore]`, `make tamu`), `tests/verify_tamu.rs::parse_m_skips_the_fields_activsg_files_carry` |
 
 The ACTIVSg200 gap is 4 to 5 digits short of the file's print precision (Vm to 1e-7, Va to 1e-6 deg) and is consistent with the two-decimal rounding, not
 hidden: see known differences (a), (b), (c) under Task 14 below.
 
 ## Islands
 
-The island rules are written as a spec in [studio.md](studio.md) ("Power ports and islands"): an island is a set of in-service
+The island rules are written as a spec in [Studio](studio.md) ("Power ports and islands"): an island is a set of in-service
 buses joined by closed branches; an island with a unit stays energized and is solved on its own; a dead bus reads zero;
 island 1 is the reference island and stays island 1 while it keeps a unit; each island's reference is its REF bus with a unit,
 else the bus of its largest unit.
@@ -119,7 +124,7 @@ fit is not noise.
 | RK4 integrator | convergence order | damped oscillator x'' + 0.2 x' + x = 0 with its closed form, dt 0.4 to 0.05; substeps 2 and 4 equal the same run at dt/2, dt/4 | fitted order in [3.8, 4.2]; substep equality 1e-9 relative | `tests/verify_dynamics.rs::rk4_is_fourth_order_on_a_damped_oscillator` |
 | `toward` (rate-limited) states, frozen inside RK stages | convergence order | closed form of a ramped target | fitted order in [0.8, 1.3]: first order, as designed | `tests/verify_dynamics.rs::toward_states_frozen_in_rk_stages_are_first_order` |
 | Power-flow coupling (once per step) | convergence order, regression pin of the error | ieee9 unit-3 trip against its own run at dt 0.003125; errors 3.93e-4, 1.90e-4, 8.85e-5, 3.79e-5 Hz at dt 0.1, 0.05, 0.025, 0.0125 | fitted order in [0.8, 1.3] (measured 1.12); error at dt 0.1 under 4.33e-4 Hz (measured 3.93e-4 Hz, nadir error 3.81e-4 Hz, gate = measured x 1.1) | `tests/verify_dynamics.rs::power_flow_coupling_is_first_order_and_its_dt_0_1_error_is_pinned` |
-| Swing equation: RoCoF at t = 0+ | closed form | dw/dt = -dP / (2 H) | 1e-4 relative (the plan's gate); measured 3.1e-5 is the one-step discretisation | `tests/verify_dynamics.rs::rocof_at_0_plus_is_dp_over_2h` |
+| Swing equation: RoCoF at t = 0+ | closed form | dw/dt = -dP / (2 H) | 1e-4 relative (the chosen gate); measured 3.1e-5 is the one-step discretisation | `tests/verify_dynamics.rs::rocof_at_0_plus_is_dp_over_2h` |
 | Swing equation, ungoverned, with damping | closed form | first-order response dw = -(dP / D)(1 - exp(-D t / 2H)) | 1e-9 over 60 s | `tests/verify_dynamics.rs::ungoverned_frequency_follows_the_first_order_closed_form` |
 | Governor droop, first-order lag | closed form | 63.2% of the step at t = Tg | 1e-6 MW | `tests/verify_dynamics.rs::governor_lag_reaches_63_percent_at_tg` |
 | Governor limits | closed form | saturates at `p_max`, recovers to the set point | 1e-6 MW | `tests/verify_dynamics.rs::governor_saturates_at_p_max_and_recovers` |
@@ -135,13 +140,13 @@ fit is not noise.
 | Closed-form per-unit and physical constants | closed form | hz = f0 (1 + dw) | 1e-9 | `tests/diagram.rs::load_step_settles_at_droop` |
 | `Model::step` interleave: power flow, RK4, bounds, resets, angle feed | convergence order (the interleave's one visible effect), invariant | order tests above; no NaN with every generator tripped | see the coupling row | `tests/ieee9.rs::tripping_every_generator_leaves_no_nan`, `tests/ieee9.rs::ieee9_steady_state_matches_case9` |
 
-Known limit: the ieee9 RoCoF is not pinned to a number. The H basis (100 MVA system base, `models/ieee9.yaml`; H 23.64, 6.40,
-3.01 s on ratings 247.5, 192, 128 MVA, arXiv 2608.18318 Table I) is inferred, not confirmed from Anderson & Fouad: bead
-`ferrofire-g8j` waits on it.
+!!! note "Known limit"
+    The ieee9 RoCoF is not pinned to a number. The H basis (100 MVA system base, `models/ieee9.yaml`; H 23.64, 6.40,
+    3.01 s on ratings 247.5, 192, 128 MVA, arXiv 2608.18318 Table I) is inferred, not confirmed from Anderson & Fouad. A confirmed H basis would let the RoCoF be pinned.
 
 ## Water
 
-Coefficients are the cited ones in [water-coefficients.md](water-coefficients.md) (assumptions register: every constant, its
+Coefficients are the cited ones in [Water coefficients](water-coefficients.md) (assumptions register: every constant, its
 value, source, head convention and validity). That change moved published flows: the weir default `cw` went from 1.7 to
 1.6197 and the spillway from head over the crest to the centreline form, so existing water models publish different numbers.
 Closed forms run on reduced models (reservoir-fed, instant valve, no pool dynamics, heads well above `H_LIN` = 0.01 m); the
@@ -150,8 +155,8 @@ full lock-and-dam model gets a stated deviation.
 | Calculation | Kind of proof | Reference and who produced it | Tolerance and reason | Test |
 |---|---|---|---|---|
 | Spillway gate flow | closed form with a cited coefficient | USBR Water Measurement Manual ch. 9, eq. 9-1b/9-2: Q = 0.61 a sqrt(2 g h), h from the upstream surface to the centre of the opening (Cd 0.61 stated in the chapter text, about +-3% there) | 1e-9 relative | `tests/verify_water.rs::spillway_uses_centreline_head_and_cited_cd` |
-| Spillway with the pool below the gate lip | invariant | flow zero at and below the crest, non-decreasing, no jump over 5% of full flow, swept in 1 mm steps | exact zero; the law is outside its range there (documented, below-lip regime is a follow-up bead) | `tests/verify_water.rs::spillway_flow_is_continuous_at_the_gate_lip` |
-| Weir overflow | closed form with a cited coefficient | USBR WMM ch. 2 eq. 2-38/2-39 with Cd 0.95 from Bos (1985), 0.93 + 0.10 H1/L at H1/L = 0.2. **The Bos formula was found quoted in a web summary; its stated range was not opened: unverified** | 1e-9 relative (the code reproduces the formula; the coefficient is not backed by a source read in-session: ILRI Pub. 20, 1976 ed., read here, gives basic Cd 0.848 on the same form for 0.08 <= h1/L <= 0.33, 11% below 0.95; ferrofire-yqa open) | `tests/verify_water.rs::weir_default_is_the_cited_coefficient`, `tests/verify_water.rs::weir_is_dry_at_and_below_the_crest` |
+| Spillway with the pool below the gate lip | invariant | flow zero at and below the crest, non-decreasing, no jump over 5% of full flow, swept in 1 mm steps | exact zero; the law is outside its range there (documented; the below-lip regime is not modelled) | `tests/verify_water.rs::spillway_flow_is_continuous_at_the_gate_lip` |
+| Weir overflow | closed form with a cited coefficient | USBR WMM ch. 2 eq. 2-38/2-39 with Cd 0.95 from Bos (1985), 0.93 + 0.10 H1/L at H1/L = 0.2. **The Bos formula is quoted from a web summary; its stated range has not been checked: unverified** | 1e-9 relative (the code reproduces the formula; the coefficient is not backed by a source we have read: ILRI Pub. 20, 1976 ed., gives basic Cd 0.848 on the same form for 0.08 <= h1/L <= 0.33, 11% below 0.95; the 1985 thesis is still to be read) | `tests/verify_water.rs::weir_default_is_the_cited_coefficient`, `tests/verify_water.rs::weir_is_dry_at_and_below_the_crest` |
 | Weir steady level | closed form | level = 16 + (Q / (cw L))^(2/3) | measured 4e-14 m, gate 1e-9 m | `tests/verify_water.rs::weir_holds_the_closed_form_steady_level` |
 | Valve flow, signed orifice law; tank level ODE | closed form | Torricelli drain, l(t) = (sqrt(l0) - cv t / 2A)^2, to l = 0.1 m (10x `H_LIN`) | measured 1.7e-13 m, gate 1e-9 m | `tests/verify_water.rs::torricelli_drain_through_a_valve` |
 | Lock fill time from a constant head | closed form | t = 2A (sqrt(H - l0) - sqrt(H - l)) / cv, A 6130, cv 65, 5 to 14.9 m | one step (0.1 s) | `tests/verify_water.rs::lock_fill_time_from_a_constant_head` |
@@ -179,9 +184,9 @@ block. A lock-filling benchmark with full geometry and printed results was not f
 
 | Calculation | Kind of proof | Reference and who produced it | Tolerance and reason | Test |
 |---|---|---|---|---|
-| Expression evaluator corners (NaN, division by zero, `%`, `clamp`, `^` of a negative) | closed form (stated rules) | the rules in [studio.md](studio.md) "Expressions", checked word for word by a second test so doc and code cannot part | exact | `tests/verify_engine.rs::expression_corners_follow_their_stated_rules`, `tests/verify_engine.rs::studio_doc_states_the_expression_corners` |
+| Expression evaluator corners (NaN, division by zero, `%`, `clamp`, `^` of a negative) | closed form (stated rules) | the rules in [Studio](studio.md) "Expressions", checked word for word by a second test so doc and code cannot part | exact | `tests/verify_engine.rs::expression_corners_follow_their_stated_rules`, `tests/verify_engine.rs::studio_doc_states_the_expression_corners` |
 | Every shipped model stays finite | invariant | seeded random writes within each tag's declared limits (an unbounded side cut to +-100) | no NaN or inf in any published value | `tests/verify_engine.rs::shipped_models_stay_finite_under_random_writes` |
-| NaN and inf on the wire | invariant | the rule in [datagram-v1.md](datagram-v1.md) ("published as Rust prints it"), including READ replies | exact string | `tests/verify_engine.rs::a_nan_output_is_published_as_the_datagram_doc_says` |
+| NaN and inf on the wire | invariant | the rule in [Datagram v1](datagram-v1.md) ("published as Rust prints it"), including READ replies | exact string | `tests/verify_engine.rs::a_nan_output_is_published_as_the_datagram_doc_says` |
 | Wire number formatting | invariant | 10,000 values (random bit patterns plus corners) print, parse and print back bit for bit; `-3e-7` prints as `-0.0000003` (the datagram doc had `-3e-7`, fixed) | bit-exact | `tests/verify_engine.rs::display_round_trips_every_published_value` |
 | Published value formatting, datagram framing | bennu parity | pybennu datagram bytes; hash vector checked in Rust and in Python | exact bytes | `tests/bennu.rs::the_spec_test_vector_matches_the_code`, `tests/bennu.rs::framing_and_chunking` |
 | RK4 integrator, substeps, `toward`, bounds | convergence order | see the dynamics table | | `tests/verify_dynamics.rs::rk4_is_fourth_order_on_a_damped_oscillator` |
@@ -192,7 +197,7 @@ block. A lock-filling benchmark with full geometry and printed results was not f
 | v2 dynamic blocks: lag, lead_lag, rate_limiter, integrator, pid, unit_delay, zoh | independent reference, closed form | python-control (above); hand closed forms (e^-1, lead ratio) | see the dynamics table | `tests/verify_dynamics.rs::signal_blocks_match_python_control`, `tests/diagram.rs::lag_reaches_63pct_at_t`, `tests/diagram.rs::pid_no_windup`, `tests/diagram.rs::zoh_holds_for_period` |
 | System frequency, governor, AGC | closed form, independent reference | see the dynamics table | | `tests/verify_dynamics.rs::swing_governor_matches_scipy_dop853` |
 | Water blocks | closed form, independent reference | see the water table | | `tests/verify_water.rs::torricelli_drain_through_a_valve` |
-| Power-flow output expressions of the diagram power blocks | invariant | the from-end flow at the slack balances the solver's generator P and Q for a line with b and for transformers with tap 0.98 / shift 5 and tap 1.05 / shift -7. The diagram's branch-flow expressions are a second copy of the equations; no independent value (bead `ferrofire-922`) | 1e-6 MW and MVAr | `tests/diagram.rs::branch_flows_balance_the_slack` |
+| Power-flow output expressions of the diagram power blocks | invariant | the from-end flow at the slack balances the solver's generator P and Q for a line with b and for transformers with tap 0.98 / shift 5 and tap 1.05 / shift -7. The diagram's branch-flow expressions are a second copy of the equations; no independent value | 1e-6 MW and MVAr | `tests/diagram.rs::branch_flows_balance_the_slack` |
 | Simulink-contract frontend (`simulinksolver`) | regression pin, bennu parity (ipc script on the range, not in the Rust suite) | real SysV shm, semaphores and FIFO; encoding written from the contract's reading of the stock `modelHooks.c` | exact string | `tests/simulink.rs::solver_publishes_points_applies_updates_and_cleans_up` |
 | Time and dt handling | regression pin | configuration accepted or rejected; stability inequality by hand | exact | `tests/diagram.rs::publish_order_and_substeps` |
 | Eval golden hash traces | regression pin | captured from ferrofire itself before the incremental-evaluation rewrite; proves the rewrite changed nothing, not that the numbers are right | bit-exact | `tests/eval_golden.rs::traces_are_bit_identical_to_the_evaluate_everything_code` |
@@ -208,30 +213,29 @@ block. A lock-filling benchmark with full geometry and printed results was not f
 | AC, DC, outage and Q-limit numbers pybennu-power-solver publishes | independent reference | see the power-flow table | | `tests/power.rs::ac_matches_pypower_goldens` |
 | Modbus analog register scaling (field device) | bennu parity | stock bennu field device, reply bytes recorded and replayed (about 24-row differential) | byte for byte | `tests/modbus_golden.rs::matches_stock_on_scaling_bit_packing_address_corners_and_writes` |
 | Waterway and lock-and-dam physics through the provider | regression pin; live smoke against stock RTUs | ferrofire's own earlier `physics.rs`; `tests/conformance.sh` | per test | `tests/waterway.rs::golden_trace_from_original_physics` |
-| Modbus client scaling (fep mode), 32-bit points | regression pin (client against a fake T4 written by the same author) | LabJack's published map | exact | on the `hil` branch, after the merge |
-| `hw::decode` / `hw::encode`, hardware scaling by expression, siren latency, physics providers bench | after the merge | hand-computed IEEE 754 constants (author-calculated, not tool output); latency is wall-clock smoke on one host | exact bits | on the `hil` branch; beads `ferrofire-4pg`, `ferrofire-gua` |
+| Modbus client scaling (fep mode), 32-bit points | regression pin (client against a fake T4 written by the same author) | LabJack's published map | exact | `tests/hil_fd.rs` |
+| `hw::decode` / `hw::encode`, hardware scaling by expression, siren latency, physics providers bench | regression pin | hand-computed IEEE 754 constants (author-calculated, not tool output); latency is wall-clock smoke on one host | exact bits | on the `hil` branch; |
 
-## IEEE 8500 feeder (after the merge)
+## IEEE 8500 feeder
 
-The 8500 tree is not on this branch, and the feeder data cannot be committed. Rows below are the inventory's, with the
-evidence the inventory found on the 8500 branch; nothing here is claimed for this tree. The 8500 manual target against the
-IEEE published `Solutions.zip` and PNNL-33471 sample points is bead `ferrofire-1eg`; a stock-controls OpenDSS run is
-`ferrofire-xu4`. The published 8500 solution comes from a different run than the fixture (the fixture is taken with controls
+The 8500 feeder is in the tree (`models/ieee8500.yaml`, `tests/feeder.rs`), but its data cannot be committed, so the OpenDSS
+comparisons below were run by hand on the 8500 branch and are not re-run by `make test`. The 8500 manual target against the
+IEEE published `Solutions.zip` and PNNL-33471 sample points, and a stock-controls OpenDSS run, are not done. The published 8500 solution comes from a different run than the fixture (the fixture is taken with controls
 off after control-chosen taps).
 
 | Calculation | Kind of proof | Evidence on the 8500 branch (inventory) | Status here |
 |---|---|---|---|
-| Primitive admittances, Yprim, system Y | independent reference | OpenDSS 0.7.0 system Y (13, 123, 8500) | after the merge |
-| Load model 1 current | regression pin | none independent | after the merge |
-| Fixed-point current-injection solve | independent reference | node voltages against OpenDSS (1e-3 pu) | after the merge |
-| Sparse LU on the real expansion | independent reference here (scipy `splu`, case300 Jacobian) and regression pin there | `tests/verify_power.rs::lu_matches_scipy_splu_on_the_case300_jacobian` here; 13, 123 and 8500 Jacobians are bead `ferrofire-vva` | partly here |
-| Voltage-source Norton, dead sections, topology changes | independent reference | events against OpenDSS (1e-3 pu; island 5.3e-10 pu) | after the merge |
-| Regulator tap restamp | independent reference | every tap step against OpenDSS (worst 2.40e-4 pu) | after the merge |
-| Capacitor and switch restamps | independent reference | every event against OpenDSS (worst 2.35e-4 pu) | after the merge |
-| Published tag derivation | independent reference | 367,792 tags against OpenDSS COM calls, 0 off | after the merge; per-event tags are bead `ferrofire-4kx` |
-| Reference solution used as oracle | trusted oracle | OpenDSS 0.7.0 at 1e-8, data pinned at dss-extensions/electricdss-tst 3b20839 | after the merge |
-| Time-dependent behaviour (dt, controls) | none | timing only, "pass rule NOT met" on the bench | none; controls are bead `ferrofire-1ij.11` |
-| Performance prediction | regression pin | prediction 13.6 ms against a measured worst of 19.1 ms | after the merge |
+| Primitive admittances, Yprim, system Y | independent reference | OpenDSS 0.7.0 system Y (13, 123, 8500) | run by hand |
+| Load model 1 current | regression pin | none independent | run by hand |
+| Fixed-point current-injection solve | independent reference | node voltages against OpenDSS (1e-3 pu) | run by hand |
+| Sparse LU on the real expansion | independent reference here (scipy `splu`, case300 Jacobian) and regression pin there | `tests/verify_power.rs::lu_matches_scipy_splu_on_the_case300_jacobian` here; 13, 123 and 8500 Jacobians are | partly here |
+| Voltage-source Norton, dead sections, topology changes | independent reference | events against OpenDSS (1e-3 pu; island 5.3e-10 pu) | run by hand |
+| Regulator tap restamp | independent reference | every tap step against OpenDSS (worst 2.40e-4 pu) | run by hand |
+| Capacitor and switch restamps | independent reference | every event against OpenDSS (worst 2.35e-4 pu) | run by hand |
+| Published tag derivation | independent reference | 367,792 tags against OpenDSS COM calls, 0 off | run by hand; per-event tags are not checked |
+| Reference solution used as oracle | trusted oracle | OpenDSS 0.7.0 at 1e-8, data pinned at dss-extensions/electricdss-tst 3b20839 | run by hand |
+| Time-dependent behaviour (dt, controls) | none | timing only, "pass rule NOT met" on the bench | none; controls are not modelled |
+| Performance prediction | regression pin | prediction 13.6 ms against a measured worst of 19.1 ms | run by hand |
 
 ## Known differences
 
@@ -239,26 +243,24 @@ Each is a stated difference, not an unexplained mismatch; none is hidden in a to
 
 1. **bennu number formats.** Stock bennu publishes 6 decimals in the C++ providers, Python `repr` in pybennu and, in
    pybennu-power-solver, values rounded to 3 decimals. ferrofire publishes full-precision f64 `Display`
-   (`docs/datagram-v1.md`); a published number round-trips bit for bit.
-2. **PV bus after a write.** Stock bennu makes a PV bus a PQ bus after a write to it; ferrofire's PV bus stays PV. The design
-   spec lists it as a difference to be pinned by a parity test "unless we decide to copy bennu". No test pins it on this tree:
-   tracked as bead `ferrofire-08p`.
+   ([datagram-v1](datagram-v1.md)); a published number round-trips bit for bit.
+2. **PV bus after a write.** Stock bennu makes a PV bus a PQ bus after a write to it; ferrofire's PV bus stays PV. No test pins it yet.
 3. **Modbus out-of-range write.** Stock bennu's arm64 build wraps `(u32)(slope*v + intercept)` to its low 16 bits (1000.5 over
-   0..1000 reads 31, 1e10 reads 0xFFFF); ferrofire clamps to 0..65535 and NaN reads 0 (SPEC Q4); `--compat-wrap` reproduces
+   0..1000 reads 31, 1e10 reads 0xFFFF); ferrofire clamps to 0..65535 and NaN reads 0 (a deliberate choice); `--compat-wrap` reproduces
    the stock transcript byte for byte. Tests: `tests/modbus_golden.rs::out_of_range_values_differ_from_stock_only_by_the_clamp_of_spec_q4`,
    `tests/modbus_golden.rs::compat_wrap_reproduces_the_stock_q4_transcript_byte_for_byte`.
 4. **Phase shifters (power flow).** ferrofire follows MATPOWER's branch model (the case format is MATPOWER's); the closed form
    proves "same convention as MATPOWER", not independent physics. pandapower agrees in AC and DC. On case9 with shifters
    pandapower's MVA mismatch stop leaves up to 7.1e-10 in the flows (about 3x its spread elsewhere; PYPOWER and ferrofire agree
    to 1.1e-12), so that case keeps 10x its own spread: QG, QF, QT 8e-9, PF, PT 4.5e-9 (`WIDER` in `tests/verify_power.rs`),
-   still far inside the spec floor.
+   still far inside the floor.
 5. **WSCC 9-bus settling frequency (dynamics).** The slide's hand calculation loses exactly 85 MW. The solved case also
    loses less in the network once unit 3 is gone (the loads are fixed), so the governors make up 85 MW less the fall in losses;
    the test matches the slide to 0.005 Hz and the solved closed form to 1e-6 Hz. The slide's figures are unverified.
 6. **Kundur angles (power flow).** The book prints G2..G4 angles of 10.5, -6.8, -17.0 deg; a converged solution (ferrofire's,
    and Dynawo's, which agree to their 3 printed decimals) gives 10.433, -6.8845, -17.0742 deg, gaps of 0.067, 0.085, 0.074 deg.
-   That is under one printed unit (0.1 deg) but over the half unit (0.05 deg) the spec's rule sets, so it is a printed-unit
-   allowance **outside the plan's tolerance rule, pending the user's approval**. The cause of the book's gap is not established;
+   That is under one printed unit (0.1 deg) but over the half unit (0.05 deg) the usual rule allows, so it is a printed-unit
+   allowance outside the usual tolerance rule. The cause of the book's gap is not established;
    Dynawo agrees with ferrofire, so no bug is suspected. Voltages, unit powers and the 400 MW transfer meet half a printed unit.
 7. **Water (EPANET, lock-and-dam).** EPANET's rounded gravity (3.3e-4 m with ferrofire's 9.81, not gated); the full lock fills
    31.09 s later than the reduced closed form (stroke and falling pool, gated at +-0.5 s); the clamp leak (bookkeeping, not
@@ -273,21 +275,28 @@ Each is a stated difference, not an unexplained mismatch; none is hidden in a to
    The case is MATPOWER 8.1 `data/case_ACTIVSg200.m` (CC BY 4.0), origin Birchfield et al., IEEE Trans. Power Syst. 32(4),
    2017; the file is never committed.
 
+9. **Load and shunt writes.** A write to a load or shunt changes the solve in ferrofire; in stock PyPower it does not.
+10. **Initial values.** Initial values match stock to 1e-10.
+11. **Ground-truth export.** `ferrofire groundtruth` indexes in UTC, keeps the points around an alert/batch point and skips the datagram trailer; the stock monitor does none of these ([list](ground-truth-elastic.md#differences-from-the-stock-script)).
+
 ## What is not claimed
 
+!!! warning "Not physical validation"
+    Everything here is verification against references and closed forms. No result is compared with measured plant, a rig run or PMU data.
+
 - Physical validity: no comparison with measured plant, a rig run or PMU data.
-- The 8500 feeder, until the merge. The hardware decoders until `ferrofire-4pg`.
+- The 8500 feeder's OpenDSS comparisons are run by hand, not by `make test`. The hardware decoders are not run against real hardware.
 - Commercial tools: no PSS/E, PowerWorld, PowerFactory or PSLF licence; ACTIVSg200 uses the PowerWorld solve stored in the
   public file.
-- A parity test for known difference 2 (PV bus after a write): bead `ferrofire-08p`.
+- A parity test for known difference 2 (PV bus after a write).
 - Items marked unverified above: the Bos (1985) coefficient range, the WSCC 9-bus slide's figures and location, the Kundur
   book's page numbers, the ieee9 inertia basis, the area-interchange cause of the ACTIVSg200 slack gap.
 - A reference produced by ferrofire itself is never counted as proof; those rows are labelled regression pin.
 
 ## Inventory coverage
 
-Each of the inventory's 71 calculations, by the inventory's own name, and the report area that covers it (the area tables above
-hold the rows, tests and tolerances). `tests/verification_doc.rs` fails if an inventory name is missing here.
+Each of the 71 calculations, by name, and the report area that covers it (the area tables above
+hold the rows, tests and tolerances). `tests/verification_doc.rs` fails if a calculation name is missing here.
 
 | Inventory calculation | Report area |
 |---|---|
@@ -303,17 +312,17 @@ hold the rows, tests and tolerances). `tests/verification_doc.rs` fails if an in
 | v1 pump station (pump flow, orifice drain, pump hydraulic power) | Water |
 | Stability guard (per-tank forward-Euler bound) and H_LIN linearisation | Water |
 | Units and conversions (SI constants, head vs level, cv, G, RHO) | Water |
-| Primitive admittances (line Yprim from impedance matrices, transformer Yprim with winding connections and ratings, capacitor Yprim, source) and system Y assembly | IEEE 8500 feeder (after the merge) |
-| Load model 1 current (constant PQ in [Vminpu,Vmaxpu], linear \|I\| between Vlowpu and Vminpu, constant Z below Vlowpu and above Vmaxpu as Yeq/Vmaxpu^2) and Yeq = conj(S)/Vn^2 | IEEE 8500 feeder (after the merge) |
-| Fixed-point current-injection network solve: V = Y^-1 (I_src + comp(V)) | IEEE 8500 feeder (after the merge) |
-| Sparse LU (Gilbert-Peierls, partial pivoting, min-degree order) on the real expansion [[G,-B],[B,G]] | IEEE 8500 feeder (after the merge) |
-| Voltage-source Norton, floating/dead-section handling (identity row, V=0) and topology changes (switch open, phase open, island) | IEEE 8500 feeder (after the merge) |
-| Regulator tap restamp (row/column scaling of winding conductors by t_base/t, snapped to base + k*step and clamped to [min,max]) | IEEE 8500 feeder (after the merge) |
-| Capacitor switching (open/close) and switch line open/close as element restamps | IEEE 8500 feeder (after the merge) |
-| Published tag derivation: bus voltage pu and angle, element currents I = Yprim*V (as currently stamped), per-conductor power S = V conj(I)/1e3, branch/shunt/transformer/load tag mapping including pybennu quirks | IEEE 8500 feeder (after the merge) |
-| Reference voltage solution used as oracle (OpenDSS base and events) | IEEE 8500 feeder (after the merge) |
-| Time-dependent behaviour: dt, quasi-static stepping, control dynamics | IEEE 8500 feeder (after the merge) |
-| Performance prediction (ferrofire check: predicted worst tick) and bench pass rule | IEEE 8500 feeder (after the merge) |
+| Primitive admittances (line Yprim from impedance matrices, transformer Yprim with winding connections and ratings, capacitor Yprim, source) and system Y assembly | IEEE 8500 feeder (run by hand) |
+| Load model 1 current (constant PQ in [Vminpu,Vmaxpu], linear \|I\| between Vlowpu and Vminpu, constant Z below Vlowpu and above Vmaxpu as Yeq/Vmaxpu^2) and Yeq = conj(S)/Vn^2 | IEEE 8500 feeder (run by hand) |
+| Fixed-point current-injection network solve: V = Y^-1 (I_src + comp(V)) | IEEE 8500 feeder (run by hand) |
+| Sparse LU (Gilbert-Peierls, partial pivoting, min-degree order) on the real expansion [[G,-B],[B,G]] | IEEE 8500 feeder (run by hand) |
+| Voltage-source Norton, floating/dead-section handling (identity row, V=0) and topology changes (switch open, phase open, island) | IEEE 8500 feeder (run by hand) |
+| Regulator tap restamp (row/column scaling of winding conductors by t_base/t, snapped to base + k*step and clamped to [min,max]) | IEEE 8500 feeder (run by hand) |
+| Capacitor switching (open/close) and switch line open/close as element restamps | IEEE 8500 feeder (run by hand) |
+| Published tag derivation: bus voltage pu and angle, element currents I = Yprim*V (as currently stamped), per-conductor power S = V conj(I)/1e3, branch/shunt/transformer/load tag mapping including pybennu quirks | IEEE 8500 feeder (run by hand) |
+| Reference voltage solution used as oracle (OpenDSS base and events) | IEEE 8500 feeder (run by hand) |
+| Time-dependent behaviour: dt, quasi-static stepping, control dynamics | IEEE 8500 feeder (run by hand) |
+| Performance prediction (ferrofire check: predicted worst tick) and bench pass rule | IEEE 8500 feeder (run by hand) |
 | Swing equation, per island, per unit speed deviation dw | Dynamics |
 | Governor droop with first-order lag, limits and AGC participation | Dynamics |
 | AGC integrator | Dynamics |

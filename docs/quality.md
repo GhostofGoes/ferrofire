@@ -6,7 +6,7 @@ The gates come from [ub-mode](https://github.com/unclebob/ub-mode): [crapper](ht
 commits pinned in `docker/Dockerfile`, scoped to `src` (the Python conformance probes are not Rust code).
 
 ```
-make check    # fmt-check, clippy -D warnings, tests, crap (< 10 per function), dry (< 0.8)
+make check    # fmt-check, clippy -D warnings, tests, crap (< 10 per function), dry (< 0.8), deny (cargo-deny)
 make mutate   # slow: every covered mutation site reruns the suite; exit 3 if a mutant survives
 ```
 
@@ -99,8 +99,8 @@ Highest CRAP now:
 
 ## Mutation notes
 
-- Command: `mutator --max-workers 6 src` in the container, whole tree, from a clean checkout (about 40 minutes: each of
-  the 686 mutants reruns the ~25 s suite). `make mutate` runs the same thing with one worker per core.
+- Command (when this report was written): `mutator --max-workers 6 src` in the container, whole tree, from a clean checkout (about 40 minutes: each of
+  the 686 mutants reruns the ~25 s suite). `make mutate` now runs `mutator --test-command ... src`; see the Makefile.
 - Site count fell from 796 to 687 because the refactor deleted code (two 36-arm matches, duplicated loops, an unused
   argument, `Rng::seeded`'s fallback literal), not because anything was excluded.
 - The one uncovered site is `pypower.rs:261`, the `fork() > 0` of the second (intermediate) daemon process. That
@@ -117,7 +117,7 @@ Highest CRAP now:
 ## Rerunning
 
 ```
-make check     # fmt, clippy, tests, crap, dry (about 2 minutes after the image is built)
+make check     # fmt, clippy, tests, crap, dry, deny (about 2 minutes after the image is built)
 make mutate    # mutation testing; exit 3 means a mutant survived
 ```
 
@@ -127,10 +127,9 @@ make mutate    # mutation testing; exit 3 means a mutant survived
 
 | Gate | Result |
 |---|---|
-| `make check` | exit 0 (fmt, clippy -D warnings, tests, CRAP, dryer) |
+| `make check` | exit 0 (fmt, clippy -D warnings, tests, CRAP, dryer, cargo-deny) |
 | CRAP | 0 of 290 functions at or above 10; worst 9.0 (`bennu::reply`, `model::build_published`, `expr::Node::eval`, ...) |
 | Dryer | No duplicate candidates >= 0.8 |
 | Mutation (whole tree, `make mutate`) | 690 killed, 0 survived, 1 uncovered site (691 sites); exit 0. The uncovered site is the daemon fork in `pypower.rs`, as before |
-| `make variants` | clippy + tests for `--features zmq` and `--features nng` pass; the nng-only binary links no libzmq |
 
 `pypower::parse_cli` was split (`Cli::set`, `VALUE_FLAGS`) when the `--transport` flag pushed it to CRAP 10.1.

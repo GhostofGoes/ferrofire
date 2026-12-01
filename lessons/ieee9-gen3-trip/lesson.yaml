@@ -38,7 +38,7 @@ sources:
     unverified: true
   case:
     cite: "PYPOWER case9 and J. H. Chow, Power System Toolbox, WSCC 9-bus test system, as shipped in the ieee9 template (units 1 to 3 inertia 23.64, 6.4 and 3.01 s; unit 3 at 85 MW)"
-    locator: "templates/ieee9/template.yaml source; case data licence unverified (bead ferrofire-3w9)"
+    locator: "templates/ieee9/template.yaml source; case data licence unverified"
     unverified: true
 steps:
   - title: Without governors the frequency falls like a stone

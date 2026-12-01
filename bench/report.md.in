@@ -208,7 +208,7 @@ CPU is percent of one core, per phase (publish-only: engine plus publisher; the 
 On this setup the two transports are close on speed and differ in behaviour. zmq has the steadier, safer profile today; nng has real advantages in
 some cells but one defect that must be fixed first:
 
-- Request latency: zmq is steady (READ p50 108-111 µs). nng is bimodal: lower median than zmq in its fast mode, about 45% higher in its slow mode, with a cause not yet known (ww-a8n note).
+- Request latency: zmq is steady (READ p50 108-111 µs). nng is bimodal: lower median than zmq in its fast mode, about 45% higher in its slow mode, with a cause not yet known.
   nng's p99 is about 1.3-1.4x zmq's even at 10 Hz. zmq needs about 55-60% of nng's CPU to serve the same request stream.
 - nng's write-to-visible p95/p99 are lower than zmq's (about 10.2 vs 12-14 ms); the cause was not investigated.
 - Publish: nearly the same bytes on the wire (nng +2-10% at N >= 50), but nng sends 1.5-2x the packets (TCP ACKs) and takes about 3x longer to deliver a cycle's chunks.
@@ -320,7 +320,7 @@ Reading: on this range multicast is one 3.6 KB/s stream no matter how many RTUs 
 - Request-phase wire counts have about 1% boundary error (monitor samples every ~250 ms and phase edges are interpolated); the publish-only counts are exact to the packet at the 30 s scale.
 - 3 repetitions: standard deviations are from n=3, so they are crude, and for nng latency they hide two modes (use the per-run table). Maxima are dominated by outliers.
 - Age above floor is relative, not an absolute one-way latency (the provider sends no timestamps and sleeps in 5 ms slices).
-- The sections above measured the provider before the ww-a8n fix; the nng loss and the REP CPU difference are properties of that code, not necessarily of NNG itself. The "After the NNG fix" section re-measures N = 100 and 800 on the fixed code.
+- The sections above measured the provider before the NNG fix; the nng loss and the REP CPU difference are properties of that code, not necessarily of NNG itself. The "After the NNG fix" section re-measures N = 100 and 800 on the fixed code.
 - The first full pass counted multicast frames twice (found by comparing packets per cycle with chunks per cycle); the zmq runs were repeated with the fix, and the nng runs from before the fix are kept (TCP is not affected).
   Two earlier smoke runs were discarded.
 

@@ -1,8 +1,8 @@
-# Maximum publish rate: ferrofire provider to ferrofire field device (ww-1df.43)
+# Maximum publish rate: ferrofire provider to ferrofire field device
 
 How fast can `ferrofire run` publish to `ferrofire field-device`, where is the knee, what limits it, and what is a safe rate? A real provider and real devices, nothing scripted;
-Docker (one VM, 18 vCPU, Apple Silicon). Raw: [results/maxrate/](results/maxrate/); harness: [bench/maxrate/](../../bench/maxrate/README.md); the numbers behind every chart are CSVs next to the SVGs in [docs/img/charts/](../img/charts/).
-Findings page: [findings.md](../findings.md#10-how-fast-can-it-publish).
+Docker (one VM, 18 vCPU, Apple Silicon). Raw: [results/maxrate/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/maxrate); harness: [bench/maxrate/](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/maxrate/README.md); the numbers behind every chart are CSVs next to the SVGs in [docs/img/charts/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/img/charts).
+Findings page: [Findings](../findings.md#10-how-fast-can-it-publish).
 
 ## Answer
 
@@ -24,14 +24,14 @@ Findings page: [findings.md](../findings.md#10-how-fast-can-it-publish).
 - **Recommended safe rate: the fastest swept rate at which the provider uses at most 60 % of its core** (headroom for a write burst, a slow tick and the REP thread) and the target is met. It is the last column of the table above: 15 tags 1 000 Hz, 800 tags 500 to 1 000 Hz,
   8 112 tags 100 to 200 Hz (100 Hz with ten devices), the 1 250-breaker control grid 200 Hz. The shipped default is 10 Hz, so there is a factor of 10 to 100 of room at every size.
   These are for a model in which **every value changes every tick** (the worst case for the wire); a model whose values mostly sit still costs the same to publish but less to tick.
-- **Latency floor.** Stream to register at the device is 0.06 to 0.26 ms p50 (0.09 to 0.39 ms p99). A breaker flip on the control grid is another matter: **50 ms as shipped, because the device's 50 ms scan cycle sits in the write path** (p50 49 to 54 ms at any engine dt, one device; the engine tick is not what sets it; follow-up ww-xco). With the device's `cycle-time` set to the engine dt it falls to **12.9 ms p50 (14.6 p95) at 1 ms**, and there the floor is the provider re-solving the grid: **about 9 ms** between applying the write and finishing the step.
+- **Latency floor.** Stream to register at the device is 0.06 to 0.26 ms p50 (0.09 to 0.39 ms p99). A breaker flip on the control grid is another matter: **50 ms as shipped, because the device's 50 ms scan cycle sits in the write path** (p50 49 to 54 ms at any engine dt, one device; the engine tick is not what sets it). With the device's `cycle-time` set to the engine dt it falls to **12.9 ms p50 (14.6 p95) at 1 ms**, and there the floor is the provider re-solving the grid: **about 9 ms** between applying the write and finishing the step.
   Publish faster than the engine ticks is not possible (the period is rounded up to a whole number of ticks), so "tick 1 ms, publish 1 ms" is the fastest setting.
 
 ## Method
 
 Per cell (model, number of devices R, engine tick `dt`, publish period; `dt` = period unless said otherwise) a fresh provider container, R device containers and the observer `ffmaxrate` start on one bridge network.
-Models: **15, 800 and 8 112 tags** (generated, [bench/maxrate/gen.py](../../bench/maxrate/gen.py); each tag is `(bench.k * 0.1 + n * 0.37) % 1000`, so every value changes every tick) and the **control grid** of
-[control-latency.md](control-latency.md) (250 buses, 1 250 breakers, 10 generators, about 1 300 published tags; it ticks at the engine dt and publishes the status of breakers and generators). The tags are dealt over R publish slices, one multicast group per device, so with R = 10 each device carries a tenth.
+Models: **15, 800 and 8 112 tags** (generated, [bench/maxrate/gen.py](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/maxrate/gen.py); each tag is `(bench.k * 0.1 + n * 0.37) % 1000`, so every value changes every tick) and the **control grid** of
+[Control latency](control-latency.md) (250 buses, 1 250 breakers, 10 generators, about 1 300 published tags; it ticks at the engine dt and publishes the status of breakers and generators). The tags are dealt over R publish slices, one multicast group per device, so with R = 10 each device carries a tenth.
 Sweep: `dt` = publish period 50, 20, 10, 5, 2, 1 ms (20 Hz to 1 kHz) x R = 1 and 10 x 4 models x 3 reps = 144 cells, plus decoupled cells (tick 1 ms, publish 5 or 10 ms) for 8 112 tags and the grid, 12 more. Each cell: 3 s warm-up, then
 
 - **window A, 10 s, nobody polls**: achieved publish rate (the provider's own `_ff.cyc` over its `_ff.t` send clock), achieved tick rate (the counter `bench.cnt`, +1 per tick), intervals above 1.5 periods, datagrams sent (span of `_ff.seq` at the observer's own socket)
@@ -39,7 +39,7 @@ Sweep: `dt` = publish period 50, 20, 10, 5, 2, 1 ms (20 Hz to 1 kHz) x R = 1 and
 - **window B, 10 s, a tight Modbus poll of device 1** (about 30 us a read): stream to register = the poll that first shows counter value c minus the `_ff.t` of the datagram that carried c (one clock: the VM's). A poll that never stops costs the device 38 to 89 % of a core, which is why window A has none:
   device cpu in the tables is window A, the stream alone.
 
-Breaker flips on the grid use the control-latency harness ([bench/run_control.py](../../bench/run_control.py) with `DT_MS`, cells `breaker:seq:100` and `breaker:sim:100`, 3 reps), engine tick and publish period both at `dt`.
+Breaker flips on the grid use the control-latency harness ([bench/run_control.py](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/run_control.py) with `DT_MS`, cells `breaker:seq:100` and `breaker:sim:100`, 3 reps), engine tick and publish period both at `dt`.
 The VM's `net.core.rmem_max` is 4 194 304; the device asks for an 8 MiB receive buffer and gets 4 MiB (doubled by the kernel). Nothing else was running (checked before each cell: `contended_at_start` in every `env.txt`).
 
 ## 1. Is the target rate achieved?
@@ -159,7 +159,7 @@ Linear in the rate until 100 %. Per cycle: 8 112 tags about 2.6 ms with one devi
 With ten devices the cost grows because every cycle is ten groups, each its own small datagrams. RSS: 4 MB (15 tags) to 19 MB (grid), flat in the rate.
 
 **Where the single thread goes** (decoupled cells below): 8 112 tags ticking at 1 ms and publishing every 10 ms already uses 100 % of the core and still runs 1 001 ticks a second: **evaluating 8 112 expressions that all change costs about 1 ms a tick**,
-and a publish about 1.5 ms on top. The grid at tick 1 ms, publish 10 ms uses 70 %: **its idle tick costs about 0.6 ms** (nothing is being flipped; this is the per-tick power-model work, a candidate for a cheaper idle path, ww-aj8).
+and a publish about 1.5 ms on top. The grid at tick 1 ms, publish 10 ms uses 70 %: **its idle tick costs about 0.6 ms** (nothing is being flipped; this is the per-tick power-model work, a candidate for a cheaper idle path).
 
 | model | devices | dt ms | publish ms | reps | ticks/s | publishes/s | intervals > 1.5 periods % | interval p99 ms | provider cpu % | provider RSS MB | busiest device cpu % | device RSS MB | worst device loss % | RcvbufErrors | stream to register p50 ms | p99 ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -280,7 +280,7 @@ With ten devices each uses 3 to 4 % of a core at the provider's ceiling. RSS: 4 
 | control grid | 10 | 1000 | 1 | 3 | 0.00 |
 
 No loss at any rate: `RcvbufErrors` 0, socket drops 0, provider `SndbufErrors` 0, in all 156 runs. The loss column is sent minus delivered over a 10 s window whose edges differ by a few datagrams (up to 0.5 % at 20 Hz, a handful of datagrams; sometimes negative).
-The receive-path fix of ww-c2i holds: the largest burst here is 163 back-to-back datagrams per cycle at up to 400 cycles a second. **Not tested:** a lower `rmem_max` than the VM's 4 MiB, and injected network loss (see [datagram-v1-bench.md](datagram-v1-bench.md)).
+The receive-path fix holds: the largest burst here is 163 back-to-back datagrams per cycle at up to 400 cycles a second. **Not tested:** a lower `rmem_max` than the VM's 4 MiB, and injected network loss (see [Datagram v1 benchmark](datagram-v1-bench.md)).
 
 ![Stream to register at the field device](../img/charts/13e-maxrate-s2r.svg)
 
@@ -428,5 +428,5 @@ the same at dt 10 ms (9.6 ms). That, not the tick, the publish or the network, i
 - One host (Docker Desktop, an 18 vCPU Apple Silicon VM, no other load); real range hardware is slower per core. No phenix range point was run (out of scope for this bead's workflow).
 - The synthetic models change every value every tick; Modbus only (no protocol load on the devices besides the one probe); no writes during the rate sweep (flips are measured separately, section 4); no injected loss.
 - The sweep stops at 1 ms; the 15- and 800-tag ceilings are extrapolations (15 tags: 7 % at 1 kHz, 800 tags: 55 % with one device, 68 % with ten).
-- The provider's own tick overruns are not logged; here they are inferred from the achieved rate and the intervals between the provider's send timestamps. A bead exists to expose them (ww-aj8).
+- The provider's own tick overruns are not logged; here they are inferred from the achieved rate and the intervals between the provider's send timestamps. A bead exists to expose them.
 - The 4 MiB `rmem_max` of this VM is what the devices got; a host with the Linux default (212 992 bytes) would give them a smaller buffer than the 8 MiB asked for; not tested.

@@ -16,7 +16,7 @@ Reruns over the same raw data are byte-identical. No docker, no build, no benchm
 | `headline.py` | 1 | `docs/bench/results/control/{ferrofire,stock-v2026.11.03,stock}` and `range/` (no v2026.11.03 there) |
 | `where-time-goes.py` | 2 | `control/{ferrofire,stock-v2026.11.03[-0.1s],stock,stock-*s}`, `stock-capacity.txt`, `solve-time.txt` |
 | `provider-vs-fd.py` | 3 | `control/cross-*` |
-| `reliability-fixes.py` | 4 | `control/{ferrofire-before-ww-1df.32,ferrofire,stock-v2026.11.03,stock}` and `range/` |
+| `reliability-fixes.py` | 4 | `control/{ferrofire-before-ack-hold,ferrofire,stock-v2026.11.03,stock}` and `range/` |
 | `stream-fidelity.py` | 5 | `docs/bench/results/{raw,raw-datagram-v1,raw-datagram-v1-d4a,live}` |
 | `robustness-stock.py` | 6 | `docs/bench/results/burger` |
 | `cpu-profiling.py` | 7 | `cpu-profiling-raw/` (copied from `/var/tmp/ff-prof`) |

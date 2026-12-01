@@ -1,7 +1,7 @@
 # Ground truth in Elasticsearch / OpenSearch
 
 Two ways for ferrofire to put a range's ground truth (the provider's tag values, not what the RTUs report) into Elasticsearch or
-OpenSearch, so SCEPTRE experiments, Malcolm dashboards and SCORCH checks see the same data they see from pybennu:
+OpenSearch, so SCEPTRE experiments, Malcolm dashboards and SCORCH checks see the same data they see from pybennu. (For a small web page of live tag values on the provider, with no database, see the [ground-truth page](tools.md#ground-truth-page).)
 
 | | Replaces | Reads | Writes |
 |---|---|---|---|
@@ -20,7 +20,7 @@ plain HTTP or TLS (rustls), with no auth, basic auth or an API key. Neither need
 The same command line, config.ini sections and daemon files as the stock monitor (pidfile
 `/var/run/bennu-ground-truth-mon-<env>.pid`, default config `/etc/sceptre/<env>.ini`, `-d` to daemonize). It listens on the
 `publish-endpoint` the way a DISH socket does: the datagram's group must be the one the endpoint hashes to
-([datagram-v1.md](datagram-v1.md)); other groups and garbage are ignored.
+([Datagram v1](datagram-v1.md)); other groups and garbage are ignored.
 
 ```ini
 [power-groundtruth-monitor]          ; or [groundtruth-monitor]; the first one present is used
@@ -159,7 +159,7 @@ answer was lost is sent again and duplicates its documents (bulk is at-least-onc
 
 ## Tests
 
-See [testing.md](testing.md#ground-truth-to-elasticsearch-and-opensearch). In short: unit tests of the pure pieces (document
+See [Testing](testing.md#ground-truth-to-elasticsearch-and-opensearch). In short: unit tests of the pure pieces (document
 building, index naming, the filter, the limiter, the bulk body and response reading, backoff, the template, the HTTP framing),
 integration tests against a fake server (`tests/elastic.rs`), and `make conformance PROTO=elastic`, which runs the lot against real
 Elasticsearch 8, OpenSearch 2 and a secured Elasticsearch 8 (TLS, basic auth, API key), compares the stock monitor field by field,

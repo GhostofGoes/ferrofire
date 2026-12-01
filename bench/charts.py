@@ -151,7 +151,7 @@ def chart_loss():
     finish(fig, "02-complete-vs-loss", rows, ["cell", "loss", "multicast complete %", "pull-bridge complete %", "reps"],
            "Complete cycles vs injected loss: datagram v1 multicast vs pull-bridge", "complete cycles, % of published", axs[0],
            [swatch("datagram v1 multicast", C["mcast"]), swatch("pull-bridge (ZeroMQ REQ/REP)", C["pull"])],
-           note="Docker bench, tc netem delay 2ms 1ms + loss on the provider egress, 30 s x 3 reps per point, receiver after ww-d4a.")
+           note="Docker bench, tc netem delay 2ms 1ms + loss on the provider egress, 30 s x 3 reps per point, receiver after the reordering fix.")
 
 
 def chart_reorder():
@@ -163,9 +163,9 @@ def chart_reorder():
         rows.append((lab, f"{b:.1f}", f"{a:.1f}"))
     fig, (ax,) = fig_ax()
     gbars(ax, [c[2] for c in CELLS], [("before", C["before"], bef), ("after", C["after"], aft)], w=0.17, ylim_pad=1.12)
-    finish(fig, "02b-reorder-fix", rows, ["cell (0 % loss, delay 2ms 1ms)", "complete % before ww-d4a", "complete % after ww-d4a"],
+    finish(fig, "02b-reorder-fix", rows, ["cell (0 % loss, delay 2ms 1ms)", "complete % before the reordering fix", "complete % after the reordering fix"],
            "Complete cycles at zero loss under reordering: receiver before vs after the fix", "complete cycles, %", ax,
-           [swatch("receiver as first shipped (drops a late chunk as stale)", C["before"]), swatch("order-tolerant receiver (ww-d4a)", C["after"])])
+           [swatch("receiver as first shipped (drops a late chunk as stale)", C["before"]), swatch("order-tolerant receiver (the reordering fix)", C["after"])])
 
 
 # --- 3. per-tag staleness -----------------------------------------------------------------------------------------
@@ -556,7 +556,7 @@ def chart_control():
                 ph = [q for q in phs(e, s) if q["cell"].startswith(f"{kind}:{mode}:")]
                 t = lambda k: int(sum(q[k] for q in ph))
                 oc = [sum(v[i] for (R, k), v in OC[e, s].items() if k == f"{kind}:{mode}") for i in (0, 1)]
-                rows.append((e, SNAME.get(s, "ferrofire before ww-1df.32"), f"{kind} {mode}", t("issued"), t("lost"), t("wrong_final"), t("wrong_provider"), t("wrong_collateral"), oc[0], oc[1], t("flaps"), t("write_errors"), len(ph)))
+                rows.append((e, SNAME.get(s, "ferrofire before the ACK hold"), f"{kind} {mode}", t("issued"), t("lost"), t("wrong_final"), t("wrong_provider"), t("wrong_collateral"), oc[0], oc[1], t("flaps"), t("write_errors"), len(ph)))
     TABLES["09g-lost-wrong"] = "\n".join(["| where | stack | family | commands | lost | wrong final | wrong at provider | wrong collateral | reordered | chunk skew | flaps | write errors | phases |", "|" + "---|" * 13] + ["| " + " | ".join(map(str, r)) + " |" for r in rows])
     # 9h per-cell numbers (CSV only): every (where, stack, cell, direction, R)
     with open(OUT / "09h-control-all-cells.csv", "w", newline="") as fh:
@@ -883,7 +883,7 @@ def chart_fdmicro():
     rx = lambda m: fm.rx_total("drops", "10hz", m)
     if rx("udp_sent"):   # ww-c2i: the same L stream after the receive-path fix (bigger SO_RCVBUF, drain before parsing), ferrofire only
         i = max(k for k, r in enumerate(rows) if r[0] == load[1][2] and r[1] == SNAME["ferrofire"]) + 1
-        rows.insert(i, (load[1][2], SNAME["ferrofire"] + " after the ww-c2i fix", len(fm.RX[("ferrofire", "L", "mb")]), f0(rx("udp_sent")), f0(rx("udp_in")), f1(100 * (1 - rx("udp_in") / rx("udp_sent"))), f0(rx("rcvbuf_errors")), f0(rx("sender_dropped")),
+        rows.insert(i, (load[1][2], SNAME["ferrofire"] + " after the receive-path fix", len(fm.RX[("ferrofire", "L", "mb")]), f0(rx("udp_sent")), f0(rx("udp_in")), f1(100 * (1 - rx("udp_in") / rx("udp_sent"))), f0(rx("rcvbuf_errors")), f0(rx("sender_dropped")),
                               f1(100 * rx("counter_steps_skipped") / max(1, rx("counter_changes") + rx("counter_steps_skipped"))), f1(100 * rx("end_state_bad_regs") / max(1, rx("end_state_checked")))))
     fig, axs = plt.subplots(1, 3, figsize=(7.4, 3.5))
     for a in axs:

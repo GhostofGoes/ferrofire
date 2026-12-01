@@ -1,0 +1,95 @@
+# Studio guide
+
+The studio is ferrofire's editor in the browser. It draws a model as blocks and wires, runs it live, edits PLC ladder programs, teaches with
+guided lessons, and packs a finished model into a single executable. This page is a short tour. The routes, MCP tools and every option are in
+the [Studio reference](studio.md).
+
+## Start it
+
+```sh
+./ferrofire studio --dir models
+```
+
+```text
+ferrofire studio on http://127.0.0.1:7654
+```
+
+Open <http://127.0.0.1:7654>. `models` is the folder that holds your models, one `<name>.yaml` each, and every change is saved to it at
+once. The studio listens on your own machine only. To reach it from another one, add `--listen 0.0.0.0:7654 --token SECRET`: a token is
+required for any address that is not loopback.
+
+## Open a template
+
+![The New from template dialog](img/studio/new-from-template.png)
+
+Choose **New from template…** in the top bar. The dialog lists the [ten starter models](templates.md) by category. Pick one to read its
+description, its source and licence, and what to try first, give it a name and choose **Create**. The model opens in the editor.
+
+A template is either a *diagram* (blocks and wires you can edit) or a *run-only model* (a YAML file that runs but has no canvas). The dialog
+says which. `ieee9` and `lock-and-dam` are diagrams; `waterway` is run-only.
+
+![The studio running the IEEE 9-bus grid live, generator 3 tripped and the frequency recovering](img/studio/ieee9-live-power-diagram.png)
+
+Press **▶ Run live**. The model starts stepping in real time on the server. The right-hand panel turns into live controls, a switch or a
+number box for every writable tag, and plots fill in below. Closing the browser does not stop the run; **■ Stop** does.
+
+![The lock and dam model running, with live controls](img/studio/lock-and-dam-live.png)
+
+## Build and run a ladder program
+
+A PLC runs a *ladder program*: rungs of contacts and coils that read inputs and set outputs on a fixed scan. In the studio a `plc` block
+holds one, drawn like a textbook ladder. The [ladder reference](ladder.md) gives the scan rules.
+
+The tank example is a seal-in start and stop circuit that fills a tank and raises an alarm. Save
+[tank-start-stop.yaml](examples/tank-start-stop.yaml) into your `models` folder (the studio notices new files within a second), then:
+
+1. Choose `tank-start-stop` in the diagram menu at the top left.
+2. Click the `plc1` block, then **Edit ladder** in the right-hand panel. The dialog shows two rungs. Rung 1 is `(start OR motor) AND NOT stop`
+   driving the `motor` coil, so `motor` holds itself on once `start` has been pressed. Rung 2 raises `alarm` when the level has stayed
+   above 2 m for 3 seconds. Close the dialog.
+3. Press **▶ Run live**. Under Live controls, switch `start` on. `motor` goes on and the tank fills. Switch `start` off again: `motor` stays
+   on, because the rung holds itself.
+4. Choose **View ladder plc1**. Energized wire is thick, a true contact is heavy, a lit coil is filled, and the timer shows its elapsed
+   time. About 20 seconds after the start, the level passes 2 m and, three seconds later, `alarm` comes on.
+5. In the same dialog, click the `stop` contact to *force* it on: `motor` drops out, and a small `F` marks the forced contact. Click the
+   `F` to release it.
+
+![The ladder editor during a run](img/studio/ladder-editor-live.png)
+
+To edit the program, **■ Stop** the run first: the toolbar then offers NO and NC contacts, coils, timers, counters, compare, move and
+math, **Branch**, **Add leg**, **Add rung**, **Delete**, **Undo** and **Redo**, **Import** and **Export** (PLCopen TC6 XML). Select a gap
+between two elements, or an empty rung, and click a tool to put the element there. A tool that names a variable opens a picker, with **New
+tag…** to create one. Every gesture is stored at once.
+
+## Start a lesson
+
+![The lessons panel](img/studio/lessons-panel.png)
+
+Choose **Lessons** in the top bar. There are five lessons, from one tank to the quadruple-tank process, a navigation lock, and tripping a
+generator on the IEEE 9-bus grid. Pick one and choose **Start**: it makes a diagram called `lesson-<name>` for you to build in. Each
+step says what to do and why, and:
+
+- **Check** runs the step's tests on your diagram. Green rows pass; red rows say what is missing, and the blocks they name are outlined on
+  the canvas.
+- **Hint** gives three levels in turn: a nudge, where to look, the exact thing.
+- **Show me** applies the step's solution, after you confirm. **Undo** takes it back, and **Reset to step start** goes back to where the step began.
+- **Next step** unlocks when every check is green. After the last step, **Score** compares your model with the reference and with the
+  published figure.
+
+An optional Tutor panel can answer questions with your own Anthropic API key; it is off until you set one. See the
+[Studio reference](studio.md#tutor) for what it sends.
+
+## Export a bundle
+
+A *bundle* is your model packed into a copy of ferrofire, one file that is a provider. With a diagram open, choose **Bundle ▾**, pick
+`x86_64` or `aarch64`, then **Download**. The file is also kept in `models/bundles/<name>-<arch>`. Copy it to a Linux machine and run it
+there; nothing else needs installing. [Bundles](bundles.md) explains what it holds and how to run it.
+
+Bundling needs a Linux base executable. On a Mac, start the studio with `--base-aarch64` and `--base-x86-64` pointing at binaries from a Linux
+[release archive](install.md#which-archive).
+
+## Where next
+
+- [Studio reference](studio.md): the JSON API, live events, MCP server for AI agents, block parameters.
+- [Model format](model-format.md): the YAML behind a diagram.
+- [Quick start](quickstart.md): run a model as a provider with a field device in front of it.

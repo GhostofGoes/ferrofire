@@ -81,7 +81,7 @@ a scripted fake federate.
 
 ## Worked example
 
-`bench/helics` (`make helics`, see [its README](../bench/helics/README.md)): `helics_broker`, `ferrofire run example.yaml` as the
+`bench/helics` (`make helics`, see [its README](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/helics/README.md)): `helics_broker`, `ferrofire run example.yaml` as the
 federate `tank`, and a Python federate `ctl` that runs a bang-bang controller on `tank/level`. It prints the values each side
 exchanges and checks that the level followed the valve command, and that a `READ` over REP equals the value the controller
 receives next.
@@ -125,7 +125,7 @@ defines (field-device-spec.md, 3.1.1):
   device's federate starts, not when the map is parsed: with no delay the physics and the device
   wait on each other and never start (spec, "Spike result"). `bench/helics` (`make helics`, scenario
   `latest`) measures the speed against the physics federate. One federate and one JSON per device, so the broker count is
-  unchanged. Not run against it: a delay under 0.1 s, or a physics period other than 0.1 (unverified; bead ferrofire-c1si).
+  unchanged. Not run against it: a delay under 0.1 s, or a physics period other than 0.1 (unverified).
 - **Broker count.** `helics_broker -f N` counts every federate: the physics plus each device (`-f 3` for the bench's two RTUs).
 - **One grant of latency each way.** A write on an RTU leaves at its next grant, the physics sees it at its next, and a subscriber
   sees the changed value at the grant after that: about 0.4 s on the bench (period 0.1, polling included).
@@ -136,7 +136,7 @@ defines (field-device-spec.md, 3.1.1):
   broker address in a private copy of a JSON config (not TOML), so ten devices can share one template; filter `sourcetargets` must
   then use names that survive the rename (global names, or one JSON per device).
 - **A stalled federate holds the others back.** HELICS does not tell peers that a federate left, and a stalled RTU holds the
-  physics; a clean stop finalizes the federate. A watchdog is bead ferrofire-k9n.
+  physics; a clean stop finalizes the federate. There is no watchdog yet.
 
 ## Endpoints and filters
 
