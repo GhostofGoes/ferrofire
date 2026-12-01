@@ -252,14 +252,22 @@ impl Store {
     /// Queued external writes for output `owner`: `(tag, point, value)` for the points it lists and the points no output lists.
     /// Binary points first, then analog, each in tag order (stock's `OutputModule` batch order; ww-d7p).
     pub fn pending(&self, owner: usize) -> Vec<(String, String, Value)> {
+        self.pending_where(|o| o.is_none_or(|&o| o == owner))
+    }
+
+    /// `pending`, but only the points that list `owner` (a HELICS command carries no unowned point).
+    pub fn pending_owned(&self, owner: usize) -> Vec<(String, String, Value)> {
+        self.pending_where(|o| o == Some(&owner))
+    }
+
+    fn pending_where(&self, keep: impl Fn(Option<&usize>) -> bool) -> Vec<(String, String, Value)> {
         let s = lock(&self.0);
         let mut out: Vec<_> = s
             .queue
             .iter()
             .filter_map(|(tag, v)| {
                 let point = s.alias.get(tag)?;
-                let mine = s.owner.get(point).is_none_or(|&o| o == owner);
-                mine.then(|| (tag.clone(), point.clone(), *v))
+                keep(s.owner.get(point)).then(|| (tag.clone(), point.clone(), *v))
             })
             .collect();
         out.sort_by_key(|(_, _, v)| matches!(v, Value::Analog(_))); // stable
@@ -482,6 +490,23 @@ mod tests {
         assert_eq!(names(0), ["ta=in.a", "to=out.a"]);
         assert_eq!(names(1), ["ta=in.a", "to2=out2.a"]);
         assert_eq!(s.pending(0)[1].2, Value::Analog(1.0));
+    }
+
+    #[test]
+    fn pending_owned_skips_unowned_points() {
+        let s = store();
+        for t in ["ta", "to", "to2"] {
+            s.write(t, Value::Analog(1.0)).unwrap();
+        }
+        let names = |o| {
+            s.pending_owned(o)
+                .into_iter()
+                .map(|(t, _, _)| t)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(0), ["to"]);
+        assert_eq!(names(1), ["to2"]);
+        assert!(names(2).is_empty());
     }
 
     #[test]

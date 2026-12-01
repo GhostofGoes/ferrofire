@@ -214,6 +214,7 @@ fn assert_exchange(level: &[f64], pump: &[bool], out: &str) {
 #[test]
 fn the_engine_runs_in_process_against_a_controller() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    STOP.store(false, Ordering::SeqCst); // the other in-process test leaves it set; a stale stop ends this engine at once
     let Some((lib, _closing)) = lib() else { return };
     let (_broker, port, dir) = federation(&lib, 2);
     let mut model = Model::load(&std::fs::read_to_string(dir.model()).unwrap()).unwrap();
@@ -270,4 +271,172 @@ fn helics_flags_need_a_helics_section() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("need a helics: section"));
+}
+
+/// A combination federate made from a JSON file: the interfaces it defines are listed in file order, the realtime flag and a
+/// default period are applied, and an endpoint sending to itself delivers each message once.
+#[test]
+fn a_federate_from_a_json_config_lists_its_interfaces_and_moves_messages() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((lib, _closing)) = lib() else { return };
+    let port = free_port_pair();
+    let init = format!("-f 1 --port={port} --local_interface=127.0.0.1");
+    let _broker = lib
+        .broker("zmq", &format!("ff-test-{port}"), &init)
+        .unwrap();
+    let json = format!(
+        r#"{{"name":"cfg1","core_type":"zmq","core_init_string":"--broker_address=tcp://127.0.0.1:{port}",
+"subscriptions":[{{"key":"tank/level","type":"double"}},{{"key":"tank/pump","type":"boolean"}}],
+"publications":[{{"key":"cfg1/v","type":"double","global":true}}],
+"endpoints":[{{"name":"e","destination":"cfg1/e"}}]}}"#
+    );
+    let dir = tempdir::Dir::new(&json);
+    let path = dir.0.join("cfg1.json"); // HELICS picks the parser by extension
+    std::fs::write(&path, &json).unwrap();
+    let mut f = Fed::from_config(&lib, &path, true, Some(0.25), Box::new(|| false)).unwrap();
+    assert_eq!(
+        f.subs(),
+        vec![
+            ("tank/level".into(), Kind::Analog),
+            ("tank/pump".into(), Kind::Binary)
+        ]
+    );
+    assert_eq!(f.pubs(), vec![("cfg1/v".to_string(), Kind::Analog)]);
+    assert_eq!(f.endpoints(), vec!["cfg1/e".to_string()]);
+    assert_eq!(f.period(), Ok(0.25));
+    assert_eq!(f.realtime(), Ok(true)); // the flag reached the federate
+    assert!(f.rt_lag().unwrap() >= 0.0 && f.rt_lead().unwrap() >= 0.0);
+    f.enter_exec().unwrap();
+    assert_eq!(f.recv(0), Ok(None));
+    f.send(0, b"valve.open:0.5").unwrap();
+    f.request_time(0.25).unwrap().unwrap();
+    assert_eq!(f.recv(0), Ok(Some(b"valve.open:0.5".to_vec())));
+    assert_eq!(f.recv(0), Ok(None));
+    f.finalize();
+}
+
+/// A federation for the command tests: a broker for two federates, the `tank` model with `config:` and a command endpoint
+/// `tank/cmd`, and the HELICS JSON of a peer `ctl` whose endpoint sends to it.
+fn command_federation(
+    lib: &Arc<Lib>,
+) -> (
+    ferrofire::helics::ffi::Broker,
+    tempdir::Dir,
+    std::path::PathBuf,
+) {
+    let port = free_port_pair();
+    let init = format!("-f 2 --port={port} --local_interface=127.0.0.1");
+    let broker = lib
+        .broker("zmq", &format!("ff-test-{port}"), &init)
+        .unwrap();
+    let core = format!(
+        r#""core_type":"zmq","core_init_string":"--broker_address=tcp://127.0.0.1:{port}""#
+    );
+    let tank = format!(
+        r#"{{"name":"tank",{core},"period":0.1,"publications":[{{"key":"tank/level","type":"double","global":true}}],"endpoints":[{{"name":"cmd"}}]}}"#
+    );
+    let ctl = format!(
+        r#"{{"name":"ctl",{core},"period":0.1,"subscriptions":[{{"key":"tank/level","type":"double"}}],"endpoints":[{{"name":"out","destination":"tank/cmd"}}]}}"#
+    );
+    let model = "version: 1
+dt: 0.1
+inputs:
+  valve.open: {type: analog, default: 0.5, min: 0, max: 1}
+states:
+  tank.level: {ode: 'valve.open - 0.25', init: 1.0, min: 0, max: 10}
+outputs:
+  tank.level: {type: analog}
+  valve.open: {type: analog}
+helics:
+  config: tank.json
+  publish: [{tag: tank.level, key: tank/level}]
+  commands: [tank/cmd]
+";
+    let dir = tempdir::Dir::new(model);
+    std::fs::write(dir.0.join("tank.json"), &tank).unwrap();
+    let ctl_path = dir.0.join("ctl.json");
+    std::fs::write(&ctl_path, &ctl).unwrap();
+    (broker, dir, ctl_path)
+}
+
+/// The peer: sends each of `msgs` at t = 0, then records the tank level it sees at each of `grants` grants.
+fn commander(lib: &Arc<Lib>, ctl: &std::path::Path, msgs: &[&str], grants: usize) -> Vec<f64> {
+    let mut f = Fed::from_config(lib, ctl, false, Some(0.1), Box::new(|| false)).unwrap();
+    f.enter_exec().unwrap();
+    for m in msgs {
+        f.send(0, m.as_bytes()).unwrap();
+    }
+    let mut level = vec![];
+    for g in 1..=grants {
+        f.request_time(g as f64 * 0.1).unwrap().unwrap();
+        if let Some(Value::Analog(x)) = f.read(0).unwrap() {
+            level.push(x);
+        }
+    }
+    f.finalize();
+    level
+}
+
+/// `ferrofire run` with `config:` and a command endpoint, against a peer that sends it messages: three bad ones (a read-only
+/// tag, an out-of-range value, an unknown tag) are refused with warnings and the physics keeps running; a good one is applied
+/// as a write (valve.open 1.0) and the tank fills faster than the default 0.5 would.
+#[test]
+fn a_config_federate_applies_command_messages_as_checked_writes() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((lib, _closing)) = lib() else { return };
+    let (_broker, dir, ctl) = command_federation(&lib);
+    let mut ff = spawn(&dir.model());
+    let msgs = [
+        "tank.level:5",
+        "valve.open:7",
+        "nope.tag:1",
+        "valve.open:1.0",
+    ];
+    let level = commander(&lib, &ctl, &msgs, 12);
+    terminate(&ff);
+    assert!(wait_for(&mut ff, 20), "ferrofire did not stop on SIGTERM");
+    let out = output(&mut ff);
+    assert!(ff.wait().unwrap().success(), "{out}");
+    // valve 0.5 alone would give 1.0 + 0.025 per step: 1.3 after 12; valve 1.0 gives +0.075 per step
+    assert!(level.last().is_some_and(|&x| x > 1.4), "{level:?}\n{out}");
+    assert!(level.iter().all(|&x| x < 5.0), "{level:?}"); // tank.level:5 was refused
+    assert_eq!(out.matches("Warn: helics tank/cmd").count(), 3, "{out}");
+    assert!(out.contains("1 command endpoints"), "{out}");
+}
+
+/// A `publish:` key the config does not declare is a startup error that names it (and suggests the near one), not a silent no-op.
+#[test]
+fn a_key_the_config_lacks_is_a_startup_error_naming_it() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((lib, _closing)) = lib() else { return };
+    let (_broker, dir, _ctl) = command_federation(&lib);
+    let bad = std::fs::read_to_string(dir.model())
+        .unwrap()
+        .replace("key: tank/level", "key: tank/lvl");
+    std::fs::write(dir.model(), bad).unwrap();
+    let mut ff = spawn(&dir.model());
+    assert!(wait_for(&mut ff, 20), "ferrofire kept running");
+    let out = output(&mut ff);
+    assert!(!ff.wait().unwrap().success(), "{out}");
+    assert!(out.contains("tank/lvl"), "{out}");
+}
+
+/// The same with the engine in this process (so its config path is covered): the peer stops it when done.
+#[test]
+fn the_engine_runs_a_config_federate_in_process() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    STOP.store(false, Ordering::SeqCst); // the other in-process test leaves it set; a stale stop ends this engine at once
+    let Some((lib, _closing)) = lib() else { return };
+    let (_broker, dir, ctl) = command_federation(&lib);
+    let mut model = Model::load(&std::fs::read_to_string(dir.model()).unwrap()).unwrap();
+    let sh = std::sync::Mutex::new(Shared::default());
+    let peer = std::thread::spawn(move || {
+        let level = commander(&lib, &ctl, &["valve.open:1.0"], 12);
+        STOP.store(true, Ordering::SeqCst);
+        level
+    });
+    let ran = run_engine(&Cli::default(), Some(&dir.model()), &mut model, &sh, &[], 1);
+    let level = peer.join().unwrap();
+    assert_eq!(ran, Ok(()));
+    assert!(level.last().is_some_and(|&x| x > 1.4), "{level:?}");
 }

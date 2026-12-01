@@ -1,0 +1,2 @@
+{"name":"rtu2","coreType":"zmq","observer":true,
+ "subscriptions":[{"key":"tank/level","type":"double"}]}

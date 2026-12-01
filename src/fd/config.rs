@@ -1,6 +1,7 @@
 //! Loading the sceptre-generated `config.xml` (SPEC 3.1): one `<field-device>` under `<SCEPTRE>`. Points and tags are
 //! typed here once; each `<comms>` child is handed to the module its tag names (`proto::REGISTRY`).
 
+use super::helics::{self, HelicsCfg};
 use super::logic::Logic;
 use super::proto::{self, Runner, Start};
 use super::store::{Layout, Store};
@@ -9,7 +10,7 @@ use crate::model::{Kind, Value};
 use roxmltree::Node;
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -192,6 +193,8 @@ pub struct Config {
     pub outputs: Vec<OutputSpec>,
     /// `(comms tag, module)`.
     pub modules: Vec<(String, Runner)>,
+    /// The `<helics>` map, if the device joins a HELICS federation.
+    pub helics: Option<super::helics::HelicsCfg>,
 }
 
 /// The generator closes `<modbus-client>` with `</modbus-tcp-client>`; stock's parser lets it pass and roxmltree does not.
@@ -267,12 +270,13 @@ fn device_of<'a, 'i>(root: Node<'a, 'i>) -> Result<Node<'a, 'i>, ConfigError> {
     fd.ok_or_else(|| ConfigError("no <field-device> in the config".into()))
 }
 
-type Section = (String, Vec<PointDef>);
+pub(super) type Section = (String, Vec<PointDef>);
 
 /// Points of every section (outputs first, so an output's kind and owner win for a name both list) and the `id -> (name, kind)` map.
 fn point_layout(
     inputs: &[Section],
     outputs: &[Section],
+    helics: Option<&HelicsCfg>,
 ) -> (Layout, HashMap<String, (String, Kind)>) {
     let owned = outputs.iter().enumerate().map(|(i, o)| (Some(i), o));
     let all = owned.chain(inputs.iter().map(|i| (None, i)));
@@ -285,7 +289,56 @@ fn point_layout(
             }
         }
     }
+    // command points share one owner after the outputs; subscribed points are unowned, like inputs
+    let h = helics.into_iter();
+    let cmds = h.clone().flat_map(|h| &h.commands).flat_map(|c| &c.points);
+    let subs = h.flat_map(|h| &h.subs);
+    for (owner, p) in cmds
+        .map(|p| (Some(outputs.len()), p))
+        .chain(subs.map(|p| (None, p)))
+    {
+        layout.points.push((p.name.clone(), p.kind, owner));
+        if let Some(id) = &p.id {
+            ids.entry(id.clone()).or_insert((p.name.clone(), p.kind));
+        }
+    }
     (layout, ids)
+}
+
+/// The warning for a device with `<helics>`: points a protocol mapping marks `<writable>` that no `<output>` and no `<command>` lists.
+/// A write to one is queued and never acked (the provider never hears of it, unless the device also has an `<output>`, which sends
+/// it too). Only a `<point>` element with `<writable>true</writable>` is seen; a writable mapping in any other shape gets no warning.
+/// `None` when there is none, or the device has no `<helics>`.
+fn unowned_writable(fd: Node, layout: &Layout, helics: bool) -> Option<String> {
+    let owned: std::collections::HashSet<_> = layout
+        .points
+        .iter()
+        .filter(|(_, _, o)| o.is_some())
+        .map(|(n, _, _)| n)
+        .collect();
+    let mut points: Vec<&String> = fd
+        .descendants()
+        .filter(|n| n.has_tag_name("point") && flag(*n, "writable", false).is_ok_and(|w| w))
+        .filter_map(|n| text(n, "tag"))
+        .filter_map(|tag| layout.external.iter().find(|(t, _)| *t == tag))
+        .map(|(_, p)| p)
+        .filter(|p| !owned.contains(p))
+        .collect();
+    points.sort();
+    points.dedup();
+    let list: Vec<String> = points.iter().map(|p| format!("`{}`", show(p))).collect();
+    (helics && !list.is_empty()).then(|| {
+        format!(
+            "writable points in no <output> and no <command>, a write to them is never sent on: {}",
+            list.join(", ")
+        )
+    })
+}
+
+fn warn_unowned(fd: Node, layout: &Layout, helics: bool) {
+    if let Some(m) = unowned_writable(fd, layout, helics) {
+        tracing::warn!("{m}");
+    }
 }
 
 /// Start every `<comms>` child that has a module.
@@ -314,21 +367,34 @@ impl Config {
         registry: &[(&str, Start)],
         opts: &Opts,
     ) -> Result<Config, ConfigError> {
+        Config::parse_in(xml, Path::new("."), registry, opts)
+    }
+
+    /// `parse` for a config read from `xml_dir`, which a `<helics><config>` path is relative to.
+    pub fn parse_in(
+        xml: &str,
+        xml_dir: &Path,
+        registry: &[(&str, Start)],
+        opts: &Opts,
+    ) -> Result<Config, ConfigError> {
         let xml = normalise(xml);
         let doc = roxmltree::Document::parse(&xml)
             .map_err(|e| ConfigError(format!("config is not valid XML: {e}")))?;
-        Config::from_device(device_of(doc.root_element())?, registry, opts)
+        Config::from_device(device_of(doc.root_element())?, xml_dir, registry, opts)
     }
 
     fn from_device(
         fd: Node,
+        xml_dir: &Path,
         registry: &[(&str, Start)],
         opts: &Opts,
     ) -> Result<Config, ConfigError> {
         let (inputs, outputs) = (sections(fd, "input")?, sections(fd, "output")?);
-        let (mut layout, ids) = point_layout(&inputs, &outputs);
+        let helics = helics_of(fd, xml_dir, &inputs, &outputs)?;
+        let (mut layout, ids) = point_layout(&inputs, &outputs, helics.as_ref());
         let mut tags = Tags::default();
         add_tags(fd, &ids, &mut tags, &mut layout, opts)?;
+        warn_unowned(fd, &layout, helics.is_some());
         let modules = start_comms(fd, &mut tags, opts, registry)?;
         layout.internal.extend(tags.internal.iter().cloned());
         let logic = Logic::parse(&text(fd, "logic").unwrap_or_default(), &tags.kinds, opts)?;
@@ -349,8 +415,35 @@ impl Config {
                 .map(|(endpoint, _)| OutputSpec { endpoint })
                 .collect(),
             modules,
+            helics,
         })
     }
+}
+
+#[cfg(feature = "helics")]
+fn helics_of(
+    fd: Node,
+    xml_dir: &Path,
+    inputs: &[Section],
+    outputs: &[Section],
+) -> Result<Option<HelicsCfg>, ConfigError> {
+    helics::section(fd)
+        .map(|n| helics::parse(n, xml_dir, inputs, outputs))
+        .transpose()
+}
+
+#[cfg(not(feature = "helics"))]
+fn helics_of(
+    fd: Node,
+    _: &Path,
+    _: &[Section],
+    _: &[Section],
+) -> Result<Option<HelicsCfg>, ConfigError> {
+    helics::section(fd).map_or(Ok(None), |_| {
+        Err(ConfigError(
+            "<helics>: built without the helics feature".into(),
+        ))
+    })
 }
 
 /// `<tags>`: aliases onto points (an alias to an unknown id is logged and dropped) and device-local tags.
@@ -888,5 +981,233 @@ mod tests {
                 ("s".to_string(), Value::Binary(false))
             ]
         );
+    }
+
+    // ---- <helics> ----
+
+    #[cfg(feature = "helics")]
+    /// A scratch dir holding an empty `rtu.json`; the config path must exist.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ff-helics-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("rtu.json"), "{}").unwrap();
+        d
+    }
+
+    #[cfg(feature = "helics")]
+    fn helics_in(dir: &std::path::Path, body: &str) -> Result<Config, ConfigError> {
+        let xml = device(&format!("<helics><config>rtu.json</config>{body}</helics>"));
+        Config::parse_in(&xml, dir, fake::REGISTRY, &Opts::default())
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_map_parses_with_defaults() {
+        use crate::fd::helics::Pace;
+        let d = scratch("ok");
+        let c = helics_in(
+            &d,
+            "<subscribe><analog><id>I0</id><name>tank.level</name></analog>\
+             <binary><name>b</name><key>k/b</key></binary></subscribe>\
+             <command><endpoint>rtu/out</endpoint><analog><id>O0</id><name>valve</name></analog></command>",
+        )
+        .unwrap();
+        let h = c.helics.unwrap();
+        assert_eq!(h.pace, Pace::Realtime);
+        assert_eq!(h.config, d.join("rtu.json"));
+        assert_eq!(h.library, None);
+        assert_eq!(h.subs[0].key, "tank.level");
+        assert_eq!(h.subs[1].key, "k/b");
+        assert_eq!(h.commands[0].endpoint, "rtu/out");
+        assert_eq!(h.commands[0].points[0].name, "valve");
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_command_points_share_one_owner_after_the_outputs() {
+        let d = scratch("own");
+        let xml = device(
+            "<output><endpoint>e</endpoint><analog><name>o</name></analog></output>\
+             <helics><config>rtu.json</config>\
+             <command><endpoint>a</endpoint><analog><id>A</id><name>c1</name></analog></command>\
+             <command><endpoint>b</endpoint><analog><name>c2</name></analog></command>\
+             <subscribe><analog><name>s</name></analog></subscribe></helics>\
+             <tags><external-tag><name>t1</name><io>A</io><type>analog</type></external-tag></tags>",
+        );
+        let c = Config::parse_in(&xml, &d, fake::REGISTRY, &Opts::default()).unwrap();
+        c.store.write("t1", Value::Analog(1.0)).unwrap();
+        assert_eq!(c.store.pending_owned(1).len(), 1);
+        assert!(c.store.pending_owned(0).is_empty());
+        assert_eq!(c.helics.unwrap().commands.len(), 2);
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn unowned_writable_points_get_one_load_warning() {
+        let d = scratch("unowned");
+        let xml = device(
+            "<output><endpoint>e</endpoint><analog><id>O</id><name>o</name></analog></output>\
+             <input><endpoint>i</endpoint><analog><id>I</id><name>in</name></analog></input>\
+             <helics><config>rtu.json</config>\
+             <command><endpoint>a</endpoint><analog><id>C</id><name>c1</name></analog></command>\
+             <subscribe><analog><id>S</id><name>s</name></analog></subscribe></helics>\
+             <tags>\
+             <external-tag><name>to</name><io>O</io><type>analog</type></external-tag>\
+             <external-tag><name>ti</name><io>I</io><type>analog</type></external-tag>\
+             <external-tag><name>tc</name><io>C</io><type>analog</type></external-tag>\
+             <external-tag><name>ts</name><io>S</io><type>analog</type></external-tag>\
+             <external-tag><name>ts2</name><io>S</io><type>analog</type></external-tag></tags>\
+             <mods><point><tag>to</tag><writable>true</writable></point>\
+             <point><tag>ti</tag><writable>true</writable></point>\
+             <point><tag>tc</tag><writable>true</writable></point>\
+             <point><tag>ts</tag><writable>true</writable></point>\
+             <point><tag>ts2</tag><writable>false</writable></point>\
+             <point><tag>ghost</tag><writable>true</writable></point></mods>",
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let fd = device_of(doc.root_element()).unwrap();
+        let c = Config::parse_in(&xml, &d, fake::REGISTRY, &Opts::default()).unwrap();
+        let h = c.helics.as_ref();
+        assert!(h.is_some());
+        let (mut layout, ids) = point_layout(
+            &sections(fd, "input").unwrap(),
+            &sections(fd, "output").unwrap(),
+            h,
+        );
+        add_tags(
+            fd,
+            &ids,
+            &mut Tags::default(),
+            &mut layout,
+            &Opts::default(),
+        )
+        .unwrap();
+        let m = unowned_writable(fd, &layout, true).unwrap();
+        assert!(
+            m.contains("`in`, `s`") && !m.contains("`o`") && !m.contains("c1"),
+            "{m}"
+        );
+        assert!(!m.contains("ghost"), "{m}");
+        assert_eq!(unowned_writable(fd, &layout, false), None); // no <helics>: today's behaviour, no warning
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_requires_config() {
+        let xml = device("<helics><pace>latest</pace></helics>");
+        let e = err(Config::parse_in(
+            &xml,
+            &scratch("req"),
+            fake::REGISTRY,
+            &Opts::default(),
+        ));
+        assert!(e.contains("no <config>"), "{e}");
+        let e = err(helics_in(&std::env::temp_dir().join("ff-nowhere"), ""));
+        assert!(e.contains("HELICS config"), "{e}");
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_duplicate_points_are_load_errors() {
+        let d = scratch("dup");
+        let io = |tag: &str| {
+            format!("<{tag}><endpoint>e</endpoint><analog><name>p</name></analog></{tag}>")
+        };
+        let sub = "<subscribe><analog><name>p</name></analog></subscribe>";
+        let cmd = "<command><endpoint>c</endpoint><analog><name>p</name></analog></command>";
+        let with = |before: &str, body: &str| {
+            let xml = device(&format!(
+                "{before}<helics><config>rtu.json</config>{body}</helics>"
+            ));
+            Config::parse_in(&xml, &d, fake::REGISTRY, &Opts::default())
+        };
+        let e = err(with(&io("input"), sub));
+        assert!(e.contains("`p`") && e.contains("subscribe"), "{e}");
+        let e = err(with(&io("output"), cmd));
+        assert!(e.contains("`p`") && e.contains("command"), "{e}");
+        assert!(with("", &format!("{sub}{cmd}")).is_ok());
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_bad_values_are_load_errors() {
+        let d = scratch("bad");
+        let e = err(helics_in(&d, "<pace>fast</pace>"));
+        assert!(e.contains("`fast`"), "{e}");
+        let e = err(helics_in(
+            &d,
+            "<subscribe><analog><name>a</name><key>k</key></analog><analog><name>b</name><key>k</key></analog></subscribe>",
+        ));
+        assert!(e.contains("`k`"), "{e}");
+        for t in ["name", "core", "broker", "period"] {
+            let e = err(helics_in(&d, &format!("<{t}>x</{t}>")));
+            assert!(e.contains("set it in the HELICS config"), "{e}");
+        }
+        let e = err(helics_in(&d, "<subscribee/>"));
+        assert!(e.contains("did you mean `subscribe`"), "{e}");
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_empty_texts_and_repeats_are_load_errors() {
+        let d = scratch("rep");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let a = |n: &str| format!("<analog><name>{n}</name></analog>");
+        let cmd = |n: &str, e: &str| format!("<command><endpoint>{e}</endpoint>{}</command>", a(n));
+        for (body, want) in [
+            (
+                "<subscribe><analog><name></name></analog></subscribe>".to_string(),
+                "empty <name>",
+            ),
+            (
+                "<subscribe><analog><name>a</name><key/></analog></subscribe>".to_string(),
+                "empty <key>",
+            ),
+            (
+                "<command><endpoint/></command>".to_string(),
+                "empty <endpoint>",
+            ),
+            (
+                "<subscribe><analog><name>p</name><key>k1</key></analog><analog><name>p</name><key>k2</key></analog></subscribe>".to_string(),
+                "twice in <subscribe>",
+            ),
+            (
+                format!("{}{}", cmd("p", "e1"), cmd("p", "e2")),
+                "twice in <command>",
+            ),
+            (
+                format!(
+                    "<subscribe><binary><name>p</name></binary></subscribe>{}",
+                    cmd("p", "e")
+                ),
+                "different kind",
+            ),
+        ] {
+            let e = err(helics_in(&d, &body));
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let xml = device("<helics><config></config></helics>");
+        let e = err(Config::parse_in(&xml, &d, fake::REGISTRY, &Opts::default()));
+        assert!(e.contains("empty <config>"), "{e}");
+        let xml = device("<helics><config>sub</config></helics>");
+        let e = err(Config::parse_in(&xml, &d, fake::REGISTRY, &Opts::default()));
+        assert!(e.contains("not a file"), "{e}");
+    }
+
+    #[cfg(feature = "helics")]
+    #[test]
+    fn helics_is_not_flagged_unknown_under_strict() {
+        let xml = device(&format!(
+            "<helics><config>{}</config><pace>latest</pace><subscribe/><command><endpoint>e</endpoint></command></helics>",
+            scratch("strict").join("rtu.json").display()
+        ));
+        assert!(strict(&xml).unwrap().helics.is_some());
+    }
+
+    #[cfg(not(feature = "helics"))]
+    #[test]
+    fn without_the_feature_a_helics_section_fails() {
+        let e = err(parse(&device("<helics><config>x.json</config></helics>")));
+        assert!(e.contains("built without the helics feature"), "{e}");
     }
 }
