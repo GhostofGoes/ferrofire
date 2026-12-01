@@ -15,8 +15,12 @@ DRAFT RADIO/DISH API. The request path (`QUERY`/`READ`/`WRITE`) is plain libzmq 
 ```
 
 - `group_len` is at most 15 (libzmq's DRAFT `ZMQ_GROUP_MAX_LENGTH`).
-- The body is `tag:value,` points back to back, then the trailer (below), then `\0`. Values are decimal (`5`, `0.25`, `-3e-7`) or
+- The body is `tag:value,` points back to back, then the trailer (below), then `\0`. Values are decimal (`5`, `0.25`, `-0.0000003`) or
   `true`/`false` for binaries. Tag names never contain `:` or `,`.
+- A number is Rust's `Display` of an `f64`: the shortest text that parses back to the same bits, never an exponent (`-0.0000003`, not
+  `-3e-7`; `1e300` is a 1 followed by 300 zeros), `-0` for negative zero. A NaN or infinite analog is published as Rust prints it (`NaN`, `inf`, `-inf`),
+  in the datagram and in a `READ` reply alike; ferrofire applies no finiteness policy at publish (bead ferrofire-kc4). The `Receiver`
+  skips such a point (rule table below); a stock receiver applies it; a `WRITE` of `nan` or `inf` is refused.
 - A datagram never exceeds **1400 bytes of body**, so UDP, IP and group headers fit a 1500 B Ethernet frame without fragmentation.
 
 ## Group (the part that is easy to get wrong)

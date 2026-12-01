@@ -9,7 +9,9 @@ pub const PUBLISH_SEM: &str = "publish_sem";
 pub const UPDATES_SEM: &str = "updates_sem";
 pub const UPDATES_FIFO: &str = "/tmp/updates_fifo";
 
-/// "tag:BOOLEAN:1" / "tag:DOUBLE:1.500000", NUL padded to a 256-byte slot.
+/// "tag:BOOLEAN:1" / "tag:DOUBLE:1.500000", NUL padded to a 256-byte slot. An analog is quantised to 6 decimals (the C
+/// provider's `%f`): 1e-7 becomes `0.000000`, so the Simulink side sees less than the datagram wire's full precision. Rust's `{:.6}` writes a
+/// NaN or infinity as `NaN` / `inf`; what the C side prints for them (`%f` gives `nan`) is unverified.
 pub fn encode_dto(tag: &str, v: Value) -> [u8; MAX_MSG_LEN] {
     let s = match v {
         Value::Binary(b) => format!("{tag}:BOOLEAN:{}", b as u8),

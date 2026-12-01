@@ -34,7 +34,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake
+.PHONY: siren-check feeder-fixtures ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke check clean web web-check web-e2e lock-and-dam-bench hil-arduino hil-arduino-fake tamu
 help:    # list targets
 	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -48,8 +48,9 @@ fmt-check: image src-free   # cargo fmt --check
 	$(IN) cargo fmt --check
 lint: image src-free   # cargo clippy --all-targets -D warnings
 	$(IN) cargo clippy --all-targets -- -D warnings
-golden:  # PYPOWER 5.1.19 reference results -> target/golden (needs uv; generated, never committed)
+golden:  # PYPOWER 5.1.19 and pandapower 3.5.6 reference results -> target/golden (needs uv and network or a warm uv cache for both PYPOWER and pandapower; generated, never committed; the offline set under tests/golden/committed/ needs neither and is what verify_power uses)
 	uv run --python 3.11 --with PYPOWER==5.1.19 --with 'numpy<2' --with 'scipy<1.14' python -I -W ignore tests/golden/gen_pypower.py target/golden
+	uv run --python 3.11 --with pandapower==3.5.6 --with numpy==2.4.6 --with scipy==1.17.1 --with pandas==2.3.3 python -I -W ignore tests/golden/gen_pandapower.py target/golden
 test: golden image src-free   # unit + integration tests in the container (no cargo needed on the host)
 	$(IN) cargo test
 netns: image src-free   # ww-1df.27: RADIO publisher in a private netns with one interface address (needs a privileged container: CAP_SYS_ADMIN, /dev/net/tun)
@@ -84,6 +85,10 @@ bench: image   # historical zmq vs nng benchmark matrix (NNG dropped 2026-11-09;
 	python3 bench/run.py
 lock-and-dam-bench: image src-free   # one hour of lock-and-dam at dt 0.1, p99 < 1 ms (manual, not in check)
 	$(IN) cargo test --release --test water -- --ignored one_hour_in_real_time --nocapture
+tamu: image src-free   # ACTIVSg200 vs its stored PowerWorld state (manual, not in check; fetches into target/tamu) -> docs/bench/results/tamu-activsg200-<date>.md
+	bench/tamu/fetch.sh
+	$(IN) cargo test --test verify_tamu -- --ignored --nocapture
+	(printf '# ACTIVSg200 against its stored PowerWorld state, %s\n\nCase: MATPOWER 8.1 data/case_ACTIVSg200.m (sha256 in bench/tamu/fetch.sh); Birchfield et al., IEEE Trans. Power Syst. 32(4), 2017, doi 10.1109/TPWRS.2016.2616385. Test: tests/verify_tamu.rs. ferrofire solves from a flat start at tol 1e-10, taps and switched-shunt Bs as stored, area interchange not enforced.\n\n' "$$(date +%F)"; cat target/tamu/report.md) > docs/bench/results/tamu-activsg200-$$(date +%F).md
 bench-report:   # tables, charts and docs/bench/transport-comparison.md from the raw results (needs uv)
 	uv run --with matplotlib python bench/report.py
 charts:   # docs/img/charts/*.svg (+ CSVs) and docs/results.md from the committed raw results (needs uv)
