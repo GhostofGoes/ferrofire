@@ -20,7 +20,7 @@ export function Palette() {
   const rank = (g: string) => (ORDER.includes(g) ? ORDER.indexOf(g) : ORDER.length);
   const names = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   return (
-    <aside className="pal">
+    <aside className="pal" aria-label="Block palette">
       <input className="search" aria-label="Search blocks" placeholder="Search blocks…" value={q} onChange={(e) => setQ(e.target.value)} />
       {names.map((g) => (
         <section key={g}>

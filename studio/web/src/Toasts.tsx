@@ -35,7 +35,7 @@ function One({ t }: { t: Toast }) {
 export function Toasts() {
   const { state } = useStore();
   return (
-    <div className="toasts">
+    <div className="toasts" role="status">
       {state.toasts.map((t) => (
         <One key={t.id} t={t} />
       ))}

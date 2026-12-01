@@ -53,9 +53,9 @@ export function App() {
   return (
     <>
       <header>
-        <div className="logo">
+        <h1 className="logo">
           <b>ferro</b>fire studio
-        </div>
+        </h1>
         <select
           className="sel"
           aria-label="Diagram"
