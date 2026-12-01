@@ -207,8 +207,8 @@ datastore after each step, as the DNP3 transcripts do for the wire.
 **Oracle.** The stock bennu outstation (byte for byte), opendnp3 3.1.2, dnp3py 0.6.0 (a second, unrelated master), tshark, Zeek with CISA icsnpp-dnp3.
 
 **Run.** `make test` (replay); `make testpeers`, then `make conformance PROTO=dnp3` against the stock device or `DUT=rust make
-conformance PROTO=dnp3` against ours; `make diff-dnp3` (live, in containers, build `target-linux/debug/ferrofire` with `make
-test` first); `make differential PROTO=dnp3 WHO=stock SET=diff` to re-record. `make conformance-selftest` proves the harness
+conformance PROTO=dnp3` against ours; `make diff-dnp3` (live, in containers, `make dut` builds `target-linux/debug/ferrofire` and
+copies it to the host first); `make differential PROTO=dnp3 WHO=stock SET=diff` to re-record. `make conformance-selftest` proves the harness
 fails on a damaged and on an empty capture. Differential runs must not overlap: every device joins 239.0.0.1:40000 on the
 same bridge, and one probe's publishes land on the other (this contaminated the first goldens).
 
@@ -587,7 +587,7 @@ What it is: [ground-truth-elastic.md](ground-truth-elastic.md). Beads: ww-1df.19
 the SCORCH component's own code for the queries.
 
 **Run.** `make test` (units, fake server); `make conformance PROTO=elastic` (needs Docker Desktop, the images `opensearchproject/opensearch:2` and
-`docker.elastic.co/elasticsearch/elasticsearch:8.19.3`, `ffc-stock-2026.11.03:22.04` (`STOCK_IMAGE`), `target-linux/debug/ferrofire` from `make test`, and `SCORCH_SRC`, default
+`docker.elastic.co/elasticsearch/elasticsearch:8.19.3`, `ffc-stock-2026.11.03:22.04` (`STOCK_IMAGE`), `target-linux/debug/ferrofire` from `make dut`, and `SCORCH_SRC`, default
 `~/git/sceptre-phenix-apps/src/python/phenix_apps`; about 6 minutes). Artefacts in `target/conformance/elastic/`: the differential report and sample documents.
 `KEEP=1` leaves the containers up between runs.
 
