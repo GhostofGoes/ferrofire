@@ -15,10 +15,10 @@ and know what to try first.
   inside the binary.
 - Studio gets "New from template" (dialog by category), the same over HTTP and MCP; the CLI gets `ferrofire template list`
   and `ferrofire template new <name> <dir>`. Both reuse the existing create paths.
-- The set: ieee9, ieee14, ieee13, ieee123, ieee8500, waterway, lock-and-dam, pump-station, quadruple-tank, tennessee-eastman, and (added by the user later) banshee-feeder1, feeder 1 of the Banshee benchmark
+- The set: ieee9, ieee14, ieee13, ieee123, ieee8500, waterway, lock-and-dam, pump-station, quadruple-tank, and (added by the user later) banshee-feeder1, feeder 1 of the Banshee benchmark
   behind NREL GHOST, from the MIT-licensed EPHCC repository, power flow matched to its published MATPOWER comparison. The full GHOST
   Urban-Banshee microgrid is bead ferrofire-6zx.9, not in this set.
-- 2026-11-30: tennessee-eastman was removed before release (user decision, ferrofire-1jt): Ricker's te_4 code carries a copyright with no licence, so the template is out to be safe.
+- 2026-11-30: one template planned for this set was dropped before release (user decision, ferrofire-1jt).
 - Every template has a test that loads it and runs a few simulated seconds, plus a closed form or published number where
   one exists. Every number from a paper is cited (page or table) or marked unverified.
 - Docs: a templates section in `docs/studio.md` and `README.md`.
@@ -36,7 +36,7 @@ and know what to try first.
    citation and licence, "try this first"). Shipped by `include_str!`/`include_bytes!`, except data that cannot be committed.
 3. Loading via studio dialog, HTTP, MCP and CLI, reusing create/import code.
 4. The set above, with ieee8500 fetch-then-run, Johansson 2000 quadruple tank (both operating points plus a PI level loop),
-   Ricker 1993 simplified Tennessee Eastman if the engine can express it, EPANET Net1 only if the engine models pressurized
+   EPANET Net1 only if the engine models pressurized
    pipe networks, Kundur as a follow-up bead.
 5. Distribution feeders open as run-only models (run, tags, plots), not canvas diagrams; the dialog says so.
 6. A load-and-run test per template, plus a closed-form or published check.
@@ -46,9 +46,7 @@ and know what to try first.
 
 1. **Run-only needs new studio plumbing, and it is wider than the feeders.** The workspace holds version 2 diagrams only
    (`Workspace::load` returns `Ok(None)` for anything else, and `run`, `tags`, `simulate` all take a `Diagram`). Of the
-   existing models only `ieee9` and `lock-and-dam` are version 2. `waterway` and `pump-station` are version 1, as will be
-   the Tennessee Eastman model (a v2 diagram would be about 60 blocks and 50 wires; the v1 states and expressions say the
-   same in 40 lines). So "run-only model" is a general workspace kind (a version 1 `<name>.yaml`), not a feeder special
+   existing models only `ieee9` and `lock-and-dam` are version 2. `waterway` and `pump-station` are version 1. So "run-only model" is a general workspace kind (a version 1 `<name>.yaml`), not a feeder special
    case. It reuses `Model::load_in(text, Some(dir))`, which already resolves `power.feeder` against the workspace directory.
    The alternative (bead ferrofire-3o7, a one-block Feeder diagram) covers the feeders only and was rejected.
 2. **The IEEE 13/123 data terms are unclear, so the ruling "if unclear, ship a fetch step" applies.** The only licence is
@@ -71,15 +69,7 @@ and know what to try first.
    by 4.7 percent (steady h3 from the printed inflow is 1.63 cm, printed 1.8 cm); that is the paper's own laboratory data, not a
    bug. The test pins all eight residuals at 1.5 percent except that one, which is asserted as 4.7 percent to within 0.3,
    with the reason in a comment. No bound is loosened silently.
-5. **Tennessee Eastman is expressible, with one deviation.** Ricker publishes the reduced model's code
-   (depts.washington.edu/control/LARRY/ (its Tennessee Eastman directory, file te4.zip): `te_4.f`, `te_4_pi.m`, `te_4_ss.m`, copyright N. L. Ricker, no licence
-   stated). It has 8 states (4 molar holdups, 4 valve positions), 4 inputs, 10 outputs, everything algebraic or first-order
-   ODE: this engine's `ode` states and expressions (`sqrt`, `exp`, `pow`, ternary) cover it. The one thing v1 cannot do is
-   the 0.1 h sampled-and-delayed gas analyser (no clock symbol, no zero-order hold in v1); the template reports the
-   unsampled composition and says so (bead filed). Because the code is copyrighted without a licence, the template
-   re-implements the equations (facts) from the code's comments and cites it; it copies no code. The paper itself is paywalled
-   and was not read: equation numbers and figure numbers come from the code comments, and the paper's Fig. 6 comparison is
-   unverified. The steady-state check is the code's own (`te_4_ss.m`, `rx0`: derivatives of order 1e-13).
+5. (Dropped before release, 2026-11-30, ferrofire-1jt.)
 6. **EPANET Net1 is skipped.** The fluid blocks (`tank`, `reservoir`, `valve`, `spillway_gate`, `weir`, `turbine`,
    `miter_gate`) are open-channel nodes joined by head-difference links, evaluated explicitly. There is no pressurized
    pipe network solver (loops, Hazen-Williams head loss, demand-driven nodes). Bead filed with what is missing.
@@ -91,6 +81,5 @@ and know what to try first.
 ## Left to the builder
 
 The exact wording of manifest text and dialog copy; the PI gains of the quadruple-tank loop (choose to settle both
-levels in a few hundred seconds, show the P+ case is harder); the Tennessee Eastman loop gains (start from `te_4_pi.m`'s Kc and tauI,
-continuous-time form, and say it is an adaptation); layout positions of the ieee14 and quadruple-tank diagrams;
+levels in a few hundred seconds, show the P+ case is harder); layout positions of the ieee14 and quadruple-tank diagrams;
 whether the 13/123 export modes live in `export.sh` or a sibling script.
