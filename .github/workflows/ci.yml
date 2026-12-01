@@ -57,8 +57,21 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-static-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-static-
+      - name: Restore the tree-sitter grammar
+        id: grammar
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux/tree-sitter-grammars
+          key: ${{ runner.os }}-${{ runner.arch }}-grammar-static-${{ hashFiles('docker/**') }}
       - name: Format, clippy, dryer, cargo-deny
         run: make TARGET_VOLUME=0 fmt-check lint dry deny
+      - name: Save the tree-sitter grammar
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && hashFiles('target-linux/tree-sitter-grammars/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux/tree-sitter-grammars
+          key: ${{ runner.os }}-${{ runner.arch }}-grammar-static-${{ hashFiles('docker/**') }}
       - name: Prune workspace artefacts from the cache
         id: prune
         # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
@@ -102,9 +115,22 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-coverage-
+      - name: Restore the tree-sitter grammar
+        id: grammar
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux/tree-sitter-grammars
+          key: ${{ runner.os }}-${{ runner.arch }}-grammar-coverage-${{ hashFiles('docker/**') }}
       # crap depends on golden and image; its cargo llvm-cov run is the only test run in CI (no doctests exist in src).
       - name: Tests under coverage, then the CRAP gate
         run: make TARGET_VOLUME=0 crap
+      - name: Save the tree-sitter grammar
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && hashFiles('target-linux/tree-sitter-grammars/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target-linux/tree-sitter-grammars
+          key: ${{ runner.os }}-${{ runner.arch }}-grammar-coverage-${{ hashFiles('docker/**') }}
       - name: Prune workspace artefacts from the cache
         id: prune
         # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
