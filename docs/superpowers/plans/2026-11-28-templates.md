@@ -136,24 +136,9 @@ Bead ferrofire-6zx.5. Needs Task 2.
 - [ ] **Step 4: Run** -> PASS.
 - [ ] **Step 5: Commit** `git add templates/quadruple-tank src/templates.rs tests/templates.rs`, subject `feat(templates): quadruple-tank process with both operating points and a PI level loop`.
 
-### Task 6: Simplified Tennessee Eastman (Ricker 1993)
+### Task 6: (dropped)
 
-- 2026-11-30: removed before release (user decision, ferrofire-1jt): Ricker's te_4 code carries a copyright with no licence.
-
-Bead ferrofire-6zx.6. Needs Task 2.
-
-**Files:**
-- Create: `templates/tennessee-eastman/template.yaml`, `templates/tennessee-eastman/tennessee-eastman.yaml`
-- Modify: `src/templates.rs`, `tests/templates.rs`
-
-**Interfaces:** Produces `tennessee-eastman`, `form: model`, `version: 1`, first line `# template: tennessee-eastman`. Model time is seconds (process hours x 3600; every rate below is the paper's per hour divided by 3600), `dt 1`. States `x.na`, `x.nb`, `x.nc`, `x.nliq` (kmol), `v.f1`, `v.f2`, `v.purge`, `v.prod` (valve positions, percent). Inputs `u.f1`, `u.f2`, `u.purge` (desired valve percent), `u.level_sp` (percent), `feed.ya1` (0.485), `feed.yb1` (0.005), `u2max` (100), plus `loop.auto` (binary). Outputs: `flow.f1`..`flow.f4` (kmol/h), `pressure` (kPa), `level` (percent), `purge.a`, `purge.b`, `purge.c` (mol %), `cost`. Equations are those of `te_4.f` (Ricker's published code, read in full):
-`NL = nliq; VL = NL/8.3; VV = 122 - VL; NV = na+nb+nc; PT = NV*8.314*373/VV; Pa = na/NV*PT; Pc = nc/NV*PT; RR = 0.00117*Pa^1.2*Pc^0.4; F1 = 3.3046*v.f1; F2 = 0.2246*v.f2; F3 = 0.00352*v.purge*sqrt(PT-100); F4 = 0.0417*v.prod*sqrt(PT-100)` (0 when nliq <= 0); `dna = ya1*F1 + F2 - na/NV*F3 - RR; dnb = yb1*F1 - nb/NV*F3; dnc = (1-ya1-yb1)*F1 - nc/NV*F3 - RR; dnliq = RR - F4`; valve lag `dv = (sat(u) - v)/tau`, `tau = 2.77e-3 h = 9.972 s`, with the smooth saturation `u <= 1: exp(u-1)`, `u >= 99: 100 - exp(99-u)`, feed 2 capped at `u2max`, and the level loop `u_prod = 47.03024823457651 + (-1.4)*(u.level_sp - level)`. Cost `F3*(ya3*2.206 + yc3*6.177)/F4`.
-
-- [ ] **Step 1: Failing tests.** `te_steady_state_has_zero_derivatives`: from the code's default `rx0` (na 44.49999958429348, nb 13.53296996509594, nc 36.64788062995841, nliq 110, valves 60.95327313484253, 25.02232231706676, 39.25777017606444, 47.03024823457651) with `feed.ya1 = 0.485`, step 1 h (3600 steps), every state moves less than 1e-6 relative, and `flow.f4` is 100 kmol/h within 1e-6 relative and `pressure` is 2700 kPa within 1e-6 relative (the steady state `te_4_ss(ya3=0.47, F4=100, P=2700)` of `te_4_ss.m`). `te_disturbance_settles_with_loops_on`: write `feed.ya1 = 0.45` (the scenario of `te_4_pi.m`), 30 h, pressure stays under 2900 kPa (the override threshold in `te_4_pi.m`) and `flow.f4` returns within 2 kmol/h of its setpoint; assert nothing about Fig. 6 (paper not read). `te_loads_and_runs_5_seconds`. `te_rk4_at_dt_1_matches_dt_0_1`: the same disturbance at `dt 0.1` agrees on `pressure` at 5 h to 1e-3 relative, proving the step is not the error.
-- [ ] **Step 2: Run** `$IN cargo test --test templates te_` -> FAIL.
-- [ ] **Step 3: Write the model** from the equations above in v1 syntax (`states.<n>.ode`, `outputs.<n>.expr`, `inputs`; see `models/pump-station.yaml`). Three PI loops (product rate by `u.f1`... use `te_4_pi.m`: controlled `F4` by u1 (Kc 0.1, tauI 1.0 h), `P` by u3 (Kc -0.25, tauI 1.5 h), `yA3` by u2 (Kc 2.0, tauI 3.0 h); loop pairing `imv=[1,3,2]` over `icv=[4,5,7]`), written as continuous-time PI with integral states, `loop.auto=false` leaves the `u.*` inputs in manual. Comment that this is an adaptation of the sampled velocity-form loop (0.1 h sampling). Deviation to state in the manifest: the 0.1 h gas-analyser sampling delay is not modelled (bead ferrofire-izl). Source: N. L. Ricker, "Model predictive control of a continuous, nonlinear, two-phase reactor", J. Process Control 3(2), 109-123, 1993 (DOI 10.1016/0959-1524(93)80006-W; a reference list gives pages 109-121: unverified); code at https://depts.washington.edu/control/LARRY/ (its Tennessee Eastman directory, file te4.zip), copyright N. L. Ricker, no licence stated: the template re-implements the equations and copies no code (bead ferrofire-739); the paper itself was not read.
-- [ ] **Step 4: Run** -> PASS.
-- [ ] **Step 5: Commit** `git add templates/tennessee-eastman src/templates.rs tests/templates.rs`, subject `feat(templates): simplified Tennessee Eastman two-phase reactor`.
+Bead ferrofire-6zx.6. The template planned here was dropped before release (2026-11-30, ferrofire-1jt); no template ships from this task.
 
 ### Task 8: Banshee feeder 1 (NREL GHOST / EPHCC)
 
@@ -182,8 +167,8 @@ Bead ferrofire-6zx.7. Needs Tasks 3 to 6 and 8.
 
 **Interfaces:** Consumes `templates::all()`.
 
-- [ ] **Step 1: Failing tests** `readme_lists_every_template_with_its_licence` (each `name` and each `source.licence` string appears in `README.md`) and `studio_md_lists_every_template` (each `name` in `docs/studio.md`); plus `eleven_templates_ship` asserting the names `ieee9, ieee14, ieee13, ieee123, ieee8500, waterway, lock-and-dam, pump-station, quadruple-tank, tennessee-eastman, banshee-feeder1`.
-- [ ] **Step 2: Run** `$IN cargo test --test templates readme studio_md eleven_templates` -> FAIL.
+- [ ] **Step 1: Failing tests** `readme_lists_every_template_with_its_licence` (each `name` and each `source.licence` string appears in `README.md`) and `studio_md_lists_every_template` (each `name` in `docs/studio.md`); plus `ten_templates_ship` asserting the names `ieee9, ieee14, ieee13, ieee123, ieee8500, waterway, lock-and-dam, pump-station, quadruple-tank, banshee-feeder1`.
+- [ ] **Step 2: Run** `$IN cargo test --test templates readme studio_md ten_templates` -> FAIL.
 - [ ] **Step 3: Write** the README section: a table (name, category, form, source, licence, data), how to load (`ferrofire template list`, `ferrofire template new <name> <dir>`, studio "New from template", `POST /api/templates/{t}/new`, MCP `create_from_template`), how to fetch feeder data (`make ieee13-export ieee123-export ieee8500-export`, which need Docker and `ff-physics:22.04`), what EPANET Net1 and Kundur are waiting on (beads ferrofire-nlv, ferrofire-dy9).
 - [ ] **Step 4: Run** `$IN cargo test --test templates`, then `make check` -> PASS; mutation on the changed `src/` files: write `.mutate.lock`, `$IN mutator src/templates.rs src/studio/workspace.rs src/studio/actions.rs src/studio/run.rs src/studio/http.rs src/studio/mcp.rs src/main.rs`, 0 survivors, remove `.mutate.lock`.
 - [ ] **Step 5: Commit** `git add README.md docs/studio.md tests/templates.rs`, subject `docs(templates): README and studio.md template list with sources and licences`.
