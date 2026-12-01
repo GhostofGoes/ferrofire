@@ -500,6 +500,7 @@ mod tests {
             blocks: vec![dev("one", a), dev("two", b)],
             wires: vec![],
             publish: None,
+            programs: Default::default(),
         };
         assert!(check_all(&d("localhost:502", "127.0.0.1:502")).is_err());
         assert!(check_all(&d("LocalHost:502", "tcp://127.0.0.1:502")).is_err());

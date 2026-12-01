@@ -927,3 +927,34 @@ async fn suggest_http_equals_mcp() {
     .await;
     assert_eq!(h, m);
 }
+
+#[tokio::test]
+async fn mcp_lists_set_program() {
+    let c = client(state(&dir("setprog"), None)).await;
+    let tools = c.list_all_tools().await.unwrap();
+    let edit = tools.iter().find(|t| t.name == "edit_diagram").unwrap();
+    let s = serde_json::to_string(edit).unwrap();
+    assert!(s.contains("set_program") && s.contains("import_tc6"), "{s}");
+    ok(&c, "create_diagram", json!({"name": "a"})).await;
+    let op = json!({"op": "set_program", "name": "p", "program": {"vars": [], "rungs": []}});
+    ok(&c, "edit_diagram", json!({"name": "a", "ops": [op]})).await;
+    let v = ok(&c, "validate", json!({"name": "a"})).await;
+    assert_eq!(v["issues"][0]["severity"], "warning", "{v}");
+}
+
+#[tokio::test]
+async fn mcp_set_program_takes_timer_compare_math() {
+    let c = client(state(&dir("setprog-nodes"), None)).await;
+    ok(&c, "create_diagram", json!({"name": "a"})).await;
+    let program = json!({"vars": [{"name": "a", "address": "%IX0.0", "type": "BOOL"},
+                                  {"name": "n", "type": "INT"}],
+        "rungs": [[{"contact": "a"}, {"timer": "TOF", "instance": "t", "preset_ms": 5}],
+                  [{"compare": "eq", "a": "n", "b": 1}, {"math": "MUL", "a": "n", "b": 2, "to": "n"}]]});
+    let op = json!({"op": "set_program", "name": "p", "program": program});
+    ok(&c, "edit_diagram", json!({"name": "a", "ops": [op]})).await;
+    let g = ok(&c, "get_diagram", json!({"name": "a"})).await;
+    assert_eq!(
+        g["diagram"]["programs"]["p"]["rungs"][1][1]["math"], "MUL",
+        "{g}"
+    );
+}

@@ -178,7 +178,7 @@ fn valve_flow_is_signed_and_linear_near_zero() {
 fn fluid_ports_serialise() {
     let d = parse("version: 2\ndt: 0.1\nblocks: [{id: t, type: tank, params: {area: 1, depth: 1, init: 0}}]\n")
         .unwrap();
-    let ports: Vec<_> = block_ports(&d.blocks[0])
+    let ports: Vec<_> = block_ports(&d, &d.blocks[0])
         .unwrap()
         .into_iter()
         .map(|p| p.1)

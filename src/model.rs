@@ -468,12 +468,17 @@ impl Syms {
 }
 
 fn parse_doc(yaml: &str) -> Result<Doc, String> {
+    parse_doc_for(yaml, false)
+}
+
+/// `run`: compiled for a studio run, so a plc block also declares its force tags.
+fn parse_doc_for(yaml: &str, run: bool) -> Result<Doc, String> {
     // v1 and v2 alike: only the frequency lowering may write the name, and it does so after this point
     if yaml.contains(crate::expr::ISLAND_SUM) {
         return Err(format!("model: `{}` is internal", crate::expr::ISLAND_SUM));
     }
     let doc = if diagram::sniff_version(yaml) == Ok(2) {
-        diagram::lower(&diagram::parse(yaml)?)?
+        diagram::lower(&diagram::parse(yaml)?, run)?
     } else {
         parse_v1(yaml)?
     };
@@ -1028,7 +1033,17 @@ impl Model {
 
     /// `dir`: where a relative `power.case` path is resolved (the model file's directory).
     pub fn load_in(yaml: &str, dir: Option<&Path>) -> Result<Model, String> {
-        let doc = parse_doc(yaml)?;
+        Model::load_for(yaml, dir, false)
+    }
+
+    /// `load_in` for a studio run: each plc input also gets the force tags `<block>.force.<var>` and
+    /// `<block>.forceval.<var>`.
+    pub fn load_for_run(yaml: &str, dir: Option<&Path>) -> Result<Model, String> {
+        Model::load_for(yaml, dir, true)
+    }
+
+    fn load_for(yaml: &str, dir: Option<&Path>, run: bool) -> Result<Model, String> {
+        let doc = parse_doc_for(yaml, run)?;
         let mut syms = Syms::default();
         let decl = declare(&doc, &mut syms)?;
         let power = build_power(&doc, dir, &mut syms)?;

@@ -1,5 +1,5 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useReducer, useRef, type Dispatch, type ReactNode } from "react";
-import { api, ApiError, type ArrangeReq, type BlockType, type Diagram, type Issue, type Kind, type Moved, type Op, type Ports, type RunEvent, type Summary, type WsEvent } from "./api";
+import { api, ApiError, type ArrangeReq, type BlockType, type Diagram, type Issue, type Kind, type Moved, type Op, type Ports, type Program, type RunEvent, type Summary, type WsEvent } from "./api";
 import { connect } from "./events";
 import { undoOps } from "./graph";
 import { lessonDiagram, pushUndo } from "./lessons";
@@ -15,6 +15,8 @@ export interface State {
   diagrams: Summary[];
   open?: Open;
   run?: RunEvent;
+  /** the programs of the open diagram as they were when the run started; the ladder drawing shows these while it runs */
+  runPrograms?: Record<string, Program>;
   toasts: Toast[];
   theme: Theme;
   /** green or red per block from the last lesson check of the open diagram */
@@ -68,6 +70,12 @@ function onEvent(s: State, e: WsEvent): State {
 }
 
 export function reducer(s: State, a: Action): State {
+  const n = step(s, a);
+  if (n.run === undefined) return n.runPrograms === undefined ? n : { ...n, runPrograms: undefined };
+  return s.run === undefined ? { ...n, runPrograms: n.open?.diagram.programs ?? {} } : n;
+}
+
+function step(s: State, a: Action): State {
   switch (a.type) {
     case "marks":
       return { ...s, marks: a.marks };
@@ -134,6 +142,8 @@ export async function restoreDiagram(name: string, d: Diagram, base: number): Pr
   }
 }
 
+/** `done` runs after a successful edit; `onError` also gets the failure (a 409 still reloads, any other failure then raises no toast). */
+export interface EditOpts { done?(): void; onError?(e: unknown): void }
 /** The reply of `ops`; `moved` only when an arrange ran. */
 interface Edited { rev: number; moved?: Moved[] }
 
@@ -143,7 +153,7 @@ interface Store {
   open(name: string): Promise<void>;
   create(name: string): Promise<void>;
   /** One `ops` POST with the open diagram's rev as `base_rev`. */
-  edit(ops: Op[]): Promise<void>;
+  edit(ops: Op[], opts?: EditOpts): Promise<void>;
   /** Arrange the open diagram; the toast it leaves carries the Undo. */
   arrange(req: ArrangeReq): Promise<void>;
   /** Put an arrange back, if nothing else has been edited since. */
@@ -225,7 +235,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const queue = useRef<Promise<void>>(Promise.resolve());
   const known = useRef<{ name: string; rev: number } | undefined>(undefined);
   const run = useCallback(
-    async (ops: Op[], opts: { base?: number; conflict?: string; done?(r: Edited, o: Open): void } = {}) => {
+    async (ops: Op[], opts: { base?: number; conflict?: string; done?(r: Edited, o: Open): void; onError?(e: unknown): void } = {}) => {
       // the previous edit's reload may not have been rendered yet: wait for the canvas to reach its rev, so the undo snapshot is the diagram this edit starts from
       for (let i = 0; i < 50 && known.current && latest.current.open?.name === known.current.name && latest.current.open.rev < known.current.rev; i++) await new Promise((r) => setTimeout(r, 0));
       const o = latest.current.open;
@@ -243,6 +253,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const v = await api<{ issues: Issue[] }>("POST", `/api/diagrams/${enc(o.name)}/validate`);
         dispatch({ type: "issues", name: o.name, issues: v.issues });
       } catch (e) {
+        opts.onError?.(e);
         if (e instanceof ApiError && e.status === 409 && opts.conflict) {
           known.current = undefined;
           fail(new ApiError(409, opts.conflict));
@@ -250,6 +261,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           known.current = undefined;
           const fresh = await loadOpen(o.name).catch(fail);
           if (fresh && here()) dispatch({ type: "conflictReloaded", open: fresh });
+        } else if (opts.onError) {
+          // the caller shows it
         } else {
           fail(e);
           // a new identity makes the canvas redraw from the diagram, undoing a drag or a delete that was refused
@@ -268,7 +281,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     },
     [run],
   );
-  const edit = useCallback((ops: Op[]) => (ops.length === 0 ? Promise.resolve() : enqueue(ops)), [enqueue]);
+  const edit = useCallback(
+    (ops: Op[], o?: EditOpts) => (ops.length === 0 ? Promise.resolve() : enqueue(ops, o && { done: o.done, onError: o.onError })),
+    [enqueue],
+  );
   const arrange = useCallback(
     (req: ArrangeReq) =>
       enqueue([{ op: "arrange", ...req }], {

@@ -87,7 +87,9 @@ struct EditArgs {
     /// add_block {id, type, params?, at?}, remove_block {id}, set_params {id, params} (null removes a param), \
     /// move {id, at: [x, y]}, connect {from: "block.port", to: "block.port"}, disconnect {from, to}, \
     /// set_model {dt?, substeps?, params?: [[name, value]], publish?: [tag]}, \
-    /// arrange {layout, ids?, direction?, coords?} (as arrange_diagram)
+    /// arrange {layout, ids?, direction?, coords?} (as arrange_diagram), \
+    /// set_program {name, program: {vars, rungs}} (create or replace a ladder program), \
+    /// import_tc6 {xml, into?} (set each LD pou of a PLCopen TC6 file as a program, names lowercased; into: the program name to use, for a file with exactly one LD pou)
     ops: Vec<Value>,
     /// Refuse the edit when the diagram is no longer at this revision
     base_rev: Option<u64>,
@@ -488,7 +490,7 @@ impl StudioMcp {
     }
 
     #[tool(
-        description = "Check that a diagram loads. Returns issues (empty when valid), each naming the block and port at fault when it can."
+        description = "Check that a diagram loads. Returns issues (empty when valid), each naming the block and port at fault when it can; an issue with severity \"warning\" (an unused ladder program) does not stop the model loading."
     )]
     async fn validate(&self, Parameters(a): Parameters<Name>) -> Out {
         let d = self.snapshot(&a.name)?;
@@ -571,7 +573,7 @@ impl StudioMcp {
     instructions = "Edit block diagrams (the ferrofire v2 model format) and simulate them. Workflow: \
 call list_block_types first (block type names, port names and params come from it; never guess them); \
 create_diagram; edit_diagram with a list of ops (add_block, connect, set_params, ...); validate until it returns \
-no issues; simulate to see signals over time; bundle for a standalone executable; run_start steps a diagram in real time, run_write changes its tags while it runs. \
+no issues with an error (a severity \"warning\" issue is advice); simulate to see signals over time; bundle for a standalone executable; run_start steps a diagram in real time, run_write changes its tags while it runs. \
 Published tags come from `output` blocks (or set_model publish); writes (run_write, simulate writes) target `input` \
 blocks' tags. bundle works for the host architecture only unless the server was started with \
 --base-x86-64/--base-aarch64. An edit is atomic: all its ops \

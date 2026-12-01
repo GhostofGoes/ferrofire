@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- written by ferrofire; the namespace and element names are unverified against a file OpenPLC Editor saved -->
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+<fileHeader companyName="ferrofire" productName="ferrofire" productVersion="1" creationDateTime="2000-01-01T00:00:00"/>
+<contentHeader name="small"><coordinateInfo><fbd><scaling x="0" y="0"/></fbd><ld><scaling x="0" y="0"/></ld><sfc><scaling x="0" y="0"/></sfc></coordinateInfo></contentHeader>
+<types><dataTypes/><pous><pou name="small" pouType="program"><interface><localVars>
+<variable name="a" address="%IX0.0"><type><BOOL/></type><initialValue><simpleValue value="1"/></initialValue></variable>
+<variable name="q" address="%QW0"><type><INT/></type></variable>
+</localVars></interface><body><LD>
+<leftPowerRail localId="1" height="40" width="60"><position x="0" y="0"/><connectionPointOut formalParameter=""/></leftPowerRail>
+<contact localId="2" height="40" width="60" negated="true" edge="none"><position x="100" y="0"/><connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/><variable>a</variable></contact>
+<inVariable localId="4" height="40" width="60"><position x="200" y="20"/><connectionPointOut/><expression>4</expression></inVariable>
+<block localId="3" height="40" width="60" typeName="MOVE"><position x="200" y="0"/><inputVariables><variable formalParameter="EN"><connectionPointIn><connection refLocalId="2"/></connectionPointIn></variable><variable formalParameter="IN"><connectionPointIn><connection refLocalId="4"/></connectionPointIn></variable></inputVariables><inOutVariables/><outputVariables><variable formalParameter="OUT"><connectionPointOut/></variable><variable formalParameter="ENO"><connectionPointOut/></variable></outputVariables></block>
+<outVariable localId="5" height="40" width="60"><position x="200" y="40"/><connectionPointIn><connection refLocalId="3" formalParameter="OUT"/></connectionPointIn><expression>q</expression></outVariable>
+<rightPowerRail localId="6" height="40" width="60"><position x="300" y="0"/><connectionPointIn><connection refLocalId="3" formalParameter="ENO"/></connectionPointIn></rightPowerRail>
+</LD></body></pou></pous></types>
+<instances><configurations/></instances>
+</project>

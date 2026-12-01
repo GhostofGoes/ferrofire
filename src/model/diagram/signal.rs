@@ -83,7 +83,7 @@ fn positive(b: &Block) -> Result<(), String> {
     }
 }
 
-const OPS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
+pub(super) const OPS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
 
 fn list<'a>(b: &'a Block, k: &str) -> &'a [f64] {
     match b.params.get(k) {
@@ -213,7 +213,7 @@ fn opt_text(b: &Block, k: &str, default: &str) -> String {
 }
 
 /// How fast a `follow` state tracks its target: at once, so it is a one-step delay.
-const INSTANT: &str = "1e300";
+pub(super) const INSTANT: &str = "1e300";
 
 fn push_state(doc: &mut Doc, name: &str, init: String, ode: Option<Src>, toward: Option<Toward>) {
     let def = StateDef {

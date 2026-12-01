@@ -1,0 +1,158 @@
+import { expect, test } from "@playwright/test";
+import { auth, json, node, openEditor, openLadder, pick, plcDiagram, program, programIssues, stopRun } from "./helpers";
+
+// 2x PNGs for a human to judge against a textbook ladder; written under test-results/ (not committed).
+test.use({ deviceScaleFactor: 2 });
+test.afterEach(({ request }) => stopRun(request, "tank-start-stop"));
+
+test("the seal-in and timer rungs draw as a ladder", async ({ page }) => {
+  await openEditor(page);
+  await pick(page, "tank-start-stop");
+  await node(page, "plc1").click();
+  await page.getByRole("button", { name: "Edit ladder" }).click();
+  const svg = page.getByRole("img", { name: "Ladder diagram" });
+  await expect(svg).toBeVisible();
+  for (const t of ["Rung 001", "Rung 002"]) await expect(svg).toContainText(t);
+  await expect(svg.locator("line.rail")).toHaveCount(2);
+  // seal-in: NO start in parallel with NO motor, then NC stop, then the motor coil
+  await expect(svg.getByRole("img", { name: "Rung 1, contact stop, normally closed, address %IX0.1" })).toBeVisible();
+  await expect(svg.getByRole("img", { name: "Rung 2, timer t1, TON" })).toBeVisible();
+  await expect(page.getByLabel("Program text")).toBeHidden(); // the JSON is behind "Advanced: JSON"
+  await svg.screenshot({ path: "test-results/ladder-full.png" });
+  for (const [name, rung] of [["seal-in", "r0"], ["timer", "r1"]] as const) {
+    const boxes = await svg.locator(`g[data-path^="${rung}."]`).evaluateAll((gs) => gs.map((g) => g.getBoundingClientRect().toJSON()));
+    const sb = await svg.boundingBox();
+    const top = Math.min(...boxes.map((b) => b.top)) - 8;
+    const bottom = Math.max(...boxes.map((b) => b.bottom)) + 8;
+    await page.screenshot({ path: `test-results/ladder-${name}.png`, clip: { x: sb!.x, y: top, width: sb!.width, height: bottom - top } });
+  }
+});
+
+test("power flows through the seal-in while the tank example runs", async ({ page, request }) => {
+  const base = "/api/diagrams/tank-start-stop/run";
+  expect((await request.post(base, { headers: auth, data: {} })).ok()).toBeTruthy();
+  const w = await request.post(`${base}/writes`, { headers: json, data: { writes: [{ tag: "start", value: 1 }] } });
+  expect(await w.json()).toEqual({ refused: [] });
+  await openEditor(page);
+  await pick(page, "tank-start-stop");
+  await page.getByRole("button", { name: "View ladder plc1" }).click();
+  const svg = page.getByRole("img", { name: "Ladder diagram" });
+  await expect(page.getByText("Stop the run to edit")).toBeVisible();
+  // start pressed: the rail, the seal-in and the motor coil are energized
+  await expect(svg.locator("line.lw.on")).not.toHaveCount(0);
+  await expect(svg.locator("ellipse.coilbody.on")).toHaveCount(1);
+  await expect(svg.locator("line.sym.on")).not.toHaveCount(0);
+  // the timer rung is idle (the level has not reached the limit) and its elapsed time is live
+  await expect(svg.getByRole("img", { name: "Rung 2, timer t1, TON" })).toContainText(/ET \d+ ms/);
+  await svg.screenshot({ path: "test-results/ladder-live.png" });
+});
+
+test("build the seal-in rung and a timer rung by clicking, from an empty program", async ({ page, request }) => {
+  await plcDiagram(request, "e2e-ladder");
+  await openLadder(page, "e2e-ladder");
+  const svg = page.getByRole("img", { name: "Ladder diagram" });
+  const slot = (path: string) => svg.locator(`g[data-path="${path}"]`);
+  const tool = (name: string) => page.getByRole("button", { name, exact: true });
+  const newTag = async (name: string, desc: string, kind?: "out") => {
+    await page.getByRole("combobox", { name: "Tag" }).fill(name);
+    await page.getByRole("option", { name: "New tag…" }).click();
+    if (kind) await page.getByLabel("Kind").selectOption(kind);
+    await page.getByLabel("Description").fill(desc);
+    await page.getByRole("button", { name: "Create tag" }).click();
+  };
+
+  // rung 1: start, wrapped in a branch with motor beside it, then NC stop, then the motor coil
+  await slot("r0.s0").click();
+  await tool("NO contact").click();
+  await newTag("start", "Start button");
+  await expect(slot("r0.0")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("application", { name: "Ladder editor" })).toBeFocused();
+  await page.keyboard.press("b"); // the selected start is wrapped; the new empty leg is selected
+  await tool("NO contact").click();
+  await newTag("motor", "Motor run", "out");
+  await slot("r0.s1").click();
+  await tool("NC contact").click();
+  await newTag("stop", "Stop button");
+  await slot("r0.s2").click();
+  await tool("Coil").click();
+  await page.getByRole("combobox", { name: "Tag" }).fill("motor");
+  await page.getByRole("option", { name: /^motor/ }).click();
+  // rung 2: a TON then the alarm coil
+  await tool("Add rung").click();
+  await tool("TON").click();
+  await slot("r1.s1").click();
+  await tool("Coil").click();
+  await newTag("alarm", "High level alarm", "out");
+
+  const want = {
+    vars: [
+      { name: "start", address: "%IX0.0", type: "BOOL", desc: "Start button" },
+      { name: "motor", address: "%QX0.0", type: "BOOL", desc: "Motor run" },
+      { name: "stop", address: "%IX0.1", type: "BOOL", desc: "Stop button" },
+      { name: "alarm", address: "%QX0.1", type: "BOOL", desc: "High level alarm" },
+    ],
+    rungs: [
+      [{ parallel: [[{ contact: "start" }], [{ contact: "motor" }]] }, { contact: "stop", nc: true }, { coil: "motor" }],
+      [{ timer: "TON", instance: "t1", preset_ms: 1000 }, { coil: "alarm" }],
+    ],
+  };
+  await expect.poll(() => program(request, "e2e-ladder")).toEqual(want);
+  expect(await programIssues(request, "e2e-ladder")).toEqual([]);
+  await expect(slot("r1.1")).toHaveAttribute("aria-selected", "true"); // the new alarm coil
+  await page.keyboard.press("Escape");
+  await expect(svg.locator("[aria-selected=true]")).toHaveCount(0);
+  await svg.screenshot({ path: "test-results/ladder-built.png" });
+  for (const [name, rung] of [["seal-in", "r0"], ["timer", "r1"]] as const) {
+    const boxes = await svg.locator(`g[data-path^="${rung}."]`).evaluateAll((gs) => gs.map((g) => g.getBoundingClientRect().toJSON()));
+    const sb = await svg.boundingBox();
+    const top = Math.min(...boxes.map((b) => b.top)) - 8;
+    const bottom = Math.max(...boxes.map((b) => b.bottom)) + 8;
+    await page.screenshot({ path: `test-results/ladder-built-${name}.png`, clip: { x: sb!.x, y: top, width: sb!.width, height: bottom - top } });
+  }
+  // the preset edits in place
+  await slot("r1.0").click();
+  await page.getByLabel("Preset ms").fill("3000");
+  await page.getByLabel("Preset ms").press("Enter");
+  await expect.poll(async () => ((await program(request, "e2e-ladder")) as typeof want).rungs[1]![0]).toEqual({ timer: "TON", instance: "t1", preset_ms: 3000 });
+  await request.delete("/api/diagrams/e2e-ladder", { headers: json });
+});
+
+test("force an input mid-run: F shows and the coil lights; clear it", async ({ page, request }) => {
+  const base = "/api/diagrams/tank-start-stop/run";
+  expect((await request.post(base, { headers: auth, data: {} })).ok()).toBeTruthy();
+  await openEditor(page);
+  await pick(page, "tank-start-stop");
+  await page.getByRole("button", { name: "View ladder plc1" }).click();
+  const svg = page.getByRole("img", { name: "Ladder diagram" });
+  await expect(svg.locator("ellipse.coilbody.on")).toHaveCount(0);
+  // start sits in the first leg of the seal-in: one click forces it on
+  await svg.locator('g[data-path="r0.0.0.0"] .forcehit').click();
+  await expect(svg.getByRole("button", { name: "Release force on start" })).toBeVisible();
+  await expect(svg.locator("ellipse.coilbody.on")).toHaveCount(1);
+  await svg.screenshot({ path: "test-results/ladder-forced.png" });
+  // the motor contact is an output: not forcible, and the tooltip says why
+  await expect(svg.locator('g[data-path="r0.0.1.0"] title')).toHaveText("Only inputs (%I) can be forced");
+  await svg.getByRole("button", { name: "Release force on start" }).click();
+  await expect(svg.locator("g.fmark")).toHaveCount(0);
+  await page.getByRole("button", { name: "Clear all forces" }).click();
+  await expect(svg.locator("g.fmark")).toHaveCount(0);
+});
+
+test("export a program and import it back; a file outside the subset is refused", async ({ page, request }) => {
+  await plcDiagram(request, "e2e-ladder-io");
+  const xml = await (await request.get("/api/diagrams/tank-start-stop/programs/start_stop/tc6", { headers: auth })).text();
+  await openLadder(page, "e2e-ladder-io");
+  const dl = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export", exact: true }).click();
+  expect((await dl).suggestedFilename()).toBe("main.xml");
+  const input = page.locator('input[type="file"]');
+  await input.setInputFiles({ name: "empty.xml", mimeType: "text/xml", buffer: bytes('<project xmlns="http://www.plcopen.org/xml/tc6_0201"><types><pous/></types></project>') });
+  await expect(page.locator(".err")).toContainText("empty.xml is outside the supported ladder subset: ");
+  expect(await program(request, "e2e-ladder-io")).toEqual({ vars: [], rungs: [] });
+  await input.setInputFiles({ name: "tank.xml", mimeType: "text/xml", buffer: bytes(xml) });
+  await expect(page.getByRole("dialog", { name: "Ladder main" })).toBeVisible();
+  await expect(page.getByRole("img", { name: "Ladder diagram" })).toContainText("Rung 001");
+});
+
+// Playwright wants a Buffer; this project carries no node types, so reach it through globalThis
+const bytes = (s: string) => (globalThis as unknown as { Buffer: { from(s: string): never } }).Buffer.from(s);

@@ -103,6 +103,22 @@ describe("store", () => {
     expect(reducer(s, { type: "dismiss", id }).toasts).toEqual([]);
     expect(reducer(s, { type: "theme", theme: "dark" }).theme).toBe("dark");
   });
+
+  it("drawing_uses_run_program", () => {
+    const withProg = (rungs: number): Open => ({ ...open(4), diagram: { ...dg(1), programs: { p: { vars: [], rungs: Array.from({ length: rungs }, () => []) } } } });
+    const r = { name: "a", rev: 4 } as NonNullable<State["run"]>;
+    let s = reducer(st({ open: withProg(1) }), { type: "run", run: r });
+    expect(s.runPrograms?.p?.rungs).toHaveLength(1);
+    s = reducer(s, { type: "event", event: ev({ rev: 5, diagram: { ...dg(1), programs: { p: { vars: [], rungs: [[], []] } } } }) });
+    expect(s.open?.diagram.programs?.p?.rungs).toHaveLength(2);
+    expect(s.runPrograms?.p?.rungs).toHaveLength(1); // an edit after Run does not change the drawn program
+    s = reducer(s, { type: "run", run: { ...r, t: 1 } });
+    expect(s.runPrograms?.p?.rungs).toHaveLength(1); // later events keep it
+    s = reducer(s, { type: "run", run: undefined });
+    expect(s.runPrograms).toBeUndefined();
+    s = reducer(reducer(st({ open: withProg(1) }), { type: "run", run: r }), { type: "run", run: { ...r, stopped: "x" } });
+    expect(s.runPrograms).toBeUndefined();
+  });
 });
 
 describe("lesson undo", () => {

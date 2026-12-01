@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, ApiError, type Block, type Param, type ParamSpec, type TagInfo } from "./api";
 import { paramOp } from "./graph";
+import { Ladder } from "./LadderDialog";
 import { useStore, type Open } from "./store";
 
 const shown = (v: Param | undefined) => (v === undefined ? "" : Array.isArray(v) ? v.join(", ") : String(v));
@@ -85,6 +86,8 @@ function Explain({ o, block }: { o: Open; block: Block }) {
 function BlockInfo({ o, block }: { o: Open; block: Block }) {
   const { state, edit } = useStore();
   const spec = state.registry.find((b) => b.name === block.type);
+  const [ladder, setLadder] = useState(false);
+  const program = block.params?.program;
   const ports = o.ports[block.id] ?? [];
   const wired = (port: string) => {
     const end = `${block.id}.${port}`;
@@ -126,6 +129,14 @@ function BlockInfo({ o, block }: { o: Open; block: Block }) {
           ))}
         </tbody>
       </table>
+      {block.type === "plc" && typeof program === "string" && (
+        <>
+          <button className="btn" onClick={() => setLadder(true)}>
+            Edit ladder
+          </button>
+          {ladder && <Ladder key={program} name={program} block={block.id} onClose={() => setLadder(false)} />}
+        </>
+      )}
       <Explain o={o} block={block} />
     </>
   );

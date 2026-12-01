@@ -56,12 +56,13 @@ DELETE need `Content-Type: application/json`.
 | `POST /api/import` | `{name, format, text}` (`py` or `m`) | `{rev, warnings}` |
 | `GET /api/bundles/{file}` | | the executable |
 | `POST /api/diagrams/{name}/run` | `{publish_ms?, hardware?}` | `{tags}`: starts a live run (see below; `hardware: true` drives the diagram's hardware blocks, see "Hardware mode"); 409 if it already runs or four are going, 422 `{error, issues}` if it does not load |
-| `POST /api/diagrams/{name}/run/writes` | `{writes: [{tag, value}]}` | `{refused: [{tag, reason}]}`; 404 if not running |
+| `POST /api/diagrams/{name}/run/writes` | `{writes: [{tag, value}]}` | `{refused: [{tag, reason}]}`; 404 if not running; a run's tag list also holds `<plc>.force.<var>` and `<plc>.forceval.<var>` for every `%I` variable of a plc block, declared only when compiled for a run (not by `tags`, `check`, `bundle` or `simulate`), see [ladder.md](ladder.md) |
 | `POST /api/diagrams/{name}/run/disarm` | | `{}`: writes every hardware output its `safe` value and stops writing, the run goes on; 404 if not running |
 | `POST /api/diagrams/{name}/hardware/check` | | `{devices: [{block, endpoint, ok, error?, outputs: [{port, safe}], watchdog, inputs: [{port, value}]}]}`: connects to each hardware block's device and polls it once; writes nothing |
 | `GET /api/diagrams/{name}/run` | | the latest run event; 404 if not running |
 | `DELETE /api/diagrams/{name}/run` | | `{}`; 404 if not running |
 | `GET /api/runs` | | `[name]` of the diagrams that are running |
+| `GET /api/diagrams/{name}/programs/{program}/tc6` | | the program as PLCopen TC6 XML (`application/xml`); 404 no such program. Details: [ladder.md](ladder.md) |
 | `GET /api/events` | | server-sent events |
 | `GET /`, `GET /assets/{file}` | | the editor (or a short notice when none is embedded); no token needed, Host and Origin still checked. Any other GET outside `/api` and `/mcp` also serves the editor page |
 
@@ -75,7 +76,12 @@ Status codes: 400 bad name, body or op; 401 missing or wrong token; 403 foreign 
 `add_block {id, type, params?, at?}`, `remove_block {id}` (also drops its wires), `set_params {id, params}` (`null`
 removes a param), `move {id, at: [x, y]}`, `connect {from: "block.port", to: "block.port"}`,
 `disconnect {from, to}`, `set_model {dt?, substeps?, params?: [[name, value]], publish?: [tag]}`,
-`arrange {layout, ids?, direction?, coords?}` (below).
+`arrange {layout, ids?, direction?, coords?}` (below), `set_program {name, program: {vars, rungs}}` (creates or
+replaces the ladder program `name`, which must be a valid id: lowercase letters, digits and `_`, so a TC6 `pou` named
+`Main`, or a variable or instance named `TON0`, fails `set_program` (`set_program` never renames); `import_tc6` folds TC6 names to lowercase first, so those load as `main` and `ton0`; never deletes one: to drop an abandoned program, `replace_diagram` without it). Program contents are not checked at edit time, only by `validate` and `import_tc6 {xml, into?}` (each `pou` with an LD body
+becomes a program, as `set_program` would, its name and every name in it folded to lowercase because IEC identifiers ignore case; two names that differ only in case are refused; `into` names the program to set when the file has exactly one LD pou, and fails otherwise; a bad file fails the whole edit). `GET /api/diagrams/{name}` carries
+`programs`. `validate` reports a program no `plc` block names as an issue with `severity: "warning"` (no block); the
+model still loads. Errors have no `severity`.
 
 Ops check structure only (known type, wire ends that exist, direction and kind that fit, one driver per input), so a
 half-built diagram is editable; `validate` checks that it loads. Without `base_rev` the last write wins; with a stale
@@ -138,7 +144,8 @@ While a run goes, `/api/events` also sends `run` events, every `publish_ms` (def
 rounded to a whole number of steps). The data is a `RunEvent`: `name`, `rev` (the revision the run started from), `t`
 (simulated seconds), `step_ms` (the longest step since the last event), `overruns` (steps so far that finished after
 their deadline plus `dt`), `values` (every listed tag, binary as 0 or 1), `ports` (every block output port keyed
-`block.port`; an `input` block's port holds its tag's value), `hardware` (`off`, `armed` or `disarmed`, see "Hardware mode") and `stopped`. The final event of a run has `stopped` set
+`block.port`; an `input` block's port holds its tag's value), `hardware` (`off`, `armed` or `disarmed`, see "Hardware mode"), `ladder` (what each `plc` block shows live, see
+`docs/ladder.md` "Editor and live view"; the key is absent when no block is a `plc`), and `stopped`. The final event of a run has `stopped` set
 to `stopped`, `deleted` or `error: ...` (a panic, or a value that is not finite). `resync` is sent to a reader that
 fell behind, as for diagram events.
 
@@ -167,7 +174,25 @@ It has one screen, in two states:
   subsystems draws one labelled box per block group from the current positions (a view; nothing is stored). Validate shows the issues
   as a pill and a red outline on the block. Simulate opens a drawer: seconds, timed writes and tags in, plots out, with
   any refused writes listed. Bundle builds the executable for an architecture and downloads it; Import reads a Python or
-  MATLAB case.
+  MATLAB case. A selected `plc` block has an Edit ladder button: a wide dialog that draws the block's program as a
+  textbook ladder in SVG. Both power rails, rungs numbered `Rung 001...`, contacts as `-| |-` (a slash for normally
+  closed), coils as `-( )-` with `S` or `R` inside, right-aligned to the right rail, parallel branches stacked and joined
+  by vertical connectors, and boxes with named pins for timers, counters, compare, move and math. Over each element
+  go the variable's description (only when it has one), its tag and its address; a missing field omits its line. A program
+  with shapes the editor would not make (a coil mid-rung, an empty leg, a parallel in a parallel) is drawn as stored.
+  Under the drawing a status line and an "Advanced: JSON" disclosure hold the program as text; Apply sends it as one
+  `set_program` op with the open `rev` as `base_rev`. A parse error, a refused program or a 409 shows in the dialog and
+  changes nothing. The drawing is edited by clicking ("Editing the ladder", below). While a run is live the inspector's
+  live panel has a View ladder button per `plc` block, and the same dialog shows the power flow of the run's `ladder`
+  map: energized wire is a thicker accent stroke, a true contact a heavier symbol, a lit coil a filled body, a timer's
+  `ET n ms` and a counter's `CV n` under its tag; an event with no key of the block lights nothing. The drawing is the
+  program the run started with (`state.runPrograms`, a snapshot of the diagram's programs taken when the run begins
+  and dropped when it ends), so an edit made after Run does not change it; the toolbar slot says "Stop the run to edit".
+  A page that reattaches to a run snapshots the programs it loaded, which are the run's only if the diagram has not
+  changed since the run started (the live panel's "Diagram changed since start" banner covers that case). The drawing is `studio/web/src/ladder.ts` (`layout`, and the element path scheme `r2.1.0.3` the server
+  shares for `ladder` keys) and `LadderSvg.tsx`. `make web-e2e` runs `e2e/ladder.spec.ts`, which opens the tank example's
+  seal-in and timer rungs and writes 2x PNGs (`test-results/ladder-full.png`, `ladder-seal-in.png`, `ladder-timer.png`, and
+  `ladder-live.png` mid-run with the start pressed; not committed) for a person to judge against a textbook ladder.
 - **Live run.** Run live starts a run (see "Live run"). The inspector becomes a list of switches and number inputs, one
   per writable tag, plus an event log of writes and refusals. Blocks show their output values, and rolling plots fill
   the drawer. Reloading the page, or opening it from another browser, finds the run still going, with Stop.
@@ -186,6 +211,49 @@ writes 2x screenshots (3200x2000) of the six main views, in dark and light, with
 run panel and plots, to `target/gallery/` (`<n>-<view>-<theme>.png`, crops `<n>b-...`); it works on the container's
 scratch copies, so `models/` is untouched. `make gallery` and `make web-e2e` share the
 container `ff-e2e` and port 17654, so they cannot run together.
+
+### Editing the ladder
+
+The Edit ladder dialog edits the drawing itself. A selection is an element or a slot (a gap, or an empty rung or leg);
+click one, or move with the arrow keys (left and right in drawing order, up and down between legs and rungs; shift
+extends over a series). The toolbar inserts NO and NC contacts, coils, set and reset coils, TON/TOF/TP, CTU/CTD,
+compare, move and math at a selected slot or after a selected element (with nothing selected, at the end of the last
+rung); the tools that name a variable open a tag picker, a combobox over names, addresses, descriptions and (for
+reads) timer and counter members such as `t1.Q`, `t1.ET`, `c1.CV`; a coil's picker offers outputs and internals only.
+"New tag…" asks for name, BOOL or INT, input, output or internal, address (proposed: the next free `%IX`, `%QX`, `%IW`
+or `%QW`) and description, and the new variable and the element go in one `set_program`. Branch (`b`) wraps the
+selected series in a parallel and selects the empty second leg; Add leg (`l`) appends a leg to the enclosing parallel;
+Delete (Delete or Backspace) removes the element or an empty leg, a leg left empty goes, and a parallel with one leg left
+flattens. Add, delete, up and down move whole rungs; the last rung is replaced by an empty placeholder so a program is
+never undrawable. Presets, operands, comparison and math operators, a counter's reset and a contact's or coil's tag edit
+in a field row under the drawing (Enter or leaving the field sends it; Enter on a selected element focuses it). Enter on a
+slot opens the picker, Escape closes it or clears the selection.
+
+Every gesture is one `set_program` with the open `rev` as `base_rev` through the store's `edit`, so a 409 and the
+server's answer show in the status line (a live region) and the drawing keeps the stored program. The editor refuses
+what the server would (`mirrorCheck` in `ladderEdit.ts` copies the rules of `ladder::check`) and the textbook shape: a
+coil ends its rung or branch and nothing follows it, no write to an `%I` variable, no instance name clash; the message
+shows in the status line and nothing is sent. Undo and Redo step one gesture and live in the dialog (they resend the
+previous program; the store has no general undo) so they are gone when it closes. Editing is disabled while a run is
+live. Keys and buttons stop at the dialog so Delete does not delete the block on the canvas behind it. Slots at the edge
+of a branch can lie on top of each other (the one before a parallel and the first of its legs); a click takes the top
+one, the arrow keys reach both.
+
+While a run is live the same dialog forces inputs: click a contact to force it to the opposite of its reading, click a
+forced contact to flip the forced value, click the `F` beside it to release it, or press "Clear all forces"; a contact
+on a non-input says why it cannot be forced. The toolbar also has Import (a TC6 `.xml` file, one `import_tc6` op; on a
+refusal the dialog shows `<file> is outside the supported ladder subset: <importer message>` and nothing changes; a file
+with one LD pou replaces the program the dialog shows, which the block runs, and Undo restores it; a file with several
+opens the first and the status line says which program the block runs and how to switch) and Export (downloads `<program>.xml`). Import is off while a run
+is live, Export is not. `e2e/ladder.spec.ts` "force an input mid-run" and "export a program and import it back" cover
+them (2x PNG `test-results/ladder-forced.png`).
+
+`make web-e2e` also runs `e2e/ladder.spec.ts` "build the seal-in rung and a timer rung by clicking, from an empty
+program" (asserts the stored program; 2x PNGs `test-results/ladder-built.png`, `ladder-built-seal-in.png`,
+`ladder-built-timer.png`) and `e2e/ladder-random.spec.ts`, a seeded random walk of 300 gestures (about 15 s) that checks
+after each one that `validate` has no complaint about the program and that a good share of the gestures changed it. A
+program is not checked when it is stored (only by `validate`), so that check is where a bad edit would show. It is not in
+`npm run check`; its constants `STEPS` and `SEED` are at the top of the file.
 
 ## Power ports and islands
 
@@ -575,6 +643,32 @@ raises an error at run time. The corners, each pinned by `tests/verify_engine.rs
 - NaN `==` anything is `0` and `!=` is `1`; `sign(NaN)` and `step(NaN)` are `0`; `!NaN` is `0`; `NaN ? a : b` is `a` (any value other than `0` is true).
 - A NaN or infinity in a published output goes to the wire as Rust prints it (see `datagram-v1.md`).
 
+## Ladder blocks
+
+| Block | Group | Params | Ports |
+|---|---|---|---|
+| `plc` | `control` | `program` (text, required: a key of the diagram's `programs`), `scan` (whole number of `dt` steps, at least 1, default 1) | one per `%I` variable (input) and `%Q` variable (output), named by the variable. Scan model: [ladder.md](ladder.md) |
+
+A ladder program is data on the diagram, a top-level `programs:` map that is left out of the file when empty (so every
+existing model keeps its bytes). Several plc blocks may share one program. Shape:
+
+```yaml
+programs:
+  start_stop:
+    vars:                       # name, optional address, type BOOL | INT, optional init
+      - {name: start, address: "%IX0.0", type: BOOL}
+      - {name: motor, address: "%QX0.0", type: BOOL}
+      - {name: seal, type: BOOL}          # no address, or %MX/%MW: internal, no port
+    rungs:                      # top to bottom; a rung is a list of series elements
+      - - {parallel: [[{contact: start}], [{contact: seal}]]}
+        - {contact: stop, nc: true}
+        - {coil: motor}
+```
+
+Addresses: `%IX`/`%QX` 0.0 to 127.7, `%IW`/`%QW` 0 to 1023; `%MD`, `%ML` and anything else are refused. Elements are
+`contact`, `coil` (`mode` normal, set or reset), `timer`, `counter`, `compare`, `move`, `math` and `parallel`. Errors
+read `block.program.rung N: ...`. Every element runs; see [ladder.md](ladder.md).
+
 ## MCP
 
 Tools (each returns its JSON result as text; a failure is a tool error, `isError: true`, with the API's message):
@@ -589,7 +683,7 @@ Tools (each returns its JSON result as text; a failure is a tool error, `isError
 `lesson_check {name, step}`, `lesson_show {name, step}`, `lesson_reset {name, step}`, `lesson_score {name}`,
 `suggest {type?, port?, kind?, diagram?, block?, param?}` (see Suggestions)
 (the same shapes as the Lessons API below).
-`get_diagram` returns the same `ports` map as the HTTP route. `edit_diagram` and `arrange_diagram` return `{rev}`, plus
+TC6 export is HTTP only (`GET .../programs/{program}/tc6`); there is no MCP tool for it. `get_diagram` returns the same `ports` map as the HTTP route. `edit_diagram` and `arrange_diagram` return `{rev}`, plus
 `moved` when an arrange ran (see Arrange above); `arrange_diagram` is the `arrange` op alone, for discoverability.
 
 The server's instructions tell an agent the workflow: list the block types, create, edit with ops, validate, simulate,

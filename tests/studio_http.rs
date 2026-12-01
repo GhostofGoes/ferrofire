@@ -1854,3 +1854,65 @@ async fn a_lesson_score_on_a_broken_learner_diagram_is_422_not_a_crash() {
     assert_eq!(c, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert!(v["error"].is_string());
 }
+
+#[tokio::test]
+async fn tc6_export_endpoint_round_trips() {
+    let (app, _, _) = app("tc6http");
+    make(&app, "a", LAG).await;
+    let op = json!({"ops": [{"op": "set_program", "name": "p", "program": {
+        "vars": [{"name": "a", "address": "%IX0.0", "type": "BOOL"},
+                 {"name": "q", "address": "%QX0.0", "type": "BOOL"}],
+        "rungs": [[{"contact": "a"}, {"coil": "q"}]]}}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/ops", Some(op)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["diagram"]["programs"]["p"]["rungs"][0][1]["coil"], "q");
+    let (s, h, b) = raw(&app, "GET", "/api/diagrams/a/programs/p/tc6", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-type"], "application/xml");
+    let xml = String::from_utf8(b).unwrap();
+    // import the export into another diagram: the same program comes back
+    make(&app, "b", LAG).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/diagrams/b/ops",
+        Some(json!({"ops": [{"op": "import_tc6", "xml": xml}]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, a) = call(&app, "GET", "/api/diagrams/a", None).await;
+    let (_, b) = call(&app, "GET", "/api/diagrams/b", None).await;
+    assert_eq!(a["diagram"]["programs"], b["diagram"]["programs"]);
+    let (s, v) = call(&app, "GET", "/api/diagrams/a/programs/zz/tc6", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, _) = call(&app, "GET", "/api/diagrams/nope/programs/p/tc6", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// A program with every element kind, with the keys in the order a client might send them.
+fn all_nodes() -> serde_json::Value {
+    json!({"vars": [{"name": "a", "address": "%IX0.0", "type": "BOOL"},
+                    {"name": "q", "address": "%QX0.0", "type": "BOOL"},
+                    {"name": "n", "type": "INT"}],
+           "rungs": [[{"contact": "a"}, {"timer": "TON", "instance": "t", "preset_ms": 1}, {"coil": "q"}],
+                     [{"compare": "gt", "a": "n", "b": 1}, {"math": "ADD", "a": "n", "b": 1, "to": "n"}],
+                     [{"counter": "CTU", "instance": "c", "preset": 3}]]})
+}
+
+#[tokio::test]
+async fn set_program_takes_timer_compare_math_and_the_served_program_goes_back() {
+    let (app, _, _) = app("allnodes");
+    make(&app, "a", LAG).await;
+    let op = json!({"ops": [{"op": "set_program", "name": "p", "program": all_nodes()}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/ops", Some(op)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // what GET serves (keys sorted) is accepted as it stands
+    let (_, v) = call(&app, "GET", "/api/diagrams/a", None).await;
+    let served = v["diagram"]["programs"]["p"].clone();
+    assert_eq!(served["rungs"][0][1]["timer"], "TON");
+    let op = json!({"ops": [{"op": "set_program", "name": "q", "program": served}]});
+    let (s, v) = call(&app, "POST", "/api/diagrams/a/ops", Some(op)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}

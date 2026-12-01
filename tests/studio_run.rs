@@ -404,14 +404,12 @@ fn deleting_a_diagram_stops_its_run() {
     nap(0.2);
     st.ws.lock().unwrap().delete("a").unwrap();
     let t0 = Instant::now();
-    while st.runs.status("a").is_some() && t0.elapsed() < Duration::from_secs(3) {
+    let mut finals: Vec<RunEvent> = Vec::new();
+    while finals.is_empty() && t0.elapsed() < Duration::from_secs(3) {
+        finals.extend(drain(&mut rx).into_iter().filter(|e| e.stopped.is_some()));
         nap(0.02);
     }
     assert!(st.runs.status("a").is_none());
-    let finals: Vec<RunEvent> = drain(&mut rx)
-        .into_iter()
-        .filter(|e| e.stopped.is_some())
-        .collect();
     assert_eq!(finals.len(), 1);
     assert_eq!(
         (finals[0].name.as_str(), finals[0].stopped.as_deref()),
@@ -517,4 +515,136 @@ fn a_run_only_model_runs() {
         r.start("w", bad, 1, &m, pub100(), false, || true),
         Err(RunError::Load(_))
     ));
+}
+
+#[test]
+fn run_event_carries_ladder_map() {
+    let (r, _rx) = runs();
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+    let d = dg(&std::fs::read_to_string(m.join("tank-start-stop.yaml")).unwrap());
+    r.start("t", &d, 1, &m, pub100(), false, || true).unwrap();
+    nap(0.3);
+    let l = r.status("t").unwrap().ladder;
+    for k in [
+        "plc1.start",
+        "plc1.stop",
+        "plc1.high",
+        "plc1.motor",
+        "plc1.alarm",
+        "plc1.t1.Q",
+        "plc1.t1.ET",
+        "plc1.pw.r0.0",
+        "plc1.pw.r0.0.0.0",
+        "plc1.pw.r0.0.1.0",
+        "plc1.pw.r0.1",
+        "plc1.pw.r0.2",
+        "plc1.pw.r1.0",
+        "plc1.pw.r1.1",
+        "plc1.pw.r1.2",
+    ] {
+        assert!(l.contains_key(k), "{k} missing from {l:?}");
+    }
+    assert_eq!(l.len(), 15, "{l:?}");
+    r.stop("t", "stopped").unwrap();
+}
+
+#[test]
+fn run_event_without_plc_has_no_ladder_key() {
+    let (r, _rx) = runs();
+    r.start("a", &dg(CONST), 1, &dot(), pub100(), false, || true)
+        .unwrap();
+    nap(0.2);
+    let ev = r.status("a").unwrap();
+    assert!(ev.ladder.is_empty());
+    let j = serde_json::to_value(&ev).unwrap();
+    assert!(j.get("ladder").is_none(), "{j}");
+    assert!(j.get("ports").is_some());
+    r.stop("a", "stopped").unwrap();
+}
+
+/// Counter keys (`Q`, `CV`) and one prefix per plc block: two blocks running the same program publish apart.
+#[test]
+fn ladder_map_has_counter_keys_and_one_prefix_per_block() {
+    let y = "version: 2\ndt: 0.1\nprograms:
+  p:
+    vars: [{name: x, address: '%IX0.0', type: BOOL}, {name: q, address: '%QX0.0', type: BOOL}]
+    rungs: [[{contact: x}, {counter: CTU, instance: c1, preset: 3}, {coil: q}]]
+blocks:
+  - {id: k, type: constant, params: {value: 1}}
+  - {id: plc1, type: plc, params: {program: p}}
+  - {id: plc2, type: plc, params: {program: p}}
+  - {id: o, type: output, params: {tag: o}}
+wires:
+  - {from: k.out, to: plc1.x}
+  - {from: k.out, to: plc2.x}
+  - {from: plc1.q, to: o.in}
+";
+    let (r, _rx) = runs();
+    r.start("c", &dg(y), 1, &dot(), pub100(), false, || true)
+        .unwrap();
+    nap(0.3);
+    let l = r.status("c").unwrap().ladder;
+    for p in ["plc1", "plc2"] {
+        for k in ["x", "q", "c1.Q", "c1.CV", "pw.r0.0", "pw.r0.1", "pw.r0.2"] {
+            assert!(
+                l.contains_key(&format!("{p}.{k}")),
+                "{p}.{k} missing from {l:?}"
+            );
+        }
+    }
+    assert_eq!(l.len(), 14, "{l:?}");
+    r.stop("c", "stopped").unwrap();
+}
+
+fn tank() -> (Diagram, PathBuf) {
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+    (
+        dg(&std::fs::read_to_string(m.join("tank-start-stop.yaml")).unwrap()),
+        m,
+    )
+}
+
+#[test]
+fn tags_list_gains_two_per_input() {
+    let (d, m) = tank();
+    let (r, _rx) = runs();
+    let tags = r.start("t", &d, 1, &m, pub100(), false, || true).unwrap();
+    let f: Vec<_> = tags.iter().filter(|t| t.tag.contains(".force")).collect();
+    // start, stop and high are the plc inputs
+    assert_eq!(f.len(), 6, "{f:?}");
+    assert!(f.iter().all(|t| t.writable && t.refused.is_none()));
+    assert!(f
+        .iter()
+        .any(|t| t.tag == "plc1.force.start" && t.kind == "binary"));
+    assert!(f
+        .iter()
+        .any(|t| t.tag == "plc1.forceval.start" && t.kind == "analog"));
+    r.stop("t", "stopped").unwrap();
+    // the plain tags list (no run) has none
+    assert!(!ferrofire::studio::actions::tags(&d, &m)
+        .unwrap()
+        .iter()
+        .any(|t| t.tag.contains(".force")));
+}
+
+#[test]
+fn run_writes_accept_force_tags() {
+    let (d, m) = tank();
+    let (r, _rx) = runs();
+    r.start("t", &d, 1, &m, pub100(), false, || true).unwrap();
+    let w = |t: &str, v| (t.to_string(), v);
+    let refused = r
+        .write(
+            "t",
+            &[
+                w("plc1.force.start", json!(1)),
+                w("plc1.forceval.start", json!(1)),
+                w("plc1.force.motor", json!(1)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].tag, "plc1.force.motor");
+    assert!(!refused[0].reason.is_empty());
+    r.stop("t", "stopped").unwrap();
 }

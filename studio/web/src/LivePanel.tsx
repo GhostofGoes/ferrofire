@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { say, useStore } from "./store";
 import { blockLabel, controls, push, sig, useTags, writeTags, type Control, type Sample } from "./live";
+import { Ladder } from "./LadderDialog";
 import { defaultTags, Plot, TagPicker } from "./PlotChart";
 
 /** `● LIVE t=… · step x ms of dt ms · overruns n`, for the header. */
@@ -51,6 +52,7 @@ export function LivePanel() {
   const tags = useTags(o?.name ?? "", o?.rev ?? 0);
   const [log, setLog] = useState<string[]>([]);
   const [find, setFind] = useState("");
+  const [ladder, setLadder] = useState<{ block: string; program: string }>();
   // a log belongs to one run of one diagram
   useEffect(() => setLog([]), [o?.name]);
   if (!o || !run) return <aside className="insp" />;
@@ -91,6 +93,17 @@ export function LivePanel() {
           )}
         </div>
       ))}
+      {o.diagram.blocks.flatMap((b) => {
+        const program = b.params?.program;
+        return b.type === "plc" && typeof program === "string"
+          ? [
+              <button key={b.id} className="btn" onClick={() => setLadder({ block: b.id, program })}>
+                View ladder {b.id}
+              </button>,
+            ]
+          : [];
+      })}
+      {ladder && <Ladder key={ladder.block} name={ladder.program} block={ladder.block} onClose={() => setLadder(undefined)} />}
       <h4>Event log</h4>
       <div className="log" aria-label="Event log">
         {log.length === 0 ? <span className="sub">Nothing written yet.</span> : log.map((l, i) => <div key={i}>{l}</div>)}
