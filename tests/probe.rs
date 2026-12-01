@@ -690,7 +690,7 @@ fn record_to_csv_stops_after_duration() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// README "Record": a changed value becomes `--write tag=value@t` for `ferrofire check`.
+/// docs/tools.md "Probe" (record): a changed value becomes `--write tag=value@t` for `ferrofire check`.
 const REPLAY: &str = r#"awk -F, 'NR==1{for(i=3;i<=NF;i++)h[i]=$i;next}{for(i=3;i<=NF;i++)if(h[i]!~/_stale$/&&$i!=""&&$i!=p[i]){print "--write";print h[i]"="$i"@"$2;p[i]=$i}}'"#;
 
 #[test]

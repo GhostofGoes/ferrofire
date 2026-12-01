@@ -1,0 +1,47 @@
+# Templates
+
+Ten starter models, each with a manifest naming its source, licence and what to try first (`templates/<name>/template.yaml` in the repository).
+They ship inside the binary; data whose terms are unclear is fetched, never bundled.
+
+| Template | Category | Form | Title | Data |
+|---|---|---|---|---|
+| `ieee9` | power | diagram | IEEE 9-bus grid (WSCC) | in the binary |
+| `ieee14` | power | diagram | IEEE 14-bus grid | in the binary |
+| `ieee13` | power | run-only | IEEE 13-node feeder | fetched: `make ieee13-export` |
+| `ieee123` | power | run-only | IEEE 123-node feeder | fetched: `make ieee123-export` |
+| `ieee8500` | power | run-only | IEEE 8500-node feeder | fetched: `make ieee8500-export` |
+| `banshee-feeder1` | power | diagram | Banshee feeder 1 (NREL GHOST) | in the binary |
+| `waterway` | water | run-only | Waterway lock | in the binary |
+| `lock-and-dam` | water | diagram | Lock and dam with a powered grid | in the binary |
+| `pump-station` | water | run-only | Pump station on a 3-bus feeder | in the binary |
+| `quadruple-tank` | industrial | diagram | Quadruple-tank process | in the binary |
+
+**Form.** A *diagram* template opens in [Studio](studio.md) as a block diagram you can edit. A *run-only* template is a plain YAML model (see [Model format](model-format.md)): you work with its tags and plots and the command line, and there is no canvas.
+
+## Sources and licences
+
+- `ieee9`: <https://github.com/rwl/PYPOWER/blob/master/pypower/case9.py>. Licence: model: MIT (this repository); case data: no explicit licence found (unverified).
+- `ieee14`: <https://github.com/MATPOWER/matpower/blob/master/data/case14.m>. Licence: model: MIT (this repository); case data: no explicit licence found (unverified); attribution kept.
+- `ieee13`: <https://github.com/dss-extensions/electricdss-tst>. Licence: repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled.
+- `ieee123`: <https://github.com/dss-extensions/electricdss-tst>. Licence: repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled.
+- `ieee8500`: <https://github.com/dss-extensions/electricdss-tst>. Licence: repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled.
+- `banshee-feeder1`: <https://github.com/PowerSystemsHIL/EPHCC>. Licence: MIT, Copyright (c) 2016 Massachusetts Institute of Technology (EPHCC LICENSE.md; GHOST is MIT, NREL); model: MIT (this repository).
+- `waterway`: <https://github.com/adamsrnmsu/ferrofire>. Licence: MIT.
+- `lock-and-dam`: <https://github.com/adamsrnmsu/ferrofire>. Licence: MIT.
+- `pump-station`: <https://github.com/adamsrnmsu/ferrofire>. Licence: MIT.
+- `quadruple-tank`: <https://doi.org/10.1109/87.845876>. Licence: equations and parameter values from the paper, cited; no code taken.
+
+Load one with any of:
+
+- `ferrofire template list`, then `ferrofire template new <name> <dir>`. The directory must already exist (`mkdir` it first); `--as NAME` names the new model (default: the template name), for example `ferrofire template new waterway . --as mylock` writes `mylock.yaml`.
+- Studio, "New from template" (next to Import)
+- `POST /api/templates/{template}/new` with `{name}`
+- the MCP tool `create_from_template {template, name}`
+
+The three feeder templates need their data fetched before they run: `make ieee13-export ieee123-export ieee8500-export`
+(these need Docker and the `ff-physics:22.04` image, which you build from `bench/physics/Dockerfile` in the repository; see `bench/physics/README.md`). Creating the template works without the data: it writes the model and prints the command to run.
+Studio refuses to run a model over 50,000 tags (the 8500 has 367,921); use `ferrofire run` or `ferrofire top`.
+
+Not here yet: EPANET Net1, which needs a pressurized pipe network solver, and the Kundur two-area system.
+
+The template API and the Studio dialog are described in [Studio](studio.md#templates). Guided lessons that use these models are listed under [Lessons](studio.md#lessons).

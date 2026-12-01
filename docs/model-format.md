@@ -1,0 +1,111 @@
+# Model format
+
+A model is a YAML file. The smallest useful one:
+
+```yaml
+version: 1
+dt: 0.05
+inputs:
+  uppervalve.open: {type: analog, bool: true, default: 0}
+states:
+  lock.height:
+    toward: {target: "uppervalve.open ? 15 : 5", rate: 0.5}   # fill to 15 while the upper valve is open
+    init: 5
+outputs:
+  lock.height: {type: analog}
+```
+
+Full examples: `models/waterway.yaml` and `models/pump-station.yaml` in the repository. Models can also be drawn as block diagrams in
+[Studio](studio.md).
+
+## What a model can hold
+
+- **States**: integrated with RK4 (`ode:`) or a rate-limited approach (`toward:`); `min`/`max` clamps.
+- **Bodies**: 1-D movers with gate `barriers` and end `bounce` (the waterway boat).
+- **Water blocks**: tank, valve, gates, weir, turbine and vessel on a fluid port kind, as in `models/lock-and-dam.yaml`. The default
+  coefficients are cited in [Water coefficients](water-coefficients.md). Models run on a release before v2026.12.1 publish different spillway and weir flows (see the [changelog](https://github.com/adamsrnmsu/ferrofire/blob/main/CHANGELOG.md)).
+- **Expressions**: `+ - * / % ^`, comparisons (1/0), `&& ||`, `c ? a : b`, `if()`, and the functions `min max abs sqrt exp ln pow clamp sign step floor`.
+- **Power**: AC Newton-Raphson and DC power flow, ported from PYPOWER 5.1.19 (see [verification](verification.md)).
+- **Power cases**: a PYPOWER `.py` (literal subset), a MATPOWER `.m`, or `inline:` in the model.
+- **Coupling**: `power.drive` sets loads from process values, for example a pump flow sets a bus load in MW.
+- **Tags**: the waterway tags and the full PYPOWER/pybennu tag vocabulary (`bus-N.voltage`, `branch-1_F-T.active`, ...).
+- **HELICS**: a `helics:` section makes `ferrofire run` a HELICS federate; see [HELICS](helics.md).
+- **Hardware**: a `hardware:` list; see below.
+
+## Units and `explain`
+
+Optional `units: m3/s` on an input, state or output is documentation only; `ferrofire explain MODEL.YAML TAG` prints it with the tag's kind (param, input, state, body, output, power tag), type, defining expression (`ode`, `toward`, `expr`, `drive`, or "AC power flow"), `default`/`init`, `min`/`max`, what it `depends on` and what it is `used by`. Offline, nothing is stepped; an unknown tag gets a "did you mean". Power tags get units from their field name (`MW`, `MVAr`, `pu`, `deg`, `kV`).
+
+## Power options
+
+`power:` takes `case`, `inline` or `feeder` (one of them), `islands: fail|deenergize`, `dc_fallback`, `drive` and `enforce_q_lims: true`.
+
+`enforce_q_lims: true` behaves as PYPOWER's `ENFORCE_Q_LIMS = 1`:
+
+- A generator whose reactive output leaves `[mvar_min, mvar_max]` is held at the limit. Its bus becomes PQ for that solve and the voltage deviates to suit. The flow is re-run until none violates.
+- If the slack generator is held, the first PV bus becomes the slack and angles are shifted back to the original slack.
+- If every PV and slack generator violates, the solve reports no solution (`bus-alert`).
+- A system with several slacks cannot hold one (an error, as in PYPOWER).
+- Writing `generator-N_bus-M.mvar_max` changes the limit live.
+
+The default is off, because SCEPTRE's PyPower simulator runs without it.
+
+### Islands
+
+With `islands: deenergize`, every island with an in-service generator stays energized with its own reference, frequency and drifting phase
+angle, and an open branch between two live islands reads a sync-check angle and slip; islands without a unit read 0 V. With `fail`, the
+solve raises `bus-alert` (the behaviour of SCEPTRE's PyPower simulator).
+
+## Hardware in the loop
+
+`hardware:` is a list of Modbus TCP devices the model exchanges values with. A LabJack T4 is an example of such a device; the [hardware in the loop](hil.md) page shows the wiring and the rest of the bridge.
+
+Device keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Device name. Each point becomes the model symbol `name.point`. |
+| `endpoint` | required | `host:port` |
+| `unit_id` | 1 | Modbus unit id |
+| `period_ms` | 20 | How often the device is polled |
+| `timeout_ms` | 200 | A request not answered in time marks the device down |
+| `watchdog` | false | Rewrite every output every 200 ms (never more than 250 ms apart), for a device with its own watchdog |
+| `points` | required | The points, keyed by name |
+
+Point keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `address` | required | Register or coil address |
+| `table` | `holding` | `holding`, `input`, `coil` or `discrete` |
+| `type` | `u16` (`bit` on a coil or discrete input) | `bit`, `u16`, `i16`, `u32`, `i32` or `f32` |
+| `order` | `big` | Which word of a 32-bit type comes first, `big` or `little`. `big` is the high word first, as a LabJack sends it. |
+| `dir` | `in` | `in`: device to model. `out`: model to device. |
+| `initial` | 0 | An `in` point's value before the first answered poll |
+| `safe` | 0 | An `out` point's value on a clean stop and on disarm |
+| `expr` | none | For an `out` point, the expression to write |
+
+`device.ok` (1 while the last poll was answered) and `device.age_ms` are model symbols too, so an expression or an output can use them.
+
+An I/O thread per device does the Modbus. A step only reads the latest inputs and hands over the latest outputs, so a silent or dead device never slows it. After `timeout_ms`, `ok` goes 0 and inputs hold; the thread reconnects after 1, 2, 4 ... 30 s and writes every output again. A NaN, infinite or out-of-range output value is not written: the last good one stays, and a warning names the point.
+
+Devices are driven only by `ferrofire run` (add `--no-hardware` to leave them all alone). `check`, `explain` and tests never drive them. Until a device is enabled, inputs read `initial` and `ok` reads 0.
+
+## Feeder models
+
+`power: {feeder: PATH}` runs an unbalanced distribution feeder exported by `tools/dss-export` (OpenDSS, used at authoring time only) in pybennu's OpenDSS tag names. It is exclusive with `case` and `inline`, and none of `islands`, `dc_fallback`, `enforce_q_lims`, `ramp` or `tags` applies.
+
+`models/ieee8500.yaml` is the IEEE 8500 feeder: dt 50 ms, slices every step, and the full set of 367,921 tags (pybennu's 367,792 numeric fields plus 129 switch `active_p*` tags) spread over 2 s. `ferrofire bundle` carries the feeder file like a case file. The 8500 data is fetched by `bench/ieee8500/fetch.sh` and never committed. To run the 8500 gate and its report, see [Development](development.md#the-ieee-8500-gate).
+
+## Health tags
+
+`ferrofire run` serves and publishes four health tags after the model's own. They are readable (`READ` only). A model that names a `ferrofire.*` tag is refused unless you pass `--no-health-tags`.
+
+| Tag | Meaning |
+|---|---|
+| `ferrofire.overruns` | Ticks that took longer than `dt` |
+| `ferrofire.lag_ms` | How far behind its due time the last tick ended |
+| `ferrofire.worst_tick_ms` | The slowest tick so far |
+| `ferrofire.converged` | Whether the last solve converged |
+
+`--no-health-tags` leaves the four out, so the tag set is the model's alone. It does not silence the operator log: for a late tick the engine still prints `Warn: tick took X ms (dt D ms); N late ticks, lag L ms`, at most once per 10 s, because that line is a log line and not a tag.

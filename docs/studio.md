@@ -1,4 +1,6 @@
-# ferrofire studio
+# Studio reference
+
+This page is the full reference. For a tour with screenshots, see the [Studio guide](studio-guide.md).
 
 `ferrofire studio` serves a directory of block-diagram models (version 2 YAML, one `<name>.yaml` each) to a canvas and
 to AI agents. It has three faces over one in-process workspace, so they cannot disagree:
@@ -8,7 +10,11 @@ to AI agents. It has three faces over one in-process workspace, so they cannot d
 - an MCP server (streamable HTTP at `/mcp`, or over stdio).
 
 The browser editor is built from `studio/web` (`make web`, Node on the host) and embedded in the binary by the next
-`cargo build`. A binary built without it serves a short notice at `GET /` instead.
+`cargo build`. A binary built without it serves a short notice at `GET /` instead. The release binaries have the editor built in.
+
+The editor has, in one place: a block canvas with live runs, a ladder-logic editor ([Ladder logic](ladder.md)), a hardware mode,
+ten starter [templates](templates.md), five guided [lessons](#lessons) with a tutor, and suggestions. Each is described under its own
+heading below. The API table in this page lists the core routes; the lessons, suggest and tutor routes are under their headings.
 
 A diagram can also be run live: the model steps in real time on the server and its values stream over the same event
 channel (see "Live run").
@@ -26,8 +32,12 @@ ferrofire studio --dir models/ --mcp-stdio  # MCP on stdin/stdout, no HTTP liste
 | `--dir DIR` | where the diagrams live (default `.`); bundles go to `DIR/bundles/` |
 | `--listen ADDR` | default `127.0.0.1:7654`; anything but a loopback address needs `--token` |
 | `--token T` | required as `Authorization: Bearer T` on every API, MCP and event request (`?token=T` also works on `/api/events`, for `EventSource`) |
-| `--base-x86-64 PATH`, `--base-aarch64 PATH` | the ferrofire executable to bundle into for that architecture; the running executable fills its own slot |
+| `--base-x86-64 PATH`, `--base-aarch64 PATH` | the ferrofire executable to bundle into for that architecture; the running executable fills its own slot. Bundling needs a Linux (ELF) base: on macOS the running executable is Mach-O, so pass `--base-aarch64` and `--base-x86-64` with the binaries from a Linux [release archive](install.md) |
 | `--mcp-stdio` | serve MCP on stdin/stdout instead of HTTP |
+
+!!! warning "Anyone who reaches the studio can edit models and start runs"
+    The default address is loopback, with no token. To serve other machines, pass `--listen` with a non-loopback address and `--token`:
+    the studio refuses to start without the token. See [Security](#security).
 
 Diagram names match `^[a-z0-9][a-z0-9_-]{0,63}$`. Nothing is read or written outside `DIR`. Every accepted change is
 written at once (temp file, then rename) and gets the next revision (1, 2, 3, ...); there is no save step.
@@ -56,13 +66,13 @@ DELETE need `Content-Type: application/json`.
 | `POST /api/import` | `{name, format, text}` (`py` or `m`) | `{rev, warnings}` |
 | `GET /api/bundles/{file}` | | the executable |
 | `POST /api/diagrams/{name}/run` | `{publish_ms?, hardware?}` | `{tags}`: starts a live run (see below; `hardware: true` drives the diagram's hardware blocks, see "Hardware mode"); 409 if it already runs or four are going, 422 `{error, issues}` if it does not load |
-| `POST /api/diagrams/{name}/run/writes` | `{writes: [{tag, value}]}` | `{refused: [{tag, reason}]}`; 404 if not running; a run's tag list also holds `<plc>.force.<var>` and `<plc>.forceval.<var>` for every `%I` variable of a plc block, declared only when compiled for a run (not by `tags`, `check`, `bundle` or `simulate`), see [ladder.md](ladder.md) |
+| `POST /api/diagrams/{name}/run/writes` | `{writes: [{tag, value}]}` | `{refused: [{tag, reason}]}`; 404 if not running; a run's tag list also holds `<plc>.force.<var>` and `<plc>.forceval.<var>` for every `%I` variable of a plc block, declared only when compiled for a run (not by `tags`, `check`, `bundle` or `simulate`), see [Ladder logic](ladder.md) |
 | `POST /api/diagrams/{name}/run/disarm` | | `{}`: writes every hardware output its `safe` value and stops writing, the run goes on; 404 if not running |
 | `POST /api/diagrams/{name}/hardware/check` | | `{devices: [{block, endpoint, ok, error?, outputs: [{port, safe}], watchdog, inputs: [{port, value}]}]}`: connects to each hardware block's device and polls it once; writes nothing |
 | `GET /api/diagrams/{name}/run` | | the latest run event; 404 if not running |
 | `DELETE /api/diagrams/{name}/run` | | `{}`; 404 if not running |
 | `GET /api/runs` | | `[name]` of the diagrams that are running |
-| `GET /api/diagrams/{name}/programs/{program}/tc6` | | the program as PLCopen TC6 XML (`application/xml`); 404 no such program. Details: [ladder.md](ladder.md) |
+| `GET /api/diagrams/{name}/programs/{program}/tc6` | | the program as PLCopen TC6 XML (`application/xml`); 404 no such program. Details: [Ladder logic](ladder.md) |
 | `GET /api/events` | | server-sent events |
 | `GET /`, `GET /assets/{file}` | | the editor (or a short notice when none is embedded); no token needed, Host and Origin still checked. Any other GET outside `/api` and `/mcp` also serves the editor page |
 
@@ -145,7 +155,7 @@ rounded to a whole number of steps). The data is a `RunEvent`: `name`, `rev` (th
 (simulated seconds), `step_ms` (the longest step since the last event), `overruns` (steps so far that finished after
 their deadline plus `dt`), `values` (every listed tag, binary as 0 or 1), `ports` (every block output port keyed
 `block.port`; an `input` block's port holds its tag's value), `hardware` (`off`, `armed` or `disarmed`, see "Hardware mode"), `ladder` (what each `plc` block shows live, see
-`docs/ladder.md` "Editor and live view"; the key is absent when no block is a `plc`), and `stopped`. The final event of a run has `stopped` set
+[Ladder logic](ladder.md#editor-and-live-view); the key is absent when no block is a `plc`), and `stopped`. The final event of a run has `stopped` set
 to `stopped`, `deleted` or `error: ...` (a panic, or a value that is not finite). `resync` is sent to a reader that
 fell behind, as for diagram events.
 
@@ -189,10 +199,7 @@ It has one screen, in two states:
   program the run started with (`state.runPrograms`, a snapshot of the diagram's programs taken when the run begins
   and dropped when it ends), so an edit made after Run does not change it; the toolbar slot says "Stop the run to edit".
   A page that reattaches to a run snapshots the programs it loaded, which are the run's only if the diagram has not
-  changed since the run started (the live panel's "Diagram changed since start" banner covers that case). The drawing is `studio/web/src/ladder.ts` (`layout`, and the element path scheme `r2.1.0.3` the server
-  shares for `ladder` keys) and `LadderSvg.tsx`. `make web-e2e` runs `e2e/ladder.spec.ts`, which opens the tank example's
-  seal-in and timer rungs and writes 2x PNGs (`test-results/ladder-full.png`, `ladder-seal-in.png`, `ladder-timer.png`, and
-  `ladder-live.png` mid-run with the start pressed; not committed) for a person to judge against a textbook ladder.
+  changed since the run started (the live panel's "Diagram changed since start" banner covers that case).
 - **Live run.** Run live starts a run (see "Live run"). The inspector becomes a list of switches and number inputs, one
   per writable tag, plus an event log of writes and refusals. Blocks show their output values, and rolling plots fill
   the drawer. Reloading the page, or opening it from another browser, finds the run still going, with Stop.
@@ -200,17 +207,7 @@ It has one screen, in two states:
 The ◐ button switches between light and dark. The page follows `prefers-color-scheme` until you press it; after that the
 choice is kept in `localStorage` (`ff-theme`).
 
-The editor holds no block semantics: types, groups, ports, parameters, tags and issues all come from the API.
-`make web-e2e` drives it in Chrome against a studio in a container, one spec per UI path in `studio/web/e2e/`: building a
-diagram, an agent edit arriving, issues, import, simulate with timed writes, bundle, palette search, inspector edits, the
-Arrange layouts, the theme attribute, axe and keyboard checks on every main view, dark mode, tripping a breaker live on
-`ieee9`, live writes, reattaching after a reload, a refused write, arming Hardware mode against a fake LabJack T4 started
-inside the container, Disarm, and a reload disarming.
-`make web-e2e` is outside `make check` (it needs Node and Chrome on the host). `make gallery` starts the same studio and
-writes 2x screenshots (3200x2000) of the six main views, in dark and light, with element crops of the canvas, inspector,
-run panel and plots, to `target/gallery/` (`<n>-<view>-<theme>.png`, crops `<n>b-...`); it works on the container's
-scratch copies, so `models/` is untouched. `make gallery` and `make web-e2e` share the
-container `ff-e2e` and port 17654, so they cannot run together.
+The editor holds no block semantics: types, groups, ports, parameters, tags and issues all come from the API. How the editor is tested, and how to take its screenshots, is under [Editor tests and screenshots](#editor-tests-and-screenshots).
 
 ### Editing the ladder
 
@@ -245,15 +242,7 @@ on a non-input says why it cannot be forced. The toolbar also has Import (a TC6 
 refusal the dialog shows `<file> is outside the supported ladder subset: <importer message>` and nothing changes; a file
 with one LD pou replaces the program the dialog shows, which the block runs, and Undo restores it; a file with several
 opens the first and the status line says which program the block runs and how to switch) and Export (downloads `<program>.xml`). Import is off while a run
-is live, Export is not. `e2e/ladder.spec.ts` "force an input mid-run" and "export a program and import it back" cover
-them (2x PNG `test-results/ladder-forced.png`).
-
-`make web-e2e` also runs `e2e/ladder.spec.ts` "build the seal-in rung and a timer rung by clicking, from an empty
-program" (asserts the stored program; 2x PNGs `test-results/ladder-built.png`, `ladder-built-seal-in.png`,
-`ladder-built-timer.png`) and `e2e/ladder-random.spec.ts`, a seeded random walk of 300 gestures (about 15 s) that checks
-after each one that `validate` has no complaint about the program and that a good share of the gestures changed it. A
-program is not checked when it is stored (only by `validate`), so that check is where a bad edit would show. It is not in
-`npm run check`; its constants `STEPS` and `SEED` are at the top of the file.
+is live, Export is not.
 
 ## Power ports and islands
 
@@ -293,8 +282,7 @@ The island rules (tested against a brute-force reimplementation and PYPOWER per 
    the gap is left, after 11 it is below 1e-6 pu for a gap of 0.0166 pu (1 Hz).
 
 The `system_frequency` block's own outputs and AGC report island 1; each governor follows the island of the unit it drives. Not modelled: swing between machines
-inside one island, and the shock of closing out of phase (`close_angle` only records it). Design:
-`docs/superpowers/specs/2026-11-27-islands-design.md`.
+inside one island, and the shock of closing out of phase (`close_angle` only records it).
 
 Writes to a generator's `mw`: the slack unit's `mw` (the first unit on a slack bus, `generator-1_bus-N.mw`) is
 read-only in every model, and a write is refused with "slack generator, its output is the power-flow balance". The
@@ -409,7 +397,7 @@ in the directory by hand is picked up the same way. A model with more than 50,00
 367,921) is refused at run start, 422, with a message naming `ferrofire run` and `ferrofire top`: its event stream
 would stall the browser. `GET .../tags` and `.../simulate` are not limited: the 8500 feeder's tag list is a 43 MB reply. `notice` in the create reply names data that must be fetched first, when a template has such.
 
-The set (licences and sources are in the README table and each `templates/<name>/template.yaml`):
+The set (sources and licences are in [templates](templates.md) and each `templates/<name>/template.yaml`):
 
 | Category | Diagram | Run-only model |
 |---|---|---|
@@ -469,6 +457,35 @@ The self-check (`tests/lessons.rs`): every step's checks pass on its reference; 
 least one check; every source is cited or `unverified`, and an `observe` step's checks each name one; a `published`
 benchmark is within its `tol` of the reference; `improved` beats the reference by more than `margin`.
 
+## Lessons
+
+Five guided lessons in studio (`lessons/<name>/lesson.yaml`, embedded in the binary). Each step has checks the server
+evaluates, three hints and a short "what you learned"; every cited number names its source, and numbers not found in
+one are marked unverified.
+
+| Lesson | What it teaches |
+|---|---|
+| `tank-to-quadruple` | One tank to the quadruple-tank process |
+| `lock-fill-and-empty` | Fill and empty a navigation lock |
+| `ieee9-gen3-trip` | Trip a generator on the IEEE 9-bus system |
+| `banshee-feeder-1` | Read a microgrid feeder (run-only) |
+| `pump-station-trip` | Run a pump station and trip its feeder (run-only) |
+
+Check one with `ferrofire lesson check <name>`. To add a lesson, follow the [authoring guide](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/lessons/authoring.md).
+
+### The lessons panel
+
+The header's Lessons button opens a side panel (it replaces the Inspector while open). Pick a lesson, Start (or
+Continue when `lesson-<name>` exists), then per step: Check (green and red rows with the server's `detail`; the blocks
+a check names are outlined green or red on the canvas, an issue outline wins), Hint (levels 1, 2, 3 in turn), Show me
+(confirmed; applies the step's reference ops through `/ops`), Undo, Reset to step start, and Next step once every
+check is green. After the last step Score shows yours, the reference, the published number with its citation and an
+`[unverified]` mark, and "you beat the reference" only when the server says so. Progress (step, hints used, the diagram
+as each step began) is in `localStorage` under `ferrofire.lesson.<name>`. Undo keeps the lesson diagram as it was
+before each accepted edit (50 deep, in memory) and puts it back with `PUT` at the rev the editor knows; a 409 is a
+"Can't undo" toast and nothing is overwritten. Reset restores the snapshot taken when the step began, or, with none,
+asks and uses the server's computed start. Run-only lessons show a note, not a canvas.
+
 ## Lessons API
 
 A lesson is read-only data; the learner's work is an ordinary workspace diagram named `lesson-<name>`, edited with
@@ -485,19 +502,6 @@ the server. Steps count from 0. A step or lesson that does not exist, and a hint
 | `POST /api/lessons/{name}/steps/{n}/show` | `{}` | `{ops}`: the step's reference edit operations, the only route that returns the reference; apply them with `/ops` |
 | `POST /api/lessons/{name}/steps/{n}/reset` | `{}` | `{diagram}`: the computed start of the step (the lesson's start plus every earlier step's reference); the learner's diagram is not touched, `PUT` it to apply |
 | `POST /api/lessons/{name}/score` | `{}` | `{yours, reference, published, beat_reference, unverified}` for `lesson-<name>`; 422 when the diagram does not run or the lesson has no score |
-
-### Lessons panel
-
-The header's Lessons button opens a side panel (it replaces the Inspector while open). Pick a lesson, Start (or
-Continue when `lesson-<name>` exists), then per step: Check (green and red rows with the server's `detail`; the blocks
-a check names are outlined green or red on the canvas, an issue outline wins), Hint (levels 1, 2, 3 in turn), Show me
-(confirmed; applies the step's reference ops through `/ops`), Undo, Reset to step start, and Next step once every
-check is green. After the last step Score shows yours, the reference, the published number with its citation and an
-`[unverified]` mark, and "you beat the reference" only when the server says so. Progress (step, hints used, the diagram
-as each step began) is in `localStorage` under `ferrofire.lesson.<name>`. Undo keeps the lesson diagram as it was
-before each accepted edit (50 deep, in memory) and puts it back with `PUT` at the rev the editor knows; a 409 is a
-"Can't undo" toast and nothing is overwritten. Reset restores the snapshot taken when the step began, or, with none,
-asks and uses the server's computed start. Run-only lessons show a note, not a canvas.
 
 A `lesson-<name>` diagram is only ever checked and scored by its own lesson: the route reads that diagram and no
 other. The MCP tools `lessons_list`, `lesson_get`, `lesson_start`, `lesson_hint`, `lesson_check`, `lesson_show`,
@@ -529,7 +533,7 @@ off until a key is set.
   sent only to `api.anthropic.com`, in the `x-api-key` header. `POST /api/tutor/key` is refused unless `--listen` is a
   loopback address and the connecting socket is loopback (the Host header is not trusted).
 - **What is sent** when you ask: your question, the open diagram's tool results (the tutor reads it with `get_diagram`,
-  `validate`, `tags`, `explain` and `simulate`), the system prompt (`docs/lessons/tutor-prompt.md`) and, for a lesson
+  `validate`, `tags`, `explain` and `simulate`), the system prompt (`docs/lessons/tutor-prompt.md` in the repository) and, for a lesson
   diagram, the lesson's text up to your current step. Never the reference solution or the hints. The panel says so before
   the first call and does nothing until you confirm.
 - **Build for me** is off by default. When on, the tutor also gets an `edit` tool that applies studio ops with the
@@ -647,7 +651,7 @@ raises an error at run time. The corners, each pinned by `tests/verify_engine.rs
 
 | Block | Group | Params | Ports |
 |---|---|---|---|
-| `plc` | `control` | `program` (text, required: a key of the diagram's `programs`), `scan` (whole number of `dt` steps, at least 1, default 1) | one per `%I` variable (input) and `%Q` variable (output), named by the variable. Scan model: [ladder.md](ladder.md) |
+| `plc` | `control` | `program` (text, required: a key of the diagram's `programs`), `scan` (whole number of `dt` steps, at least 1, default 1) | one per `%I` variable (input) and `%Q` variable (output), named by the variable. Scan model: [Ladder logic](ladder.md) |
 
 A ladder program is data on the diagram, a top-level `programs:` map that is left out of the file when empty (so every
 existing model keeps its bytes). Several plc blocks may share one program. Shape:
@@ -667,7 +671,7 @@ programs:
 
 Addresses: `%IX`/`%QX` 0.0 to 127.7, `%IW`/`%QW` 0 to 1023; `%MD`, `%ML` and anything else are refused. Elements are
 `contact`, `coil` (`mode` normal, set or reset), `timer`, `counter`, `compare`, `move`, `math` and `parallel`. Errors
-read `block.program.rung N: ...`. Every element runs; see [ladder.md](ladder.md).
+read `block.program.rung N: ...`. Every element runs; see [Ladder logic](ladder.md).
 
 ## MCP
 
@@ -719,3 +723,13 @@ The HTTP endpoint is stateless (one JSON reply per POST, no session id).
 - The token is compared in constant time (only its length can leak) and `?token=` on `/api/events` is
   percent-decoded. Keep the listener on a trusted network or behind TLS you terminate yourself.
 - The `Content-Type` media type is matched case-insensitively (`Application/JSON; charset=utf-8` is fine).
+
+## Editor tests and screenshots
+
+For people working on the editor. `make web-check` runs the type check, the unit tests and the licence check. `make web-e2e` drives the
+editor in Chrome against a studio in a container, one spec per UI path in `studio/web/e2e/` (building a diagram, an edit arriving from an
+agent, issues, import, simulate, bundle, palette search, inspector edits, the Arrange layouts, the theme, keyboard and accessibility checks,
+live runs and writes, the ladder dialog, hardware mode with a fake LabJack T4). It needs Node and Chrome on the host, so it is outside
+`make check`. `make gallery` starts the same studio and writes 2x screenshots (3200x2000) of the six main views, in dark and light, to
+`target/gallery/`. It works on scratch copies, so `models/` is untouched. Both use the container `ff-e2e` and port 17654, so they cannot run
+together.

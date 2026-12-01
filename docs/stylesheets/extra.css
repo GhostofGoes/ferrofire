@@ -1,0 +1,12 @@
+/* Wide tables scroll sideways instead of being clipped on a phone. */
+.md-typeset table:not([class]) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Screenshots never overflow the column. */
+.md-typeset img {
+  height: auto;
+  max-width: 100%;
+}

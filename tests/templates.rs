@@ -948,22 +948,29 @@ fn ten_templates_ship() {
 }
 
 #[test]
-fn readme_lists_every_template_with_its_licence() {
-    let readme = std::fs::read_to_string("README.md").unwrap();
+fn templates_md_lists_every_template_with_its_licence() {
+    let readme = std::fs::read_to_string("docs/templates.md").unwrap();
     for t in all() {
         let m = &t.manifest;
         assert!(
             readme.contains(&format!("`{}`", m.name)),
-            "README misses {}",
+            "docs/templates.md misses {}",
             m.name
         );
-        let row = readme
-            .lines()
-            .find(|l| l.starts_with(&format!("| `{}` |", m.name)))
-            .unwrap_or_else(|| panic!("README has no table row for {}", m.name));
         assert!(
-            row.contains(&format!("| {} |", m.source.licence)),
-            "README row of {} lacks its licence",
+            readme
+                .lines()
+                .any(|l| l.starts_with(&format!("| `{}` |", m.name))),
+            "docs/templates.md has no table row for {}",
+            m.name
+        );
+        let entry = readme
+            .lines()
+            .find(|l| l.starts_with(&format!("- `{}`: ", m.name)))
+            .unwrap_or_else(|| panic!("docs/templates.md has no sources entry for {}", m.name));
+        assert!(
+            entry.contains(&format!("Licence: {}.", m.source.licence)),
+            "docs/templates.md sources entry of {} lacks its licence",
             m.name
         );
     }

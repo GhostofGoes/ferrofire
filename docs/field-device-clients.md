@@ -3,9 +3,9 @@
 Features `proto-modbus`, `proto-dnp3` and `proto-iec104` (all default). A field device with one of these elements polls or commands other devices.
 One setting per element, `<mode>`, picks what it is:
 
-- **`bennu`** (the default): a drop-in for the stock bennu fd-client. A config that sceptre generates (`fd_client.mako`) loads unchanged
+- **`bennu`** (the default; this is the config value, the mode that matches the stock SCEPTRE client): a drop-in for the stock bennu fd-client. A config that sceptre generates (`fd_client.mako`) loads unchanged
   and the device behaves as stock on the wire and on the command interface, quirks included
-  ([what stock does, and where we differ](../conformance/README.md#field-device-clients)).
+  ([what stock does, and where we differ](https://github.com/adamsrnmsu/ferrofire/blob/main/conformance/README.md#field-device-clients)).
 - **`fep`**: a front-end processor or gateway. The client polls the remote devices into ferrofire tags, so `<logic>` and the device's own
   servers use and re-serve them, and a local change to an output tag is written down to the remote device.
 
@@ -21,7 +21,7 @@ the library, so there is no delay after open. A port that cannot be opened is re
 client and our TCP server, and `tests/serial_servers.rs` between our TCP client and our server on the pty. Against stock, `conformance/stock/ptyrelay.py` runs
 both clients and both servers on a pty in the stock image (`SERIAL=`, conformance/README.md "Serial endpoints"): ours equals stock there too.
 
-**UDP endpoints (DNP3 master, ww-8l7).** A `<dnp3-connection>` endpoint `udp://ip:port` is a UDP socket on an ephemeral port, connected to the outstation
+**UDP endpoints (DNP3 master).** A `<dnp3-connection>` endpoint `udp://ip:port` is a UDP socket on an ephemeral port, connected to the outstation
 (`net::connect`, `Conn::Udp`): one write is one datagram (a request's link frames go out together), one read one whole datagram (the master reads into a 64 KiB
 buffer, so nothing is cut). Connecting always succeeds. A datagram to a port where nothing listens comes back as ICMP port unreachable, which Linux reports on the
 next send, so the master's next request or keep-alive fails and the connection is made anew with the usual backoff. `tests/dnp3_udp.rs` runs our master
@@ -98,7 +98,7 @@ left out with a WARN (an error under `--strict`). In `fep` mode `<min-value>` eq
   (`true`/`false`) or an AnalogOutputFloat32 (a number).
 - **IEC 104.** At connect STARTDT and one GI, back to back; the connection is made once and never again. `WRITE` updates the cache at
   once and sends a `C_DC_NA_1` (`true`/`false`) or a `C_SE_NC_1` (a number), direct execute, ACKed whatever the server answers
-  ([conformance/README.md](../conformance/README.md#iec-60870-5-104)).
+  ([the conformance README](https://github.com/adamsrnmsu/ferrofire/blob/main/conformance/README.md#iec-60870-5-104)).
 - **Tags** hold what stock's client holds (the last value read or written; for DNP3 the cache), from the end of the next scan cycle.
 
 ## `fep` mode
@@ -110,7 +110,7 @@ left out with a WARN (an error under `--strict`). In `fep` mode `<min-value>` eq
   g40v3). An input value goes into the input's tag and an output status into the output's, and **only the status read feeds the
   outputs**: a class scan of stock v2026.11.03 carries them too (as g10v2 and an integer g40v1), and a second poll in one scan would use
   up the grace after a write. An outstation that never answers the status read is not asked again on that connection (a warning, once).
-  An outstation that reports its outputs as inputs (ferrofire's own before ww-270, stock's 2026-11-07 image) is understood too: an input
+  An outstation that reports its outputs as inputs (ferrofire's own in older releases, stock's 2026-11-07 image) is understood too: an input
   value at an index that only an output has goes to that output. (In `bennu` mode the cache is stock's: one address space per kind,
   where an input and an output cannot share an address.)
 - **IEC 104** sends a GI (station, QOI 20) every `<scan-rate>`, one at a time, after a write-down at connect. The GI's data and every
@@ -190,7 +190,7 @@ every half second and is served as analog input 0. When the level passes 900 the
 
 A T4 on Ethernet is a Modbus TCP server whose analog pins are float32 over two registers (AIN0 at 0, DAC0 at 1000, FIO4 as a 0/1 register at
 2004), so a 20 ms scan and `<type>f32</type>` bridge it with no Python in between. `examples/hil/soap-labjack-t4.xml` is the SOAP rig's Siren
-configuration as one field device, and [hil.md](hil.md) says how to swap it in and what delay it measured.
+configuration as one field device, and [Hardware in the loop](hil.md) says how to swap it in and what delay it measured.
 
 ## Tests
 
@@ -198,4 +198,4 @@ configuration as one field device, and [hil.md](hil.md) says how to swap it in a
 rules a transcript cannot show), `tests/iec104_fep.rs` (the 104 FEP against our server; by hand against the stock server image),
 `tests/fd_fep.rs` (whole devices: gateway, write-down without echo, a peer that is down or silent, a write while it is down, NaN and
 range ends, exception 2), `tests/cmdif_net.rs`, unit tests beside the code, fuzz targets `fd_cmdif`, `fd_modbus_client` and `fd_dnp3_master`, and
-against stock bennu: `make conformance PROTO=modbus-client`, `PROTO=dnp3-client` and `PROTO=iec104-client` ([conformance/README.md](../conformance/README.md#field-device-clients)).
+against stock bennu: `make conformance PROTO=modbus-client`, `PROTO=dnp3-client` and `PROTO=iec104-client` ([the conformance README](https://github.com/adamsrnmsu/ferrofire/blob/main/conformance/README.md#field-device-clients)).

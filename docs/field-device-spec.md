@@ -1,6 +1,6 @@
 # Rust field device (drop-in for `bennu-field-deviced`) — design spec
 
-Bead ww-otj.1 (migration roadmap step 2, epic ww-otj). Status: SPEC, nothing built. Answers the roadmap line in
+Bead ww-otj.1 (migration roadmap step 2, epic ww-otj). Status: design spec, written before the build. Most of it is built now; the protocol pages and the status table in protocols.md say which. Answers the roadmap line in
 `provider-spec.md` §10: "Rust drop-in: same config XML, same ZeroMQ subscription to the provider, Modbus/DNP3/IEC 104
 servers on tokio", for a field device that is memory-safe, has no vendored x86 libraries and builds on arm64 without pain.
 

@@ -15,7 +15,7 @@ Findings page: [findings.md](../findings.md#10-how-fast-can-it-publish).
 - **Recommended safe rate: the fastest swept rate at which the provider uses at most 60 % of its core** (headroom for a write burst, a slow tick and the REP thread) and the target is met. It is the last column of the table above: 15 tags 1 000 Hz, 800 tags 500 to 1 000 Hz,
   8 112 tags 100 to 200 Hz (100 Hz with ten devices), the 1 250-breaker control grid 200 Hz. The shipped default is 10 Hz, so there is a factor of 10 to 100 of room at every size.
   These are for a model in which **every value changes every tick** (the worst case for the wire); a model whose values mostly sit still costs the same to publish but less to tick.
-- **Latency floor.** Stream to register at the device is 0.06 to 0.26 ms p50 (0.09 to 0.39 ms p99). A breaker flip on the control grid is another matter: **50 ms as shipped, because the device's 50 ms scan cycle sits in the write path** (p50 49 to 54 ms at any engine dt, one device; the engine tick is not what sets it; follow-up ww-xco). With the device's `cycle-time` set to the engine dt it falls to **12.9 ms p50 (14.6 p95) at 1 ms**, and there the floor is the provider re-solving the grid: **about 9 ms** between applying the write and finishing the step.
+- **Latency floor.** Stream to register at the device is 0.06 to 0.26 ms p50 (0.09 to 0.39 ms p99). A breaker flip on the control grid is another matter: **50 ms as shipped, because the device's 50 ms scan cycle sits in the write path** (p50 49 to 54 ms at any engine dt, one device; the engine tick is not what sets it). With the device's `cycle-time` set to the engine dt it falls to **12.9 ms p50 (14.6 p95) at 1 ms**, and there the floor is the provider re-solving the grid: **about 9 ms** between applying the write and finishing the step.
   Publish faster than the engine ticks is not possible (the period is rounded up to a whole number of ticks), so "tick 1 ms, publish 1 ms" is the fastest setting.
 
 ## Method
@@ -52,7 +52,7 @@ Linear in the rate until 100 %. Per cycle: 8 112 tags about 2.6 ms with one devi
 With ten devices the cost grows because every cycle is ten groups, each its own small datagrams. RSS: 4 MB (15 tags) to 19 MB (grid), flat in the rate.
 
 **Where the single thread goes** (decoupled cells below): 8 112 tags ticking at 1 ms and publishing every 10 ms already uses 100 % of the core and still runs 1 001 ticks a second: **evaluating 8 112 expressions that all change costs about 1 ms a tick**,
-and a publish about 1.5 ms on top. The grid at tick 1 ms, publish 10 ms uses 70 %: **its idle tick costs about 0.6 ms** (nothing is being flipped; this is the per-tick power-model work, a candidate for a cheaper idle path, ww-aj8).
+and a publish about 1.5 ms on top. The grid at tick 1 ms, publish 10 ms uses 70 %: **its idle tick costs about 0.6 ms** (nothing is being flipped; this is the per-tick power-model work, a candidate for a cheaper idle path).
 
 {{table:13h-maxrate-decoupled}}
 
@@ -70,7 +70,7 @@ With ten devices each uses 3 to 4 % of a core at the provider's ceiling. RSS: 4 
 {{table:13d-maxrate-loss}}
 
 No loss at any rate: `RcvbufErrors` 0, socket drops 0, provider `SndbufErrors` 0, in all 156 runs. The loss column is sent minus delivered over a 10 s window whose edges differ by a few datagrams (up to 0.5 % at 20 Hz, a handful of datagrams; sometimes negative).
-The receive-path fix of ww-c2i holds: the largest burst here is 163 back-to-back datagrams per cycle at up to 400 cycles a second. **Not tested:** a lower `rmem_max` than the VM's 4 MiB, and injected network loss (see [datagram-v1-bench.md](datagram-v1-bench.md)).
+The receive-path fix holds: the largest burst here is 163 back-to-back datagrams per cycle at up to 400 cycles a second. **Not tested:** a lower `rmem_max` than the VM's 4 MiB, and injected network loss (see [datagram-v1-bench.md](datagram-v1-bench.md)).
 
 ![Stream to register at the field device](../img/charts/13e-maxrate-s2r.svg)
 

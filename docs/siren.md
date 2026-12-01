@@ -1,4 +1,4 @@
-# bennu's Siren against ferrofire (ferrofire-1ik)
+# Hardware-in-the-loop bridge compatibility: bennu's Siren against ferrofire
 
 Siren (`pybennu-siren`, the hardware-in-the-loop bridge in pybennu) talks to a power provider through two things only: a
 `pybennu.distributed.Subscriber` on the publish group (`udp://<iface>;239.0.0.1:40000`) and a `Client` on the REP port

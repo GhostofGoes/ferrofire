@@ -4,12 +4,12 @@ What ferrofire has been measured to do. Every section names the two things compa
 numbers behind it, and one line on what they mean.
 
 - **Docker bench**: provider, monitor and client are containers on one Linux bridge inside the Docker Desktop VM of an Apple Silicon Mac. The only loss is
-  what `tc netem` injects. Method, caveats and every table: [datagram-v1-bench.md](bench/datagram-v1-bench.md) (sections A-F) and
-  [transport-comparison.md](bench/transport-comparison.md) (historical).
+  what `tc netem` injects. Method, caveats and every table: [Datagram v1 benchmark](bench/datagram-v1-bench.md) (sections A-F) and
+  [Transport comparison](bench/transport-comparison.md) (historical).
 - **Live range**: the `waterway-arm64` phēnix range (aarch64 KVM guests on the same Mac): `ferrofire` as the provider, two stock `bennu-field-device` RTUs, one
-  OVS bridge. Section G of [datagram-v1-bench.md](bench/datagram-v1-bench.md#g-live-range-waterway-arm64-across-ovs-ww-otj19-ww-2s0).
-- Charts are SVG, drawn by [bench/charts.py](../bench/charts.py) (`make charts`) from the raw files under [docs/bench/results/](bench/results/); the numbers
-  under each chart are the plotted values, also saved as a CSV next to each SVG in [docs/img/charts/](img/charts/). Three repetitions per bench point unless
+  OVS bridge. Section G of [Datagram v1 benchmark](bench/datagram-v1-bench.md#g-live-range-waterway-arm64-across-ovs).
+- Charts are SVG, drawn by [bench/charts.py](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/charts.py) (`make charts`) from the raw files under [docs/bench/results/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results); the numbers
+  under each chart are the plotted values, also saved as a CSV next to each SVG in [docs/img/charts/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/img/charts). Three repetitions per bench point unless
   stated; values are means over the repetitions.
 - Colour follows the thing measured: grey is "before" or stock; blue is the fixed or new code and the multicast stream; orange is the pull-bridge; green is
   per-RTU multicast groups; purple is ZeroMQ and red is NNG (historical).
@@ -18,7 +18,7 @@ numbers behind it, and one line on what they mean.
 
 Age of the values at the receiver for an 800-tag model, before the change (a publisher thread sampling the model on its own timer) and after it (the
 provider publishes the snapshot it has just taken). Docker bench, 10 Hz and 100 Hz publish, 30 s x 3 reps. Unit: milliseconds, p50 and p99 of age above the
-smallest age in the run. Raw: [raw/](bench/results/raw/) (before), [raw-datagram-v1/A_age_*](bench/results/raw-datagram-v1/) (after).
+smallest age in the run. Raw: [raw/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw) (before), [raw-datagram-v1/A_age_*](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1) (after).
 
 ![Value age at 800 tags, before vs after](img/charts/01-age.svg)
 
@@ -36,7 +36,7 @@ builds and clients on the same machine, not a controlled A/B of one commit ([cav
 
 Share of published cycles that arrive complete, with `tc netem delay 2ms 1ms` and 0, 0.1, 1 and 5 % loss on the provider's egress. Datagram v1 multicast (order-tolerant
 receiver) against a `ferrofire pull-bridge` (ZeroMQ REQ/REP over TCP), run in the same cell at the same time. Docker bench, 30 s x 3 reps per point; 100 tags at
-10 and 100 Hz, 800 tags at 10 Hz. Unit: percent of cycles the provider published. Raw: [raw-datagram-v1-d4a/](bench/results/raw-datagram-v1-d4a/). (The pull
+10 and 100 Hz, 800 tags at 10 Hz. Unit: percent of cycles the provider published. Raw: [raw-datagram-v1-d4a/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1-d4a). (The pull
 numbers in section B and C of the bench report come from the earlier, first run of the same cells and differ by up to 0.5 points.)
 
 ![Complete cycles vs injected loss, multicast vs pull-bridge](img/charts/02-complete-vs-loss.svg)
@@ -62,12 +62,12 @@ TCP retransmits inside the pull, so it wins at 800 tags (84.2 % at 5 %) and lose
 ### 2b. The reordering fix
 
 Complete cycles at zero injected loss with the same jitter (`delay 2ms 1ms` reorders datagrams that leave back to back): the receiver as first shipped against the
-order-tolerant receiver of ww-d4a. Docker bench, 30 s x 3 reps. Unit: percent of cycles published. Raw: [raw-datagram-v1/](bench/results/raw-datagram-v1/) (before),
-[raw-datagram-v1-d4a/](bench/results/raw-datagram-v1-d4a/) (after).
+order-tolerant receiver of the reordering fix. Docker bench, 30 s x 3 reps. Unit: percent of cycles published. Raw: [raw-datagram-v1/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1) (before),
+[raw-datagram-v1-d4a/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1-d4a) (after).
 
-![Complete cycles at zero loss, receiver before vs after ww-d4a](img/charts/02b-reorder-fix.svg)
+![Complete cycles at zero loss, receiver before vs after the reordering fix](img/charts/02b-reorder-fix.svg)
 
-| cell (0 % loss, delay 2ms 1ms) | complete % before ww-d4a | complete % after ww-d4a |
+| cell (0 % loss, delay 2ms 1ms) | complete % before the reordering fix | complete % after the reordering fix |
 |---|---|---|
 | 100 tags, 10 Hz | 17.3 | 100.0 |
 | 100 tags, 100 Hz | 17.0 | 100.0 |
@@ -79,7 +79,7 @@ The first receiver dropped a late chunk as `stale` although it carried different
 
 How long a reader of a single tag waits between updates: p99 of the gap between arrivals of 8 probe tags spread over the cycle's datagrams, in the same runs as section 2
 (Docker bench, `delay 2ms 1ms` plus loss, 30 s x 3 reps). Unit: publish periods (1 period = 100 ms at 10 Hz, 10 ms at 100 Hz); milliseconds in the table. Raw:
-[raw-datagram-v1-d4a/](bench/results/raw-datagram-v1-d4a/), field `probe_gap`.
+[raw-datagram-v1-d4a/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1-d4a), field `probe_gap`.
 
 ![Per-tag staleness p99 vs injected loss](img/charts/03-tag-staleness.svg)
 
@@ -103,7 +103,7 @@ A single tag stays within about 2 periods at 5 % loss with multicast (each later
 ## 4. Fan-out: one stream vs per-RTU groups vs pull-bridges
 
 32 RTUs x 100 tags each, 800-tag model: one multicast stream of all 800 tags (every RTU would receive all of it), 32 multicast groups of 100 tags, and 32 pull-bridges of
-100 tags. Docker bench, 30 s x 3 reps at 10 Hz and 100 Hz. Two charts, one unit each. Raw: [raw-datagram-v1/D_*](bench/results/raw-datagram-v1/).
+100 tags. Docker bench, 30 s x 3 reps at 10 Hz and 100 Hz. Two charts, one unit each. Raw: [raw-datagram-v1/D_*](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw-datagram-v1).
 
 Provider wire traffic, MB/s (request + publish frames on the provider's `eth0`, both directions):
 
@@ -128,7 +128,7 @@ its own 32 kB/s or 323 kB/s slice. Per-RTU groups cost the provider 4x the bytes
 ## 5. Historical: ZeroMQ vs NNG
 
 NNG was evaluated and dropped on 2026-11-09 (no multicast, so N RTUs are N copies; bimodal request latency; an 800-tag publish loss). ZeroMQ against NNG as ferrofire's transport,
-Docker bench, tag counts 10, 50, 100 and 800, 10 and 100 Hz, 3 reps each (48 runs). Raw: [raw/](bench/results/raw/); report: [transport-comparison.md](bench/transport-comparison.md).
+Docker bench, tag counts 10, 50, 100 and 800, 10 and 100 Hz, 3 reps each (48 runs). Raw: [raw/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/raw); report: [Transport comparison](bench/transport-comparison.md).
 
 **5a. Publish cycles lost at 800 tags**, percent of cycles not delivered complete (bars: mean of the 3 reps; dots: each rep):
 
@@ -166,7 +166,7 @@ NNG sends 1.5-2x the packets (each TCP message is acknowledged); the payload byt
 ## 6. Live range, one hour: datagrams sent vs received
 
 Datagram v1 whole-model stream, 10 Hz, 3 600 s, from the provider to two stock bennu RTUs across one OVS bridge (snooping off, the default). Datagrams counted from `tcpdump` at each
-NIC by `_ff.seq` ([bench/live/seqgap.py](../bench/live/seqgap.py)). Raw: [live/*/cap-dg1h-*.txt](bench/results/live/).
+NIC by `_ff.seq` ([bench/live/seqgap.py](https://github.com/adamsrnmsu/ferrofire/blob/main/bench/live/seqgap.py)). Raw: [live/*/cap-dg1h-*.txt](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/live).
 
 ![Datagrams sent and received in one hour](img/charts/06a-live-datagrams.svg)
 
@@ -187,7 +187,7 @@ During the hour the RTUs' Modbus registers matched the provider's values in 100 
 
 Bytes per second the OVS bridge sent to each NIC, with snooping off (the default: every multicast datagram is flooded to every port) and on (only to ports that joined the group). Two stream layouts: one whole-model
 stream, and per-RTU groups. Bystanders are the five machines that do not listen: opc, historian, hmi, scada-server, engineer-workstation. Unit: bytes/s on the segment NIC of each VM, from the OVS per-port
-counters before and after each run over its nominal length (off: 1 h and 10 min; on: 5 min and 10 min). Raw: [live/ovs-*.txt](bench/results/live/).
+counters before and after each run over its nominal length (off: 1 h and 10 min; on: 5 min and 10 min). Raw: [live/ovs-*.txt](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/live).
 
 ![OVS snooping off vs on, bytes per NIC](img/charts/07-ovs-snooping.svg)
 
@@ -207,10 +207,10 @@ The RTU figures are higher than the datagram rate because they include the RTU's
 
 Stock bennu field device and watcher (the `bennu-arm64` range image) against the same code with the fixes proposed in [sandialabs/sceptre-bennu #79](https://github.com/sandialabs/sceptre-bennu/pull/79) (fd leak),
 [#81](https://github.com/sandialabs/sceptre-bennu/pull/81) (robustness) and [#82](https://github.com/sandialabs/sceptre-bennu/pull/82) (watcher log), on the `waterway-arm64` range, checked by
-`everything-burger-with-extra-sauce` boards on rtu-1 and rtu-2. Raw: [bench/results/burger/](bench/results/burger/) (copies of the board reports; the stock fd-leak run is quoted from the #79 PR comment, no raw file was kept).
+`everything-burger-with-extra-sauce` boards on rtu-1 and rtu-2. Raw: [bench/results/burger/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/burger) (copies of the board reports; the stock fd-leak run is quoted from the #79 PR comment, no raw file was kept).
 "Fixed" is three builds, one per PR, each checked by its own board run, not one build with all three fixes: #79 `afe6ccc841` (fd leak), #81 `64e4bb5d9c` (bad frames, IEC 104 masters, DNP3 accept) and the watcher fix of #82 `400b48c2c5` (watcher log).
 
-**8a. Modbus/TCP server fd leak**: sockets of the field device before and after opening and closing Modbus connections, one per read. Stock stopped answering at connection 1 006 with 1 011 sockets (soft limit 1 024) and wrote 240 MB to stderr (the figure of the #79 PR comment; [datagram-v1-bench.md](bench/datagram-v1-bench.md) G6 gives 6.2 GB in about three minutes for the leak as first hit on the live range, possibly another occurrence; no raw file was kept for either, so the log volume cannot be checked here);
+**8a. Modbus/TCP server fd leak**: sockets of the field device before and after opening and closing Modbus connections, one per read. Stock stopped answering at connection 1 006 with 1 011 sockets (soft limit 1 024) and wrote 240 MB to stderr (the figure of the #79 PR comment; [Datagram v1 benchmark](bench/datagram-v1-bench.md) G6 gives 6.2 GB in about three minutes for the leak as first hit on the live range, possibly another occurrence; no raw file was kept for either, so the log volume cannot be checked here);
 the fixed build did all 1 500 and stayed at 5.
 
 ![Open sockets of the field device, stock vs fixed](img/charts/08a-fd-leak.svg)
@@ -247,7 +247,7 @@ Not covered: GOOSE, Windows nodes, the real rig.
 ## 9. Control latency: breaker flips and generator spin-up and spin-down
 
 ferrofire vs stock bennu (pybennu + stock field devices; bennu v2026.11.03, the current release, and bennu 6.0.0, the older one every earlier run used), same grid (1 250 branches, 10 generators) and SCADA driver, 1 to 10 RTUs, sequential and simultaneous commands, Docker (5 reps, full matrix; 3 for v2026.11.03) and the live range (3 reps, 1, 2, 5 RTUs; ferrofire and 6.0.0 only). Unit: milliseconds from the SCADA write to the read-back showing the new state, p50 (100 sequential flips on 1, 2, 5, 10 RTUs, Docker).
-Full method, every figure, lost and wrong counts, and what stock cannot run (no generator ramp): [control-latency.md](bench/control-latency.md); raw: [results/control/](bench/results/control/).
+Full method, every figure, lost and wrong counts, and what stock cannot run (no generator ramp): [Control latency](bench/control-latency.md); raw: [results/control/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/control).
 
 ![Sequential breaker flips, ferrofire vs bennu v2026.11.03 and 6.0.0](img/charts/09a-breaker-seq.svg)
 
@@ -266,12 +266,12 @@ Full method, every figure, lost and wrong counts, and what stock cannot run (no 
 | bennu 6.0.0 (pre-91fd137) | 5 | 500 | 1022 | 1035 | 1041 | 1046 |
 | bennu 6.0.0 (pre-91fd137) | 10 | 500 | 1022 | 1044 | 1051 | 1060 |
 
-Ferrofire shows a flip in about 100 ms, stock bennu (v2026.11.03 and 6.0.0 alike) in about 1 025 ms, because stock publishes its model once a second. Upstream fix 91fd137 (in v2026.11.03) removed the 500 ms sleep of bennu 6.0.0's field device, and with it the burst losses, the reordering and the 0.5 s floor on 1 to 2 RTUs of the 6.0.0 results: 100 flips at once on 1 RTU lost 81% on 6.0.0 and lose none on v2026.11.03 (ferrofire none either); with stock's publish interval cut to 0.1 s, v2026.11.03 shows a flip in 114 to 120 ms on every RTU count against ferrofire's 98 to 99 ms (6.0.0: about 500 ms on 1 RTU). So against current bennu ferrofire's advantage is the publish interval (and, under bursts, no flaps: v2026.11.03 flapped on 27% of 100-flip bursts on 5 RTUs behind a ferrofire provider); the burst advantage measured against 6.0.0 is history. 1 000 flips at once complete at about 7 100 to 8 300 per s on ferrofire, 1 100 to 1 300 on v2026.11.03 (1 s publish) and 2 to 18 on 6.0.0. Details, version note and what 91fd137 changed in every number: [control-latency.md](bench/control-latency.md).
+Ferrofire shows a flip in about 100 ms, stock bennu (v2026.11.03 and 6.0.0 alike) in about 1 025 ms, because stock publishes its model once a second. Upstream fix 91fd137 (in v2026.11.03) removed the 500 ms sleep of bennu 6.0.0's field device, and with it the burst losses, the reordering and the 0.5 s floor on 1 to 2 RTUs of the 6.0.0 results: 100 flips at once on 1 RTU lost 81% on 6.0.0 and lose none on v2026.11.03 (ferrofire none either); with stock's publish interval cut to 0.1 s, v2026.11.03 shows a flip in 114 to 120 ms on every RTU count against ferrofire's 98 to 99 ms (6.0.0: about 500 ms on 1 RTU). So against current bennu ferrofire's advantage is the publish interval (and, under bursts, no flaps: v2026.11.03 flapped on 27% of 100-flip bursts on 5 RTUs behind a ferrofire provider); the burst advantage measured against 6.0.0 is history. 1 000 flips at once complete at about 7 100 to 8 300 per s on ferrofire, 1 100 to 1 300 on v2026.11.03 (1 s publish) and 2 to 18 on 6.0.0. Details, version note and what 91fd137 changed in every number: [Control latency](bench/control-latency.md).
 
 ## 10. Field device alone: ferrofire vs stock bennu-field-deviced
 
 The same config loaded by `ferrofire field-device` and by stock `bennu-field-deviced` (v2026.11.03 and 6.0.0), fed by one scripted provider (no provider effects), Docker, 3 reps, 15 / 800 / 8 112 tags. Unit: milliseconds from the datagram leaving the provider to the first Modbus read that shows it, p50 (bar) and p99 (tick).
-Full method, Modbus read throughput at 1, 4 and 16 clients, write-forward, drops, cpu and RSS, DNP3: [field-device.md](bench/field-device.md); raw: [results/fdmicro/](bench/results/fdmicro/).
+Full method, Modbus read throughput at 1, 4 and 16 clients, write-forward, drops, cpu and RSS, DNP3: [Field-device benchmark](bench/field-device.md); raw: [results/fdmicro/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/fdmicro).
 
 ![Stream to register, ferrofire vs bennu v2026.11.03 and 6.0.0 field device](img/charts/12a-fd-stream-to-register.svg)
 
@@ -299,12 +299,12 @@ Both field devices expose a new value in about a tenth of a millisecond, ferrofi
 ## 11. Provider alone: ferrofire vs Sandia's C++ bennu-simulink-provider (stub model)
 
 Plumbing only, no solver: the unmodified C++ provider on a C stand-in for the Simulink model against ferrofire with an equally trivial model, through the same field devices and driver (100 and 1 250 points, publish 0.1 and 0.05 s, 10 RTUs, Docker, 3 reps).
-Method, deviations and all tables: [cpp-provider.md](bench/cpp-provider.md); raw: [results/cppprov-v2026.11.03/](bench/results/cppprov-v2026.11.03/) (bennu v2026.11.03, the current release, rerun in ww-1df.47) and [results/cppprov/](bench/results/cppprov/) (bennu 6.0.0, the first run). At a 0.05 s interval ferrofire shows a write in 49 ms in every rep against 148-150 ms pooled through the C++ provider (two unsynchronised timers whose phase is fixed per run, so the 3 reps span 100 to 200 ms and the factor of 3.0x is indicative only) and publishes at exactly the interval (the C++ provider sleeps after the work: 53-56 ms). 1 000 simultaneous writes are all delivered by ferrofire and, with bennu v2026.11.03, by the C++ chain too; the first run (bennu 6.0.0) lost 49-53% through the C++ provider (its 256-message update FIFO filled between two 50 ms steps, which the release enlarged: `e59691f`) and 80% through the 6.0.0 field device. New with v2026.11.03: its field device flaps behind the C++ provider (6 411 of 8 040 commands: the read-back shows the new state, the old one, the new one again), which no ferrofire pairing nor bennu 6.0.0 did.
+Method, deviations and all tables: [C++ provider benchmark](bench/cpp-provider.md); raw: [results/cppprov-v2026.11.03/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/cppprov-v2026.11.03) (bennu v2026.11.03, the current release, rerun) and [results/cppprov/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/cppprov) (bennu 6.0.0, the first run). At a 0.05 s interval ferrofire shows a write in 49 ms in every rep against 148-150 ms pooled through the C++ provider (two unsynchronised timers whose phase is fixed per run, so the 3 reps span 100 to 200 ms and the factor of 3.0x is indicative only) and publishes at exactly the interval (the C++ provider sleeps after the work: 53-56 ms). 1 000 simultaneous writes are all delivered by ferrofire and, with bennu v2026.11.03, by the C++ chain too; the first run (bennu 6.0.0) lost 49-53% through the C++ provider (its 256-message update FIFO filled between two 50 ms steps, which the release enlarged: `e59691f`) and 80% through the 6.0.0 field device. New with v2026.11.03: its field device flaps behind the C++ provider (6 411 of 8 040 commands: the read-back shows the new state, the old one, the new one again), which no ferrofire pairing nor bennu 6.0.0 did.
 
 ## 12. Maximum publish rate: ferrofire provider to ferrofire field device
 
 How fast `ferrofire run` can publish to `ferrofire field-device` (real processes on both ends), Docker, 3 reps, 15 / 800 / 8 112 tags and the 1 250-breaker control grid, one and ten devices, engine tick = publish period from 50 ms down to 1 ms. Unit: percent of one core used by the provider.
-Method, the knee per size, the recommended safe rate, device cpu, loss, stream to register and the breaker-flip latency floor: [max-rate.md](bench/max-rate.md); raw: [results/maxrate/](bench/results/maxrate/).
+Method, the knee per size, the recommended safe rate, device cpu, loss, stream to register and the breaker-flip latency floor: [Maximum publish rate](bench/max-rate.md); raw: [results/maxrate/](https://github.com/adamsrnmsu/ferrofire/tree/main/docs/bench/results/maxrate).
 
 ![Provider cpu against the publish rate](img/charts/13b-maxrate-provider-cpu.svg)
 
@@ -379,7 +379,7 @@ These have no chart: each is a single measured event rather than a comparison ac
 
 ### Tools on the live range
 
-`waterway-arm64`, ferrofire provider, stock bennu RTUs ([captures](live-tools/README.md)).
+`waterway-arm64`, ferrofire provider, stock bennu RTUs ([captures](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/live-tools/README.md)).
 
 | Tool | Result |
 |---|---|
@@ -394,5 +394,5 @@ These have no chart: each is a single measured event rather than a comparison ac
 
 ## Code quality gates
 
-Every function CRAP < 10, no duplicate code above 0.8 similarity, mutation testing with 0 surviving mutants ([quality.md](quality.md)).
-What each result is checked against, and what is not covered: [testing.md](testing.md).
+Every function CRAP < 10, no duplicate code above 0.8 similarity, mutation testing with 0 surviving mutants ([the quality report](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/quality.md)).
+What each result is checked against, and what is not covered: [Testing](testing.md).

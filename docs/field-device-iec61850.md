@@ -1,6 +1,6 @@
 # IEC 61850 server (`<iec61850-server>`)
 
-Bead ww-otj.45. Not in stock bennu (`bennu-field-device` never loads it, PLAN section 0), so there is no oracle: the proof is libiec61850's
+Not in stock bennu (`bennu-field-device` never loads it, PLAN section 0), so there is no oracle: the proof is libiec61850's
 unmodified clients and GOOSE subscriber, tshark's `mms` and `goose` dissectors, and our own tests. Feature `proto-iec61850` (default on:
 the dependency has no required crates beyond `rawether` and `roxmltree`; `--no-default-features --features ...` leaves it out).
 
@@ -73,8 +73,8 @@ GOOSE is not IP: it is an Ethernet frame (ethertype 0x88B8) sent to a multicast 
 
 ## GOOSE subscriber (`<iec61850-rtu>`)
 
-Bead ww-n29. This is bennu's IEC 61850 module (`sceptre-bennu/src/bennu/devices/modules/comms/iec61850`), which the stock image never
-builds (ww-1w6), so again there is no oracle. Same element and keys as bennu; `<tag>` names the tag where bennu's `<entry>` has a
+This is bennu's IEC 61850 module (`sceptre-bennu/src/bennu/devices/modules/comms/iec61850`), which the stock image never
+builds, so again there is no oracle. Same element and keys as bennu; `<tag>` names the tag where bennu's `<entry>` has a
 `<device>` of an older bennu API.
 
 ```xml
@@ -117,7 +117,7 @@ raw socket took any destination.
 
 ## The shared MMS layer (for ICCP)
 
-`src/fd/mms.rs` is protocol-neutral and is what ww-otj.46 (ICCP/TASE.2) should reuse:
+`src/fd/mms.rs` is protocol-neutral and is what the ICCP/TASE.2 server reuses:
 
 - `Handler` trait: `request(id, now, invoke_id, pdu) -> (answer, due)` for a confirmed-request PDU, `tick` for timers and unsolicited
   PDUs (reports, InformationReport), plus `opened`/`established`/`closed`.

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<SCEPTRE>
+  <field-device>
+    <name>lock-rtu</name>
+    <cycle-time>100</cycle-time>
+    <tags>
+      <external-tag><name>height</name><io>I0</io><type>analog</type></external-tag>
+      <external-tag><name>fill</name><io>O0</io><type>analog</type></external-tag>
+    </tags>
+    <comms>
+      <modbus-server>
+        <endpoint>tcp://127.0.0.1:1502</endpoint>
+        <input-register>
+          <address>0</address><tag>height</tag><min-value>0</min-value><max-value>20</max-value>
+        </input-register>
+        <holding-register>
+          <address>0</address><tag>fill</tag><min-value>0</min-value><max-value>1</max-value>
+        </holding-register>
+      </modbus-server>
+    </comms>
+    <input>
+      <endpoint>udp://127.0.0.1:40000</endpoint>
+      <analog><id>I0</id><name>lock.height</name></analog>
+    </input>
+    <output>
+      <endpoint>tcp://127.0.0.1:5555</endpoint>
+      <analog><id>O0</id><name>uppervalve.open</name></analog>
+    </output>
+  </field-device>
+</SCEPTRE>

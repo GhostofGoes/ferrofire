@@ -63,7 +63,7 @@ templates and properties.
 
 ## Lab defaults
 
-The range's Mosquitto image (phenix-waterway-range, `docs/mqtt-broker.md`, bead ww-ko6) listens on 1883 anonymously, and on 8883 with
+The range's Mosquitto image (phenix-waterway-range, `docs/mqtt-broker.md`) listens on 1883 anonymously, and on 8883 with
 TLS when certificates are injected; its address in the generated topology is `10.1.1.60`.
 
 ```xml

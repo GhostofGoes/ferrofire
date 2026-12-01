@@ -1,6 +1,6 @@
 # Ladder logic (`plc` block)
 
-A `plc` block runs one ladder program (a key of the diagram's `programs:` map, shape in [studio.md](studio.md)) inside
+A `plc` block runs one ladder program (a key of the diagram's `programs:` map, shape in [Studio](studio.md)) inside
 the same deterministic simulation as the plant it is wired to. Behaviour follows IEC 61131-3 and PLCopen only; clause
 numbers are marked unverified in the code.
 
@@ -37,7 +37,7 @@ in ms, capped at `PT`.
   retrigger. `ET` holds `PT` after the pulse while `IN` stays true, then returns to 0.
 - **`PT <= 0`:** TON `Q` is true on the first true scan, TOF `Q` is false once `IN` drops, TP never pulses; `ET` is 0.
 
-IEC 61131-3 (3rd ed., 2013) timer clause (6.6.3.5 per the plan) is unverified; the rules above are the settled design.
+IEC 61131-3 (3rd ed., 2013) timer clause (6.6.3.5) is unverified; the rules above are the settled design.
 Each timer keeps held states `P.t.<inst>.acc`, `.q`, `.et` (and `.in` for TP's edge).
 
 ## Counters, compare, move, math
@@ -58,7 +58,7 @@ Each timer keeps held states `P.t.<inst>.acc`, `.q`, `.et` (and `.in` for TP's e
 - **DIV** truncates toward zero (7 DIV -2 = -3). Divide by zero leaves the destination unchanged.
 - **Preset** is taken as written: must be a whole number in 0..32767 (checked).
 
-IEC 61131-3 (3rd ed., 2013) counters (6.6.3.6 per the plan) and arithmetic (6.6.2) clauses are unverified; wrap and
+IEC 61131-3 (3rd ed., 2013) counters (6.6.3.6) and arithmetic (6.6.2) clauses are unverified; wrap and
 divide-by-zero are implementation choices the standard leaves open (unverified).
 
 ## How it runs
@@ -116,7 +116,7 @@ changed input has not been scanned yet its contact is heavy and the wire after i
 
 ### Forcing inputs
 
-A plc input is wired, so a run write cannot reach it. While compiled for a studio run, each `%I` variable `v` of plc
+A plc input is wired, so a run write cannot reach it. While compiled for a Studio run, each `%I` variable `v` of plc
 block `P` also gets two input tags: `P.force.v` (binary, default 0) and `P.forceval.v` (default 0). The latched input
 reads `P.force.v != 0 ? P.forceval.v : <wire>` before the BOOL or INT fitting, so a forced INT is truncated and
 clamped like a wired one, the forced value wins over a driven wire, and clearing (`force` back to 0) returns the wire
@@ -162,8 +162,8 @@ program and opens the first; the status line says which program the block still 
 A file the importer refuses (no LD pou, an unsupported address, a name outside the rule below) leaves the programs
 unchanged and shows `<file> is outside the supported ladder subset: <importer message>` in the dialog.
 
-**What OpenPLC Editor writes.** Checked against three example projects from the OpenPLC Editor repository (see bead
-ferrofire-a5q; they are GPL-2.0 and not in this tree): every block carries `EN` and `ENO`, wired from the left rail or
+**What OpenPLC Editor writes.** Checked against three example projects from the OpenPLC Editor repository
+(they are GPL-2.0 and not in this tree): every block carries `EN` and `ENO`, wired from the left rail or
 the previous block's `ENO`. That is always-on power with no logic, so a timer or counter's `EN` (wired from the rail or
 an `ENO`) and a right rail's `ENO` link are read and dropped; an `EN` wired from a contact is refused, as dropping it
 would lose the gate. One left rail with many pins serves a whole diagram, split into rungs as described below. Only `program` pous are imported: `function`
@@ -179,7 +179,7 @@ of an import is not byte-identical to the OpenPLC file; names do not round-trip 
 **Provenance (unverified).** No file saved by OpenPLC Editor is in the tree. The namespace
 (`http://www.plcopen.org/xml/tc6_0201`) and every element and attribute name below follow the published PLCopen TC6
 schema from memory and are unverified. The test fixture `tests/fixtures/tc6/start_stop_ton.xml` is labelled
-"hand-written from schema, not saved by OpenPLC Editor"; bead `ferrofire-d5o` swaps in a real saved file. Behaviour
+"hand-written from schema, not saved by OpenPLC Editor"; a real saved file would replace it. Behaviour
 comes from PLCopen and IEC 61131-3 only, with no OpenPLC code.
 
 **What is read.**
@@ -189,7 +189,7 @@ comes from PLCopen and IEC 61131-3 only, with no OpenPLC code.
   its block, so it is not a program variable. A variable's optional `desc` is its `documentation`, written as
   `<documentation><xhtml xmlns="http://www.w3.org/1999/xhtml">text</xhtml></documentation>` and read from that form or a
   bare `<documentation>text</documentation>` (trimmed; blank is none). The element name and both forms are unverified
-  until `ferrofire-d5o`'s saved file is read. A program with no `desc` exports byte-identically to before.
+  until a saved file from the editor is read. A program with no `desc` exports byte-identically to before.
 - `leftPowerRail`, `rightPowerRail`, `contact` (`negated`, child `variable`), `coil` (`storage` none, set or reset, child
   `variable`), `block`, `inVariable` and `outVariable` (child `expression`), links by `connectionPointIn/connection
   refLocalId`. `comment` is ignored.
@@ -225,7 +225,7 @@ comes from PLCopen and IEC 61131-3 only, with no OpenPLC code.
 **Checked here and not here.** Import checks structure only. A `rightPowerRail`'s links must name power elements (the
 rail is otherwise ignored), and an `outVariable` must take its block's `OUT`. Values (a negative or fractional counter
 preset, a negative timer `PT`, two blocks with one `instanceName`, a counter reset naming an undeclared variable) are
-left to `ladder::check`, which runs on load (task 7). A body with no left rail is an empty program and a rail with
+left to `ladder::check`, which runs on load . A body with no left rail is an empty program and a rail with
 nothing on it an empty rung.
 
 **Round trip.** `export` writes the same subset with elements on a grid (columns of 100, rows of 80 per branch; variables

@@ -1,0 +1,6 @@
+lock-rtu:
+  endpoint: 127.0.0.1:1502
+  unit: 1
+  points:
+    - {tag: lock.height, kind: input-register, address: 0, min: 0, max: 20}
+    - {tag: uppervalve.open, kind: holding-register, address: 0, min: 0, max: 1}

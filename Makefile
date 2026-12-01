@@ -34,7 +34,7 @@ MUTATE_LOCK := .mutate.lock
 MUTATE_TIMEOUT ?= 1200
 MUTATE_TEST = timeout -k 10 $(MUTATE_TIMEOUT) cargo test
 
-.PHONY: siren-check feeder-fixtures ieee13-export ieee123-export ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke fuzz-smoke-ci check clean web web-check web-e2e e2e-up e2e-down gallery lock-and-dam-bench hil-arduino hil-arduino-fake tamu
+.PHONY: siren-check feeder-fixtures ieee13-export ieee123-export ieee8500-export ieee8500-baseline ieee8500 helics physics dut netns differential diff-dnp3 diff-modbus diff-udp diff-serial diff-serial-mismatch testpeers conformance conformance-selftest src-free help wireshark zeek-iccp zeek-iccp-coexist bench bench-report bench-dg bench-dg-report bench-control bench-fdmicro bench-maxrate bench-maxrate-control modbac-image modbac-test bacnet-peer charts image rtu-image rtu-image-smoke fmt fmt-check lint test golden linux crap dry deny mutate fuzz fuzz-smoke fuzz-smoke-ci check clean web web-check web-e2e e2e-up e2e-down gallery docs lock-and-dam-bench hil-arduino hil-arduino-fake tamu
 help:    # list targets
 	@grep -E '^[a-z0-9-]+:.*#' $(MAKEFILE_LIST) | sed -E 's/^([a-z0-9-]+):[^#]*#/\1\t/'
 src-free:   # fail fast while make mutate is rewriting src/
@@ -216,6 +216,9 @@ web-e2e: web e2e-up   # browser proof: Playwright on the host in Chrome against 
 gallery: web e2e-up   # sharp screenshots (2x, dark and light) of every main view and element crops -> target/gallery; the studio's scratch models, models/ untouched
 	mkdir -p target/gallery && rm -f target/gallery/*.png
 	cd studio/web && node e2e/gallery.mjs 'http://127.0.0.1:17654/?token=e2e' ../../target/gallery; rc=$$?; $(MAKE) -C $(CURDIR) e2e-down; exit $$rc
+
+docs:   # build the docs site (MkDocs Material, strict) into target/site; needs uv
+	NO_MKDOCS_2_WARNING=1 uv run --with mkdocs-material==9.8.2 mkdocs build --strict
 
 clean:   # remove build output and metrics
 	rm -rf target target-linux dist .metrics

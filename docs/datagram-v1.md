@@ -19,7 +19,7 @@ DRAFT RADIO/DISH API. The request path (`QUERY`/`READ`/`WRITE`) is plain libzmq 
   `true`/`false` for binaries. Tag names never contain `:` or `,`.
 - A number is Rust's `Display` of an `f64`: the shortest text that parses back to the same bits, never an exponent (`-0.0000003`, not
   `-3e-7`; `1e300` is a 1 followed by 300 zeros), `-0` for negative zero. A NaN or infinite analog is published as Rust prints it (`NaN`, `inf`, `-inf`),
-  in the datagram and in a `READ` reply alike; ferrofire applies no finiteness policy at publish (bead ferrofire-kc4). The `Receiver`
+  in the datagram and in a `READ` reply alike; ferrofire applies no finiteness policy at publish. The `Receiver`
   skips such a point (rule table below); a stock receiver applies it; a `WRITE` of `nan` or `inf` is refused.
 - A datagram never exceeds **1400 bytes of body**, so UDP, IP and group headers fit a 1500 B Ethernet frame without fragmentation.
 
@@ -120,7 +120,7 @@ Receiver (`ferrofire::datagram::Receiver`; the rules for the bench client and th
 |---|---|
 | shorter than its `group_len`, empty, or not UTF-8 | garbage, dropped |
 | another group | not ours, dropped |
-| body whose last point lacks its comma (pybennu's HELICS, OPAL-RT and Siren providers; the final NUL is optional too) | accepted, as stock does: UDP delivers a datagram whole and the receive buffer holds the largest, so it is not a cut (ww-9o1) |
+| body whose last point lacks its comma (pybennu's HELICS, OPAL-RT and Siren providers; the final NUL is optional too) | accepted, as stock does: UDP delivers a datagram whole and the receive buffer holds the largest, so it is not a cut |
 | tag not subscribed | the point is skipped |
 | point with no `:`, empty name or a value that is not a finite number / `true` / `false` | the point is skipped, the others of the datagram count |
 | `_ff.seq` already seen (the last 256 are remembered) or 256 or more behind the newest | duplicate, dropped. A lower seq that is new is a chunk that overtook its neighbour: accepted |
@@ -135,13 +135,13 @@ What stock bennu does (`Client.cpp`, `Subscriber.cpp`): the **request** client u
 recreate the socket after the last), so while the provider is down an RTU's writes stall up to ~15 s; reads from the multicast stream
 simply go stale. Unknown point names in an update are ignored. A malformed `ERR=` is logged, not fatal. The Rust field device should
 not copy the 5 s: use a 1 s reply timeout, 2 tries, then recreate the socket (linger 0), with 100 ms to 1 s backoff, and mark the
-RTU's inputs stale after 3 missed publish periods. See `docs/field-device-spec.md` section 14.
+RTU's inputs stale after 3 missed publish periods. See section 14 of the [field-device spec](https://github.com/adamsrnmsu/ferrofire/blob/main/docs/field-device-spec.md).
 
-Measured on the live range (ww-otj.19, [section G of the benchmark report](bench/datagram-v1-bench.md#g-live-range-waterway-arm64-across-ovs-ww-otj19-ww-2s0)): the stock device ran 1 h on the sequenced
+Measured on the live range ([section G of the benchmark report](bench/datagram-v1-bench.md#g-live-range-waterway-arm64-across-ovs)): the stock device ran 1 h on the sequenced
 stream with no restart and no log line about the `_ff.*` tags, and kept running through 11,000 injected malformed datagrams, but it has no validation of its own: every `name:value,` point it can parse is applied, including the complete
 points of a datagram cut at a point boundary and `nan`/`inf` values. A stock receiver therefore shows transient wrong values (until the next good cycle, 100 ms) while garbage arrives; it does not crash. The datagram has no
 authentication, so anyone on the segment can set values the same way. The `Receiver` rules in the table above are what a Rust field device should do instead. The stock Modbus/TCP server leaks one fd per closed
-client connection (bead ww-1p6): a poller must keep its connection open.
+client connection: a poller must keep its connection open.
 
 Provider request side (REP): every request gets exactly one reply on every path (unknown tag, malformed text, bad value, empty,
 oversized over 64 KiB, non-UTF-8, several frames, a panic inside a handler: `ERR=<reason naming the tag or problem>`), the receive

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Findings, theme "reliability-fixes": is a command ever lost, wrong, out of order or flickering, and what did the ACK hold (ww-1df.32) change?
+"""Findings, theme "reliability-fixes": is a command ever lost, wrong, out of order or flickering, and what did the ACK hold (the ACK hold) change?
 
-Reads docs/bench/results/control/{ferrofire-before-ww-1df.32,ferrofire,stock-v2026.11.03,stock} and range/ of the same except v2026.11.03 (cells.csv, cmds.csv), recomputes every
+Reads docs/bench/results/control/{ferrofire-before-ack-hold,ferrofire,stock-v2026.11.03,stock} and range/ of the same except v2026.11.03 (cells.csv, cmds.csv), recomputes every
 number, prints them, and writes docs/img/findings/reliability-fixes-{1-flaps,2-order,3-latency}.svg. Stdlib only, no clock, no randomness:
 reruns are byte-identical. Run: python3 bench/findings/reliability-fixes.py
 """
@@ -10,7 +10,7 @@ import csv, glob, math, pathlib, statistics as st
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CTL = ROOT / "docs/bench/results/control"
 OUT = ROOT / "docs/img/findings"
-STACKS = {"before": "ferrofire-before-ww-1df.32", "ferrofire": "ferrofire", "new": "stock-v2026.11.03", "stock": "stock"}   # new = bennu v2026.11.03 (has upstream 91fd137), stock = 6.0.0 (before it); ww-1df.47
+STACKS = {"before": "ferrofire-before-ack-hold", "ferrofire": "ferrofire", "new": "stock-v2026.11.03", "stock": "stock"}   # new = bennu v2026.11.03 (has upstream 91fd137), stock = 6.0.0 (before it); ww-1df.47
 PUBLISH_S = {"before": 0.05, "ferrofire": 0.05, "new": 1.0, "stock": 1.0}  # ferrofire grid dt 0.05 s, stock bennu publishes once a second
 FAMS = ["gen:seq", "gen:sim", "breaker:sim", "breaker:seq"]
 FAM_NAME = {"gen:seq": "generator, one at a time", "gen:sim": "generator, all at once", "breaker:sim": "breaker, all at once", "breaker:seq": "breaker, one at a time"}
@@ -120,7 +120,7 @@ def chart_flaps(D):
     save("reliability-fixes-1-flaps.svg", 760, y + 44, f"The ACK hold removed every flap: {n(b['tot']['flaps'])} before, {a['tot']['flaps']} after",
          f"ferrofire, Docker bench, {n(b['tot']['issued'])} commands per build. A flap: read-back shows new, old, new again.", body,
          [f"Live range: {rb['tot']['flaps']} flaps before, {ra['tot']['flaps']} after, over {n(rb['tot']['issued'])} commands. Bennu 6.0.0: {D['docker', 'stock']['tot']['flaps']} flaps, v2026.11.03: {D['docker', 'new']['tot']['flaps']} (all in sequential cells on 10 RTUs).",
-          "Fix (ww-1df.32): the field device ignores a differing stream value for up to 2 s after a provider ACK."])
+          "Fix (the ACK hold): the field device ignores a differing stream value for up to 2 s after a provider ACK."])
 
 
 def chart_order(D):
