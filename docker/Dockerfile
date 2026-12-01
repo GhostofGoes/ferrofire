@@ -22,6 +22,10 @@ RUN uv tool install --python 3.11 "$CRAPPER" \
 # Supply chain gate: licences + advisories + bans (deny.toml), pinned.
 ARG DENY=0.20.2
 RUN curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY}/cargo-deny-${DENY}-$(uname -m)-unknown-linux-musl.tar.gz" | tar xz --strip-components=1 -C /root/.cargo/bin --wildcards '*/cargo-deny'
+# Parallel test runner for the coverage gate (`cargo llvm-cov nextest` in make crap): every test of every binary runs at once
+# instead of one binary after another. Pinned.
+ARG NEXTEST=0.9.152
+RUN curl -sSfL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST}/cargo-nextest-${NEXTEST}-$(uname -m)-unknown-linux-gnu.tar.gz" | tar xz -C /root/.cargo/bin cargo-nextest
 # Fuzzing (make fuzz): cargo-fuzz needs a nightly toolchain for the sanitizer flags; the project itself stays on the pinned stable.
 RUN rustup toolchain install nightly --profile minimal && cargo install --locked cargo-fuzz
 # MQTT tests (tests/mqtt_net.rs) start a real Mosquitto broker as a child process; openssl makes the throwaway CA for the TLS case.

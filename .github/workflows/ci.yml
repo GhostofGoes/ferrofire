@@ -112,7 +112,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux
-          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile', 'Makefile') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-coverage-
       - name: Restore the tree-sitter grammar
@@ -143,7 +143,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux
-          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile', 'Makefile') }}
 
   fuzz:
     # Main only: PRs skip the smoke run. A newer push to main cancels an older run still going.
