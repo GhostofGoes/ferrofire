@@ -191,7 +191,8 @@ export function App() {
   );
 }
 
-function IssuePill({ issues, select }: { issues: Issue[]; select(id: string): void }) {
+function IssuePill({ issues: all, select }: { issues: Issue[]; select(id: string): void }) {
+  const issues = all.filter((i) => i.severity !== "warning");
   if (issues.length === 0) return <span className="pill ok">valid</span>;
   const first = issues.find((i) => i.block !== null);
   return (

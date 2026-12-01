@@ -72,7 +72,6 @@ opt-level = 2
 strip = true
 
 [dev-dependencies]
-serde_json = "1"
 # paused time for timeout tests (tokio::time::pause)
 tokio = { version = "1", features = ["test-util"] }
 insta = "1"

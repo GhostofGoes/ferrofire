@@ -1,0 +1,412 @@
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Op, Program } from "./api";
+import { Ladder } from "./LadderDialog";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type Opts = { done?(): void; onError?(e: unknown): void };
+const h = vi.hoisted(() => ({
+  state: {} as Record<string, unknown>,
+  sent: [] as unknown[][],
+  refuse: undefined as string | undefined,
+}));
+const w = vi.hoisted(() => ({ writes: [] as unknown[], downloads: [] as string[][], refused: [] as { tag: string; reason: string }[] }));
+vi.mock("./live", () => ({
+  writeTags: async (_n: string, ws: unknown[]) => (w.writes.push(ws), { refused: w.refused }),
+}));
+vi.mock("./api", async (orig) => ({ ...(await orig<typeof import("./api")>()), download: async (u: string, f: string) => void w.downloads.push([u, f]) }));
+vi.mock("./store", () => ({
+  say: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  useStore: () => ({
+    state: h.state,
+    edit: async (ops: Op[], o?: Opts) => {
+      h.sent.push(ops);
+      if (h.refuse !== undefined) return o?.onError?.(new Error(h.refuse));
+      const programs = (h.state.open as { diagram: { programs: Record<string, Program> } }).diagram.programs;
+      const op = ops[0] as Op;
+      if (op.op === "import_tc6") {
+        // what the server does: one LD pou goes to `into` when given, else each pou is a program under its lowercased name
+        const doc = new DOMParser().parseFromString(op.xml, "text/xml");
+        const names = [...doc.getElementsByTagName("pou")].map((p) => p.getAttribute("name")!.toLowerCase());
+        for (const n of op.into !== undefined ? [op.into] : names) programs[n] = { vars: [], rungs: [[{ coil: "z" }]] };
+      } else if (op.op === "set_program") programs[op.name] = op.program;
+      o?.done?.();
+    },
+  }),
+}));
+
+const vars: Program["vars"] = [
+  { name: "start", address: "%IX0.0", type: "BOOL", desc: "Start button" },
+  { name: "stop", address: "%IX0.1", type: "BOOL" },
+  { name: "motor", address: "%QX0.0", type: "BOOL" },
+];
+const base: Program = { vars, rungs: [[{ contact: "start" }, { coil: "motor" }]] };
+let host: HTMLElement;
+let root: ReturnType<typeof createRoot>;
+const program = () => (h.state.open as { diagram: { programs: Record<string, Program> } }).diagram.programs["p"]!;
+const sent = () => h.sent.map((o) => (o[0] as { program: Program }).program);
+
+const set = (p: Program, run = false) => {
+  h.state = { open: { name: "d", rev: 1, diagram: { programs: { p } } }, run: run ? {} : undefined, runPrograms: run ? { p } : undefined };
+};
+const mount = () => act(async () => root.render(createElement(Ladder, { name: "p", block: "plc1", onClose: () => {} })));
+const app = () => host.querySelector<HTMLElement>('[role="application"]')!;
+const key = (k: string, init: KeyboardEventInit = {}) => act(async () => void app().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...init })));
+const click = (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+const at = (path: string) => host.querySelector(`[data-path="${path}"]`)!;
+const status = () => host.querySelector('[role="status"]')!.textContent;
+const button = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+const type = (el: HTMLInputElement | HTMLSelectElement, v: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, v);
+    el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+  });
+const combo = () => host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+const options = () => [...host.querySelectorAll('[role="option"]')].map((o) => o.textContent);
+
+beforeEach(async () => {
+  h.sent = [];
+  w.writes = [];
+  w.downloads = [];
+  w.refused = [];
+  h.refuse = undefined;
+  set(structuredClone(base));
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await mount();
+});
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+});
+
+describe("ladder dialog", () => {
+  it("labels every element and slot", () => {
+    const labels = [...host.querySelectorAll("svg [data-path]")].map((g) => g.getAttribute("aria-label"));
+    expect(labels).toContain("Rung 1, start of series");
+    expect(labels).toContain("Rung 1, contact start, normally open, address %IX0.0");
+    expect(labels).toContain("Rung 1, coil motor, address %QX0.0");
+    expect(labels).toContain("Rung 1, position 1");
+    // no slot after the coil is offered
+    expect(labels).not.toContain("Rung 1, position 2");
+    expect(labels.every((l) => l)).toBe(true);
+    expect(app().getAttribute("aria-label")).toBe("Ladder editor");
+  });
+
+  it("slots in different legs have different labels", async () => {
+    set({ vars, rungs: [[{ parallel: [[{ contact: "start" }], [{ contact: "stop" }]] }]] });
+    await mount();
+    const slots = [...host.querySelectorAll('svg [data-path*=".s"]')].map((g) => g.getAttribute("aria-label"));
+    expect(new Set(slots).size).toBe(slots.length);
+  });
+
+  it("arrows move between elements and slots, Escape clears", async () => {
+    await key("ArrowRight");
+    expect(status()).toContain("Rung 1, start of series");
+    await key("ArrowRight");
+    expect(status()).toContain("Rung 1, contact start, normally open, address %IX0.0");
+    await key("ArrowRight");
+    expect(status()).toContain("Rung 1, position 1");
+    await key("ArrowRight");
+    expect(status()).toContain("Rung 1, coil motor");
+    await key("ArrowRight"); // the end: stays
+    expect(status()).toContain("Rung 1, coil motor");
+    await key("ArrowLeft");
+    expect(status()).toContain("position 1");
+    expect(at("r0.s1").getAttribute("aria-selected")).toBe("true");
+    expect(app().getAttribute("aria-activedescendant")).toBe(at("r0.s1").id);
+    await key("Escape");
+    expect(status()).not.toContain("position 1");
+    expect(host.querySelector("[aria-selected=true]")).toBeNull();
+  });
+
+  it("arrows up and down move between legs", async () => {
+    set({ vars, rungs: [[{ parallel: [[{ contact: "start" }], [{ contact: "stop" }]] }, { coil: "motor" }]] });
+    await mount();
+    await click(at("r0.0.0.0"));
+    await key("ArrowDown");
+    expect(status()).toContain("contact stop");
+    await key("ArrowUp");
+    expect(status()).toContain("contact start");
+  });
+
+  it("a click selects, Enter on a slot opens the picker and Enter picks", async () => {
+    await click(at("r0.s1"));
+    expect(status()).toContain("position 1");
+    await key("Enter");
+    expect(combo()).not.toBeNull();
+    await type(combo(), "sto");
+    expect(options()).toEqual(["stop  %IX0.1", "New tag…"]);
+    await act(async () => void combo().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(sent()).toHaveLength(1);
+    expect(program().rungs[0]).toEqual([{ contact: "start" }, { contact: "stop" }, { coil: "motor" }]);
+    expect(host.querySelector('[role="combobox"]')).toBeNull();
+  });
+
+  it("a toolbar tool with a slot selected asks for the tag, a coil's picker offers outputs only", async () => {
+    await click(at("r0.s1"));
+    await click(button("Coil"));
+    expect(options()).toEqual(["motor  %QX0.0", "New tag…"]);
+    await click(host.querySelector('[role="option"]')!);
+    // a coil in the middle of a rung is refused locally, and nothing is sent
+    expect(sent()).toHaveLength(0);
+    expect(status()).toMatch(/follow a coil/);
+  });
+
+  it("the toolbar inserts a timer without asking and the picker Escape cancels", async () => {
+    await click(at("r0.s0"));
+    await click(button("TON"));
+    expect(program().rungs[0]![0]).toEqual({ timer: "TON", instance: "t1", preset_ms: 1000 });
+    await key("ArrowRight");
+    await click(button("NO contact"));
+    expect(combo()).not.toBeNull();
+    await act(async () => void combo().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(host.querySelector('[role="combobox"]')).toBeNull();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("New tag creates a variable and inserts it in one set_program", async () => {
+    await click(at("r0.s0"));
+    await click(button("NO contact"));
+    await type(combo(), "lamp");
+    await click([...host.querySelectorAll('[role="option"]')].find((o) => o.textContent === "New tag…")!);
+    const f = (n: string) => host.querySelector<HTMLInputElement>(`[aria-label="${n}"]`)!;
+    expect(f("Name").value).toBe("lamp");
+    expect(f("Address").value).toBe("%IX0.2");
+    await type(f("Description"), "Lamp lit");
+    await type(f("Kind") as unknown as HTMLInputElement, "out");
+    expect(f("Address").value).toBe("%QX0.1");
+    await click(button("Create tag"));
+    expect(sent()).toHaveLength(1);
+    expect(program().vars.at(-1)).toEqual({ name: "lamp", address: "%QX0.1", type: "BOOL", desc: "Lamp lit" });
+    expect(program().rungs[0]![0]).toEqual({ contact: "lamp" });
+  });
+
+  it("a bad new tag shows why and sends nothing", async () => {
+    await click(at("r0.s0"));
+    await click(button("NO contact"));
+    await type(combo(), "Start");
+    await click([...host.querySelectorAll('[role="option"]')].find((o) => o.textContent === "New tag…")!);
+    await click(button("Create tag"));
+    expect(status()).toMatch(/name/);
+    expect(sent()).toHaveLength(0);
+  });
+
+  it("Delete removes the element, b branches, l adds a leg", async () => {
+    await click(at("r0.0"));
+    await key("b");
+    expect(program().rungs[0]![0]).toEqual({ parallel: [[{ contact: "start" }], []] });
+    expect(status()).toContain("start of series"); // the empty leg's slot is selected
+    expect(host.querySelector("[aria-selected=true]")!.getAttribute("data-path")).toBe("r0.0.1.s0");
+    await key("l");
+    expect(program().rungs[0]![0]).toEqual({ parallel: [[{ contact: "start" }], [], []] });
+    expect(host.querySelector("[aria-selected=true]")!.getAttribute("data-path")).toBe("r0.0.2.s0");
+    await key("Delete"); // the empty leg goes
+    expect(program().rungs[0]![0]).toEqual({ parallel: [[{ contact: "start" }], []] });
+    await click(at("r0.0.0.0"));
+    await key("Delete");
+    expect(program().rungs[0]).toEqual([{ coil: "motor" }]);
+  });
+
+  it("shift+arrow extends the selection and branch wraps it", async () => {
+    set({ vars, rungs: [[{ contact: "start" }, { contact: "stop" }, { coil: "motor" }]] });
+    await mount();
+    await click(at("r0.0"));
+    await key("ArrowRight", { shiftKey: true }); // slot
+    await key("ArrowRight", { shiftKey: true }); // stop
+    expect(host.querySelectorAll("[aria-selected=true]").length).toBeGreaterThanOrEqual(2);
+    await key("b");
+    expect(program().rungs[0]).toEqual([{ parallel: [[{ contact: "start" }, { contact: "stop" }], []] }, { coil: "motor" }]);
+  });
+
+  it("a server refusal appears in the live region and the drawing keeps the stored program", async () => {
+    h.refuse = "rung 1: nope";
+    await click(at("r0.1"));
+    await key("Delete");
+    expect(status()).toContain("rung 1: nope");
+    expect(program()).toEqual(base);
+    expect(sent()).toHaveLength(1);
+    expect(at("r0.1")).not.toBeNull();
+  });
+
+  it("the toolbar is disabled with a note while a run is live", async () => {
+    set(structuredClone(base), true);
+    await mount();
+    expect(host.textContent).toContain("Stop the run to edit");
+    // Export and Clear all forces do not edit the program, so they stay live
+    for (const b of host.querySelectorAll<HTMLButtonElement>('.ladder-tools button:not([aria-label="Export"]):not([aria-label="Clear all forces"])')) expect(b.disabled, b.getAttribute("aria-label") ?? "").toBe(true);
+    await click(at("r0.1"));
+    await key("Delete");
+    expect(sent()).toHaveLength(0);
+  });
+
+  it("rung buttons add, move and delete rungs; Undo and Redo step one gesture", async () => {
+    await click(at("r0.0"));
+    await click(button("Add rung"));
+    expect(program().rungs).toEqual([base.rungs[0], []]);
+    expect(button("Undo").disabled).toBe(false);
+    await click(button("Rung down"));
+    expect(sent()).toHaveLength(1); // the new rung is selected and last: moving it down is not a gesture
+    await click(at("r0.s0"));
+    await click(button("Rung down"));
+    expect(program().rungs).toEqual([[], base.rungs[0]]);
+    await click(button("Undo"));
+    expect(program().rungs).toEqual([base.rungs[0], []]);
+    await click(button("Redo"));
+    expect(program().rungs).toEqual([[], base.rungs[0]]);
+    await click(button("Undo"));
+    await click(button("Undo"));
+    expect(program()).toEqual(base);
+    expect(button("Undo").disabled).toBe(true);
+    await click(at("r0.0"));
+    await click(button("Delete rung"));
+    expect(program().rungs).toEqual([[]]);
+  });
+
+  it("presets and operands edit in place", async () => {
+    set({ vars, rungs: [[{ timer: "TON", instance: "t1", preset_ms: 5 }, { compare: ">", a: "start", b: 2 }, { coil: "motor" }]] });
+    await mount();
+    await click(at("r0.0"));
+    const preset = host.querySelector<HTMLInputElement>('[aria-label="Preset ms"]')!;
+    await type(preset, "250");
+    await act(async () => void preset.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(program().rungs[0]![0]).toEqual({ timer: "TON", instance: "t1", preset_ms: 250 });
+    await click(at("r0.1"));
+    const b = host.querySelector<HTMLInputElement>('[aria-label="B"]')!;
+    await type(b, "9");
+    await act(async () => void b.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    expect(program().rungs[0]![1]).toEqual({ compare: ">", a: "start", b: 9 });
+    const op = host.querySelector<HTMLSelectElement>('[aria-label="Operator"]')!;
+    await type(op, "<=");
+    expect(program().rungs[0]![1]).toEqual({ compare: "<=", a: "start", b: 9 });
+    // a refused value shows why and leaves the program
+    await click(at("r0.0"));
+    const again = host.querySelector<HTMLInputElement>('[aria-label="Preset ms"]')!;
+    await type(again, "abc");
+    await act(async () => void again.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(status()).toMatch(/finite/);
+    expect(program().rungs[0]![0]).toEqual({ timer: "TON", instance: "t1", preset_ms: 250 });
+  });
+
+  it("an empty program shows one placeholder rung and edits from it", async () => {
+    set({ vars: [], rungs: [] });
+    await mount();
+    expect(host.querySelector('[data-path="r0.s0"]')).not.toBeNull();
+    await click(at("r0.s0"));
+    await click(button("TON"));
+    expect(program().rungs).toEqual([[{ timer: "TON", instance: "t1", preset_ms: 1000 }]]);
+  });
+
+  it("with nothing selected a tool appends to the last rung", async () => {
+    await click(button("TON"));
+    expect(program().rungs[0]).toEqual([{ contact: "start" }, { coil: "motor" }]); // after a coil: refused
+    expect(status()).toMatch(/follow a coil/);
+    set({ vars, rungs: [[{ contact: "start" }]] });
+    await mount();
+    await click(button("TON"));
+    expect(program().rungs[0]).toEqual([{ contact: "start" }, { timer: "TON", instance: "t1", preset_ms: 1000 }]);
+  });
+
+  it("the JSON text follows the stored program", async () => {
+    await click(at("r0.1"));
+    await key("Delete");
+    const ta = host.querySelector<HTMLTextAreaElement>('[aria-label="Program text"]')!;
+    expect(JSON.parse(ta.value).rungs).toEqual([[{ contact: "start" }]]);
+  });
+
+  describe("forcing and import", () => {
+    const running = (ladder: Record<string, number>, values: Record<string, number> = {}) => {
+      set(structuredClone(base), true);
+      h.state.run = {
+        values: { "plc1.force.start": 0, "plc1.forceval.start": 0, "plc1.force.stop": 0, "plc1.forceval.stop": 0, ...values },
+        ladder: { "plc1.start": 0, "plc1.stop": 0, "plc1.motor": 0, ...ladder },
+      };
+    };
+    const forceHit = (path: string) => at(path).querySelectorAll<SVGElement>(".hit")[1]!;
+    const sentWrites = () => w.writes.map((x) => Object.fromEntries((x as { tag: string; value: number }[]).map((y) => [y.tag, y.value])));
+    it("first click forces the opposite of the current value", async () => {
+      running({ "plc1.start": 0 });
+      await mount();
+      await click(forceHit("r0.0"));
+      expect(sentWrites()).toEqual([{ "plc1.force.start": 1, "plc1.forceval.start": 1 }]);
+    });
+    it("a click on a forced contact flips the value and the F clears", async () => {
+      running({ "plc1.start": 1 }, { "plc1.force.start": 1, "plc1.forceval.start": 1 });
+      await mount();
+      expect(host.querySelector('[aria-label="Release force on start"] rect.fbox')).not.toBeNull();
+      await click(forceHit("r0.0"));
+      await click(host.querySelector('[aria-label="Release force on start"]')!);
+      expect(sentWrites()).toEqual([{ "plc1.force.start": 1, "plc1.forceval.start": 0 }, { "plc1.force.start": 0 }]);
+      expect(host.textContent).toContain("F");
+    });
+    it("Clear all forces writes every force to 0", async () => {
+      running({});
+      await mount();
+      await click(button("Clear all forces"));
+      expect(sentWrites()).toEqual([{ "plc1.force.start": 0, "plc1.force.stop": 0 }]);
+    });
+    it("a refused write shows its reason; a non-input says why", async () => {
+      set({ vars, rungs: [[{ contact: "motor" }, { coil: "motor" }]] }, true);
+      h.state.run = { values: { "plc1.force.start": 0 }, ladder: { "plc1.motor": 0 } };
+      await mount();
+      expect(host.querySelector('[data-path="r0.0"] title')!.textContent).toBe("Only inputs (%I) can be forced");
+      await click(forceHit("r0.0"));
+      expect(w.writes).toEqual([]);
+    });
+    it("write refusals are shown", async () => {
+      running({});
+      w.refused = [{ tag: "plc1.force.start", reason: "not writable" }];
+      await mount();
+      await click(forceHit("r0.0"));
+      expect(status()).toBe("plc1.force.start: not writable");
+    });
+    it("no force controls without a run", () => {
+      expect(button("Clear all forces")).toBeNull();
+      expect(host.querySelector(".forcehit")).toBeNull();
+    });
+
+    const file = (text: string, name = "x.xml") => new File([text], name, { type: "text/xml" });
+    const choose = (f: File) =>
+      act(async () => {
+        const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+        Object.defineProperty(input, "files", { value: [f], configurable: true });
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    const tc6 = '<project><types><pous><pou name="Other" pouType="program"><body><LD/></body></pou></pous></types></project>';
+    it("a refused import names the file and the reason and leaves the program", async () => {
+      h.refuse = "pou `Main` is reserved";
+      await choose(file("<project/>", "bad.xml"));
+      expect(host.querySelector(".err")!.textContent).toBe("bad.xml is outside the supported ladder subset: pou `Main` is reserved");
+      expect(program()).toEqual(base);
+    });
+    it("a one-pou import lands in the program the block runs, as one undoable edit", async () => {
+      const send = vi.spyOn(h.sent, "push");
+      await choose(file(tc6));
+      // `into` is the dialog's program, so the block (which runs it) runs the imported ladder
+      expect(send).toHaveBeenCalledWith([{ op: "import_tc6", xml: tc6, into: "p" }]);
+      expect(Object.keys((h.state.open as { diagram: { programs: object } }).diagram.programs)).toEqual(["p"]);
+      expect(host.querySelector("h3")!.textContent).toBe("Ladder: p");
+      expect(status()).toBe("Imported Other as p. Undo restores the old one.");
+      expect(program().rungs).toEqual([[{ coil: "z" }]]);
+      await click(button("Undo"));
+      expect(program()).toEqual(base);
+    });
+    it("a several-pou import keeps the pous' names and says which program the block runs", async () => {
+      const send = vi.spyOn(h.sent, "push");
+      const two = '<project><types><pous><pou name="Other" pouType="program"><body><LD/></body></pou><pou name="Third"><body><LD/></body></pou></pous></types></project>';
+      h.state.open = { name: "d", rev: 1, diagram: { programs: { p: base }, blocks: [{ id: "plc1", type: "plc", params: { program: "p" } }] } };
+      await mount();
+      await choose(file(two));
+      expect(send).toHaveBeenCalledWith([{ op: "import_tc6", xml: two }]);
+      expect(host.querySelector("h3")!.textContent).toBe("Ladder: other");
+      expect(status()).toBe("Imported other, third. plc1 runs p, not other: set its program to other (Inspector) to run it.");
+    });
+    it("Export downloads <program>.xml", async () => {
+      await click(button("Export"));
+      expect(w.downloads).toEqual([["/api/diagrams/d/programs/p/tc6", "p.xml"]]);
+    });
+  });
+});

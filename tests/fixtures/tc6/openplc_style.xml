@@ -1,0 +1,129 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- RECONSTRUCTION, not a file saved by OpenPLC Editor. Written from the PLCopen TC6 schema (tc6_0201) and from how
+     OpenPLC Editor names things (mixed-case tags such as Start_PB, a default TON0 instance, an xhtml documentation
+     element, a Config0/Res0 instances section). Element and attribute names are unverified until a real saved file
+     replaces this one (beads ferrofire-d5o and ferrofire-a5q). -->
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="Unknown" productName="Unnamed" productVersion="1" creationDateTime="2026-01-01T00:00:00"/>
+  <contentHeader name="Unnamed" modificationDateTime="2026-01-01T00:00:00">
+    <coordinateInfo>
+      <fbd><scaling x="0" y="0"/></fbd>
+      <ld><scaling x="0" y="0"/></ld>
+      <sfc><scaling x="0" y="0"/></sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes/>
+    <pous>
+      <pou name="Motor_Control" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Start_PB" address="%IX0.0"><type><BOOL/></type></variable>
+            <variable name="Stop_PB" address="%IX0.1"><type><BOOL/></type></variable>
+            <variable name="Motor" address="%QX0.0"><type><BOOL/></type></variable>
+            <variable name="Alarm_Lamp" address="%QX0.1"><type><BOOL/></type></variable>
+            <variable name="TON0">
+              <type><derived name="TON"/></type>
+              <documentation><xhtml:p><![CDATA[Run delay before the lamp]]></xhtml:p></documentation>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" height="40" width="10">
+              <position x="40" y="100"/>
+              <connectionPointOut formalParameter="none"/>
+            </leftPowerRail>
+            <contact localId="2" height="15" width="21" negated="false">
+              <position x="100" y="100"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Start_PB</variable>
+            </contact>
+            <contact localId="3" height="15" width="21" negated="false">
+              <position x="100" y="140"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor</variable>
+            </contact>
+            <contact localId="4" height="15" width="21" negated="true">
+              <position x="200" y="100"/>
+              <connectionPointIn><connection refLocalId="2"/><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Stop_PB</variable>
+            </contact>
+            <coil localId="5" height="15" width="21" negated="false">
+              <position x="300" y="100"/>
+              <connectionPointIn><connection refLocalId="4"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor</variable>
+            </coil>
+            <rightPowerRail localId="6" height="40" width="10">
+              <position x="400" y="100"/>
+              <connectionPointIn><connection refLocalId="5"/></connectionPointIn>
+            </rightPowerRail>
+            <leftPowerRail localId="7" height="40" width="10">
+              <position x="40" y="200"/>
+              <connectionPointOut formalParameter="none"/>
+              <connectionPointOut formalParameter="none"><relPosition x="10" y="60"/></connectionPointOut>
+            </leftPowerRail>
+            <contact localId="8" height="15" width="21" negated="false">
+              <position x="100" y="200"/>
+              <connectionPointIn><connection refLocalId="7"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor</variable>
+            </contact>
+            <block localId="9" typeName="TON" instanceName="TON0" executionOrderId="0" height="40" width="80">
+              <position x="200" y="200"/>
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn><relPosition x="0" y="40"/><connection refLocalId="7"><position x="200" y="240"/><position x="50" y="240"/></connection></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN">
+                  <connectionPointIn><connection refLocalId="8"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn><connection refLocalId="10"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="ENO"><connectionPointOut/></variable>
+                <variable formalParameter="Q"><connectionPointOut/></variable>
+                <variable formalParameter="ET"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="10" height="15" width="40">
+              <position x="120" y="240"/>
+              <connectionPointOut/>
+              <expression>T#3s</expression>
+            </inVariable>
+            <coil localId="11" height="15" width="21" negated="false">
+              <position x="320" y="200"/>
+              <connectionPointIn><connection refLocalId="9" formalParameter="Q"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Alarm_Lamp</variable>
+            </coil>
+            <rightPowerRail localId="12" height="40" width="10">
+              <position x="400" y="200"/>
+              <connectionPointIn><connection refLocalId="11"/></connectionPointIn>
+              <connectionPointIn><relPosition x="0" y="60"/><connection refLocalId="9" formalParameter="ENO"/></connectionPointIn>
+            </rightPowerRail>
+            <comment localId="13" height="40" width="300"><position x="40" y="20"/><content><xhtml:p><![CDATA[Seal-in with a delayed lamp]]></xhtml:p></content></comment>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations>
+      <configuration name="Config0">
+        <resource name="Res0">
+          <task name="task0" priority="0" interval="T#20ms">
+            <pouInstance name="instance0" typeName="Motor_Control"/>
+          </task>
+        </resource>
+      </configuration>
+    </configurations>
+  </instances>
+</project>

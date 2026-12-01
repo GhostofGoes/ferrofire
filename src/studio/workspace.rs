@@ -5,7 +5,8 @@
 use super::actions::{self, PortInfo, Source};
 use crate::model::diagram::layout::{self, ArrangeRequest};
 use crate::model::diagram::{
-    block_ports, is_id, parse, terminal_clash, to_yaml, Block, Diagram, Dir, Param, Port, Wire,
+    block_ports, is_id, ladder::Program, parse, tc6, terminal_clash, to_yaml, Block, Diagram, Dir,
+    Param, Port, Wire,
 };
 use crate::templates::{self, Form, Template};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,18 @@ pub enum Op {
     },
     /// Lay blocks out again; the fields are the request's, next to `op`.
     Arrange(ArrangeRequest),
+    /// Create or replace the ladder program `name`; never deletes one.
+    SetProgram {
+        name: String,
+        program: Program,
+    },
+    /// Each `pou` with an LD body in `xml`, set as `SetProgram` would. With `into`, the file must have exactly one
+    /// such pou and it is set as the program `into` instead (a plc block's program keeps its name).
+    ImportTc6 {
+        xml: String,
+        #[serde(default)]
+        into: Option<String>,
+    },
 }
 
 /// A block an arrange moved: where it was (`None`: it had no position) and where it is now.
@@ -236,7 +249,7 @@ fn end(d: &Diagram, s: &str, source: bool) -> Result<Port, WsError> {
         .ok_or_else(|| bad(format!("`{s}` is not block.port")))?;
     let b =
         (d.blocks.iter().find(|b| b.id == id)).ok_or_else(|| bad(format!("no block `{id}`")))?;
-    let named: Vec<Port> = block_ports(b)
+    let named: Vec<Port> = block_ports(d, b)
         .map_err(bad)?
         .into_iter()
         .filter(|(n, _)| n == pn)
@@ -289,7 +302,7 @@ fn add_block(d: &mut Diagram, b: Block) -> Result<(), WsError> {
     if b.at.is_some_and(|a| !finite(&a)) {
         return Err(bad(format!("block {}: position must be finite", b.id)));
     }
-    block_ports(&b).map_err(bad)?; // known type
+    block_ports(d, &b).map_err(bad)?; // known type
     d.blocks.push(b);
     Ok(())
 }
@@ -316,7 +329,8 @@ fn set_params(
         };
     }
     // a variadic block whose ports shrank loses the wires to the ports that are gone
-    let live: Vec<String> = block_ports(b)
+    let b = block(d, id)?.clone();
+    let live: Vec<String> = block_ports(d, &b)
         .map_err(bad)?
         .into_iter()
         .map(|(n, _)| format!("{id}.{n}"))
@@ -383,9 +397,36 @@ fn arrange(d: &mut Diagram, req: &ArrangeRequest) -> Result<Vec<Moved>, WsError>
 }
 
 fn apply(d: &mut Diagram, op: &Op) -> Result<Option<Vec<Moved>>, WsError> {
-    let plain = |r: Result<(), WsError>| r.map(|()| None);
     match op {
-        Op::AddBlock { id, ty, params, at } => plain(add_block(
+        Op::Arrange(req) => arrange(d, req).map(Some),
+        Op::SetProgram { .. } | Op::ImportTc6 { .. } => program_op(d, op).map(|()| None),
+        _ => block_op(d, op).map(|()| None),
+    }
+}
+
+fn program_op(d: &mut Diagram, op: &Op) -> Result<(), WsError> {
+    match op {
+        Op::SetProgram { name, program } => set_program(d, name, program.clone()),
+        Op::ImportTc6 { xml, into } => {
+            let mut found = tc6::import(xml).map_err(bad)?;
+            if let Some(n) = into {
+                if found.len() != 1 {
+                    return Err(bad(format!(
+                        "the file has {} LD pous; importing into `{n}` needs exactly one",
+                        found.len()
+                    )));
+                }
+                found[0].0 = n.clone();
+            }
+            (found.into_iter()).try_for_each(|(n, p)| set_program(d, &n, p))
+        }
+        _ => unreachable!("program_op: {op:?}"),
+    }
+}
+
+fn block_op(d: &mut Diagram, op: &Op) -> Result<(), WsError> {
+    match op {
+        Op::AddBlock { id, ty, params, at } => add_block(
             d,
             Block {
                 id: id.clone(),
@@ -393,19 +434,19 @@ fn apply(d: &mut Diagram, op: &Op) -> Result<Option<Vec<Moved>>, WsError> {
                 params: params.clone(),
                 at: *at,
             },
-        )),
-        Op::RemoveBlock { id } => plain(remove_block(d, id)),
-        Op::SetParams { id, params } => plain(set_params(d, id, params)),
-        Op::Move { id, at } => plain(move_block(d, id, *at)),
-        Op::Connect { from, to } => plain(connect(d, from, to)),
-        Op::Disconnect { from, to } => plain(disconnect(d, from, to)),
+        ),
+        Op::RemoveBlock { id } => remove_block(d, id),
+        Op::SetParams { id, params } => set_params(d, id, params),
+        Op::Move { id, at } => move_block(d, id, *at),
+        Op::Connect { from, to } => connect(d, from, to),
+        Op::Disconnect { from, to } => disconnect(d, from, to),
         Op::SetModel {
             dt,
             substeps,
             params,
             publish,
-        } => plain(set_model(d, *dt, *substeps, params, publish)),
-        Op::Arrange(req) => arrange(d, req).map(Some),
+        } => set_model(d, *dt, *substeps, params, publish),
+        _ => unreachable!("block_op: {op:?}"),
     }
 }
 
@@ -460,6 +501,14 @@ fn try_edit(ws: &Shared, name: &str, base_rev: Option<u64>, ops: &[Op]) -> Resul
     let (mut d, rev) = ws.lock().unwrap().snapshot(name, base_rev)?;
     let moved = apply_ops(&mut d, ops)?;
     ws.lock().unwrap().commit_edit(name, rev, d, moved)
+}
+
+fn set_program(d: &mut Diagram, name: &str, p: Program) -> Result<(), WsError> {
+    if !is_id(name) {
+        return Err(bad(format!("bad program name `{name}`")));
+    }
+    d.programs.insert(name.into(), p);
+    Ok(())
 }
 
 /// A whole diagram checked as ops would build it.
@@ -662,6 +711,7 @@ impl Workspace {
             blocks: vec![],
             wires: vec![],
             publish: None,
+            programs: Default::default(),
         });
         check(&d)?;
         let rev = self.next_rev(name);

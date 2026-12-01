@@ -888,3 +888,112 @@ fn ibr_plant_opens_in_studio() {
     let names: Vec<_> = ws.list().into_iter().map(|s| s.name).collect();
     assert_eq!(names, ["ibr-plant"]);
 }
+
+fn prog_op(name: &str, coil: &str) -> Op {
+    serde_json::from_value(serde_json::json!({
+        "op": "set_program", "name": name,
+        "program": {
+            "vars": [{"name": "a", "address": "%IX0.0", "type": "BOOL"},
+                     {"name": coil, "address": "%QX0.0", "type": "BOOL"}],
+            "rungs": [[{"contact": "a"}, {"coil": coil}]]
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn set_program_creates_then_replaces() {
+    let mut ws = ws_with_a("setprog");
+    let r1 = ws.edit("a", None, &[prog_op("p", "q")]).unwrap().rev;
+    let (d, rev) = ws.get("a").unwrap();
+    assert_eq!((rev, d.programs.len()), (r1, 1));
+    assert_eq!(d.programs["p"].vars[1].name, "q");
+    // a second name adds; the same name replaces and nothing is deleted
+    ws.edit("a", None, &[prog_op("p", "z"), prog_op("r", "q")])
+        .unwrap();
+    let (d, _) = ws.get("a").unwrap();
+    assert_eq!(d.programs.len(), 2);
+    assert_eq!(d.programs["p"].vars[1].name, "z");
+    // saved to disk
+    assert!(fs::read_to_string(ws.dir().join("a.yaml"))
+        .unwrap()
+        .contains("programs:"));
+}
+
+#[test]
+fn desc_via_set_program() {
+    let mut ws = ws_with_a("setprog-desc");
+    let op: Op = serde_json::from_value(serde_json::json!({
+        "op": "set_program", "name": "p",
+        "program": {
+            "vars": [{"name": "a", "address": "%IX0.0", "type": "BOOL", "desc": "Start"},
+                     {"name": "q", "address": "%QX0.0", "type": "BOOL"}],
+            "rungs": [[{"contact": "a"}, {"coil": "q"}]]
+        }
+    }))
+    .unwrap();
+    ws.edit("a", None, &[op]).unwrap();
+    let (d, _) = ws.get("a").unwrap();
+    assert_eq!(d.programs["p"].vars[0].desc.as_deref(), Some("Start"));
+    assert_eq!(d.programs["p"].vars[1].desc, None);
+    assert!(fs::read_to_string(ws.dir().join("a.yaml"))
+        .unwrap()
+        .contains("desc: Start"));
+}
+
+#[test]
+fn set_program_is_atomic_with_a_bad_op() {
+    let mut ws = ws_with_a("setprog-atomic");
+    let rev = ws.get("a").unwrap().1;
+    let bad = wire("nope.out", "o.in");
+    let e = ws.edit("a", None, &[prog_op("p", "q"), bad]).unwrap_err();
+    assert!(matches!(e, WsError::Invalid(_)), "{e}");
+    let (d, r) = ws.get("a").unwrap();
+    assert!(d.programs.is_empty());
+    assert_eq!(r, rev);
+    // a bad name is refused with the name
+    let e = ws.edit("a", None, &[prog_op("Bad Name", "q")]).unwrap_err();
+    assert!(e.to_string().contains("Bad Name"), "{e}");
+}
+
+#[test]
+fn import_tc6_op_adds_programs() {
+    let mut ws = ws_with_a("tc6op");
+    let xml = fs::read_to_string("tests/fixtures/tc6/start_stop_ton.xml").unwrap();
+    let op = Op::ImportTc6 { xml, into: None };
+    ws.edit("a", None, &[op]).unwrap();
+    let (d, _) = ws.get("a").unwrap();
+    assert!(d.programs.contains_key("start_stop_ton"));
+    // a bad file fails the whole edit
+    let op = Op::ImportTc6 {
+        xml: "<project".into(),
+        into: None,
+    };
+    let e = ws.edit("a", None, &[prog_op("p", "q"), op]).unwrap_err();
+    assert!(e.to_string().contains("TC6 XML"), "{e}");
+    assert_eq!(ws.get("a").unwrap().0.programs.len(), 1);
+}
+
+#[test]
+fn import_tc6_into_names_the_one_program() {
+    let mut ws = ws_with_a("tc6into");
+    let xml = fs::read_to_string("tests/fixtures/tc6/start_stop_ton.xml").unwrap();
+    let into = |xml: &str, n: &str| Op::ImportTc6 {
+        xml: xml.into(),
+        into: Some(n.into()),
+    };
+    ws.edit("a", None, &[prog_op("p", "q")]).unwrap();
+    // one LD pou: it replaces `p` under that name, and the pou's own name is not added
+    ws.edit("a", None, &[into(&xml, "p")]).unwrap();
+    let (d, _) = ws.get("a").unwrap();
+    assert_eq!(d.programs.keys().collect::<Vec<_>>(), ["p"]);
+    assert_eq!(d.programs["p"].vars.len(), 6);
+    // several LD pous (or none): refused, nothing changes
+    let two = xml.replace("</pous>", "<pou name=\"b\"><body><LD/></body></pou></pous>");
+    let e = ws.edit("a", None, &[into(&two, "p")]).unwrap_err();
+    assert!(e.to_string().contains("2 LD pous"), "{e}");
+    // a bad target name is refused with the name
+    let e = ws.edit("a", None, &[into(&xml, "Bad Name")]).unwrap_err();
+    assert!(e.to_string().contains("Bad Name"), "{e}");
+    assert_eq!(ws.get("a").unwrap().0.programs.len(), 1);
+}

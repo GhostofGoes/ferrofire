@@ -11,9 +11,11 @@ mod freq;
 mod hw;
 mod ibr;
 pub mod import;
+pub mod ladder;
 pub mod layout;
 mod power;
 mod signal;
+pub mod tc6;
 
 pub use hw::PointParam;
 
@@ -32,6 +34,9 @@ pub struct Diagram {
     pub wires: Vec<Wire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<Vec<String>>,
+    /// Ladder programs by name; a `plc` block names one in its `program` param.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, ladder::Program>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,7 +243,7 @@ const fn block(
     }
 }
 
-static REGISTRY: [BlockType; 46] = [
+static REGISTRY: [BlockType; 47] = [
     BlockType {
         name: "constant",
         group: "signal",
@@ -321,6 +326,13 @@ static REGISTRY: [BlockType; 46] = [
         "Limits how fast its output may rise and fall.",
         &[IN, OUT],
         &[req_num("rise"), req_num("fall")],
+    ),
+    block(
+        "plc",
+        "control",
+        "A ladder-logic controller: scans its program top to bottom every `scan` steps, its %I variables are inputs and its %Q variables outputs.",
+        &[],
+        &[spec("program", true, ParamKind::Text), opt_const("scan")],
     ),
     block(
         "integrator",
@@ -869,7 +881,10 @@ fn find_type(b: &Block) -> Result<&'static BlockType, String> {
 
 /// The ports a block has: the registry's, with `in1` of a variadic block expanded to `in1..inN` and a vessel's
 /// `open1` to `open1..openN`.
-fn ports_of(b: &Block, t: &BlockType) -> Vec<(String, Port)> {
+fn ports_of(d: &Diagram, b: &Block, t: &BlockType) -> Vec<(String, Port)> {
+    if ladder::is_plc(t.name) {
+        return ladder::program_of(d, b).map_or(vec![], ladder::ext_ports);
+    }
     let mut v = vec![];
     for p in t.ports {
         match p.name {
@@ -885,8 +900,8 @@ fn ports_of(b: &Block, t: &BlockType) -> Vec<(String, Port)> {
 }
 
 /// The ports of block `b` (variadic inputs expanded), or why its type is unknown.
-pub fn block_ports(b: &Block) -> Result<Vec<(String, Port)>, String> {
-    Ok(ports_of(b, find_type(b)?))
+pub fn block_ports(d: &Diagram, b: &Block) -> Result<Vec<(String, Port)>, String> {
+    Ok(ports_of(d, b, find_type(b)?))
 }
 
 fn check_ids(d: &Diagram) -> Result<(), String> {
@@ -1003,7 +1018,7 @@ fn end<'a>(
     let Some(b) = d.blocks.iter().find(|b| b.id == id) else {
         return err(format!("no block `{id}`"));
     };
-    let ports = ports_of(b, find_type(b)?);
+    let ports = ports_of(d, b, find_type(b)?);
     let named = |n: &String| n == pn;
     let fits = |p: &Port| p.dir == Dir::Terminal || (p.dir == Dir::Out) == source;
     let hit = ports.iter().find(|(n, p)| named(n) && fits(p));
@@ -1068,7 +1083,7 @@ fn drivers(d: &Diagram) -> Result<Drivers, String> {
     }
     for b in &d.blocks {
         let wired = |n: &String| drv.contains_key(&format!("{}.{n}", b.id));
-        let loose = (ports_of(b, find_type(b)?).into_iter())
+        let loose = (ports_of(d, b, find_type(b)?).into_iter())
             .find(|(n, p)| p.dir == Dir::In && !p.optional && !wired(n));
         if let Some((n, _)) = loose {
             return Err(format!("block {}: input `{n}` is not connected", b.id));
@@ -1137,8 +1152,12 @@ fn empty_doc(d: &Diagram) -> Doc {
 }
 
 /// The symbols wired to the input ports of `b`, in port order (an unwired optional port is skipped).
-fn inputs(b: &Block, drv: &HashMap<String, (String, String)>) -> Result<Vec<String>, String> {
-    let ports = ports_of(b, find_type(b)?);
+fn inputs(
+    d: &Diagram,
+    b: &Block,
+    drv: &HashMap<String, (String, String)>,
+) -> Result<Vec<String>, String> {
+    let ports = ports_of(d, b, find_type(b)?);
     let wired = (ports.iter()).filter(|(_, p)| p.dir == Dir::In);
     Ok(wired
         .filter_map(|(n, _)| drv.get(&format!("{}.{n}", b.id)).map(|d| d.1.clone()))
@@ -1149,33 +1168,39 @@ fn inputs(b: &Block, drv: &HashMap<String, (String, String)>) -> Result<Vec<Stri
 fn check_blocks(d: &Diagram) -> Result<(), String> {
     check_ids(d)?;
     let names: Vec<String> = d.params.iter().map(|p| p.0.clone()).collect();
-    d.blocks
-        .iter()
-        .try_for_each(|b| check_params(b, find_type(b)?, &names))?;
+    d.blocks.iter().try_for_each(|b| {
+        check_params(b, find_type(b)?, &names)?;
+        match ladder::is_plc(&b.ty) {
+            true => ladder::check(d, b),
+            false => Ok(()),
+        }
+    })?;
     ibr::check_wires(d)?;
     hw::check_all(d)
 }
 
 /// Blocks `signal::lower` handles: every one that no other module lowers.
 fn is_signal(ty: &str) -> bool {
-    !(power::is_power(ty)
+    !(ladder::is_plc(ty)
+        || power::is_power(ty)
         || freq::is_freq(ty)
         || ibr::is_ibr(ty)
         || fluid::is_fluid(ty)
         || hw::is_hw(ty))
 }
 
-pub(super) fn lower(d: &Diagram) -> Result<Doc, String> {
+pub(super) fn lower(d: &Diagram, run: bool) -> Result<Doc, String> {
     check_blocks(d)?;
     let drv = drivers(d)?;
     let mut doc = empty_doc(d);
     for b in d.blocks.iter().filter(|b| is_signal(&b.ty)) {
-        signal::lower(b, &inputs(b, &drv)?, &mut doc);
+        signal::lower(b, &inputs(d, b, &drv)?, &mut doc);
     }
     let outs = (d.blocks.iter().filter(|b| b.ty == "output")).filter_map(|b| text(b, "tag"));
     let mut order = publish_order(d, outs.map(String::from).collect())?;
     order.extend(power::lower(d, &drv, &mut doc)?);
     lower_devices(d, &drv, &mut doc)?;
+    ladder::lower(d, &drv, &mut doc, run)?;
     doc.publish_order = Some(order);
     Ok(doc)
 }

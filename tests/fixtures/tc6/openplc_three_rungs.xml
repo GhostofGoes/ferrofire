@@ -1,0 +1,123 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- RECONSTRUCTION, not a file saved by OpenPLC Editor and not copied from one. Three rungs sharing ONE left power rail and
+     ONE right power rail, which is how OpenPLC Editor lays out a ladder (from the TC6 schema and from the structure of
+     the example projects looked at locally). The bottom rung is listed first in the file on purpose: rung order comes
+     from the elements' position y. Unverified against a saved multi-rung file (bead ferrofire-a5q). -->
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="Unknown" productName="Unnamed" productVersion="1" creationDateTime="2026-01-01T00:00:00"/>
+  <contentHeader name="Unnamed" modificationDateTime="2026-01-01T00:00:00">
+    <coordinateInfo>
+      <fbd><scaling x="10" y="10"/></fbd>
+      <ld><scaling x="10" y="10"/></ld>
+      <sfc><scaling x="10" y="10"/></sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes/>
+    <pous>
+      <pou name="Motor_Control" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Start_PB" address="%IX0.0"><type><BOOL/></type></variable>
+            <variable name="Stop_PB" address="%IX0.1"><type><BOOL/></type></variable>
+            <variable name="Motor" address="%QX0.0"><type><BOOL/></type></variable>
+            <variable name="Alarm_Lamp" address="%QX0.1"><type><BOOL/></type></variable>
+            <variable name="Stop_Lamp" address="%QX0.2"><type><BOOL/></type></variable>
+            <variable name="TON0"><type><derived name="TON"/></type></variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <leftPowerRail localId="1" height="400" width="10">
+              <position x="90" y="90"/>
+              <connectionPointOut formalParameter=""><relPosition x="10" y="20"/></connectionPointOut>
+              <connectionPointOut formalParameter=""><relPosition x="10" y="60"/></connectionPointOut>
+              <connectionPointOut formalParameter=""><relPosition x="10" y="160"/></connectionPointOut>
+              <connectionPointOut formalParameter=""><relPosition x="10" y="310"/></connectionPointOut>
+            </leftPowerRail>
+            <rightPowerRail localId="6" height="400" width="10">
+              <position x="990" y="90"/>
+              <connectionPointIn><relPosition x="0" y="20"/><connection refLocalId="5"/></connectionPointIn>
+              <connectionPointIn><relPosition x="0" y="160"/><connection refLocalId="9" formalParameter="ENO"/></connectionPointIn>
+              <connectionPointIn><relPosition x="0" y="170"/><connection refLocalId="11"/></connectionPointIn>
+              <connectionPointIn><relPosition x="0" y="310"/><connection refLocalId="21"/></connectionPointIn>
+            </rightPowerRail>
+            <contact localId="20" height="20" width="30" negated="false">
+              <position x="180" y="400"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Stop_PB</variable>
+            </contact>
+            <coil localId="21" height="20" width="30" negated="false">
+              <position x="820" y="400"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="20"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Stop_Lamp</variable>
+            </coil>
+            <contact localId="2" height="20" width="30" negated="false">
+              <position x="180" y="100"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Start_PB</variable>
+            </contact>
+            <contact localId="3" height="20" width="30" negated="false">
+              <position x="180" y="140"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Motor</variable>
+            </contact>
+            <contact localId="4" height="20" width="30" negated="true">
+              <position x="400" y="100"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="2"/><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Stop_PB</variable>
+            </contact>
+            <coil localId="5" height="20" width="30" negated="false">
+              <position x="820" y="100"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="4"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Motor</variable>
+            </coil>
+            <contact localId="8" height="20" width="30" negated="false">
+              <position x="180" y="250"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Motor</variable>
+            </contact>
+            <block localId="9" typeName="TON" instanceName="TON0" height="140" width="90" executionOrderId="0">
+              <position x="350" y="230"/>
+              <inputVariables>
+                <variable formalParameter="EN">
+                  <connectionPointIn><relPosition x="0" y="40"/><connection refLocalId="1"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN">
+                  <connectionPointIn><relPosition x="0" y="80"/><connection refLocalId="8"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn><relPosition x="0" y="120"/><connection refLocalId="10"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="ENO"><connectionPointOut><relPosition x="90" y="40"/></connectionPointOut></variable>
+                <variable formalParameter="Q"><connectionPointOut><relPosition x="90" y="80"/></connectionPointOut></variable>
+                <variable formalParameter="ET"><connectionPointOut><relPosition x="90" y="120"/></connectionPointOut></variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="10" height="40" width="70" negated="false">
+              <position x="240" y="290"/>
+              <connectionPointOut><relPosition x="70" y="20"/></connectionPointOut>
+              <expression>T#3s</expression>
+            </inVariable>
+            <coil localId="11" height="20" width="30" negated="false">
+              <position x="820" y="250"/>
+              <connectionPointIn><relPosition x="0" y="10"/><connection refLocalId="9" formalParameter="Q"/></connectionPointIn>
+              <connectionPointOut><relPosition x="30" y="10"/></connectionPointOut>
+              <variable>Alarm_Lamp</variable>
+            </coil>
+          </LD>
+        </body>
+      </pou>
+    </pous>
+  </types>
+</project>

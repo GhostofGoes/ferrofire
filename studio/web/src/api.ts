@@ -12,10 +12,24 @@ export interface Diagram {
   blocks: Block[];
   wires: Wire[];
   publish?: string[];
+  programs?: Record<string, Program>;
 }
+/** A ladder program as the server sends it (docs/ladder.md): variables and rungs, each rung a list of series elements. */
+export interface LadderVar { name: string; address?: string; type: "BOOL" | "INT"; init?: number; desc?: string }
+export type Operand = number | string;
+export type Node =
+  | { contact: string; nc?: boolean }
+  | { coil: string; mode?: "normal" | "set" | "reset" }
+  | { timer: "TON" | "TOF" | "TP"; instance: string; preset_ms: number }
+  | { counter: "CTU" | "CTD"; instance: string; preset: number; reset?: string }
+  | { compare: string; a: Operand; b: Operand }
+  | { move: Operand; to: string }
+  | { math: "ADD" | "SUB" | "MUL" | "DIV"; a: Operand; b: Operand; to: string }
+  | { parallel: Node[][] };
+export interface Program { vars: LadderVar[]; rungs: Node[][] }
 export interface PortInfo { name: string; dir: "In" | "Out" | "Terminal"; kind: "Signal" | "Electrical" | "Fluid"; optional: boolean }
 export type Ports = Record<string, PortInfo[]>;
-export interface Issue { block: string | null; port: string | null; message: string }
+export interface Issue { block: string | null; port: string | null; message: string; severity?: string }
 export interface ParamSpec { name: string; required: boolean; kind: "Num" | "Const" | "Text" | "Expr" | "List" | "Points" }
 export interface BlockType { name: string; group: string; doc: string; ports: PortInfo[]; params: ParamSpec[]; /** a drawing hint: `bar` for a bus */ shape?: "bar" }
 export type Layout = "one_line" | "layered" | "flow" | "geographic" | "subsystem" | "force";
@@ -30,6 +44,8 @@ export type Op =
   | { op: "move"; id: string; at: [number, number] }
   | { op: "connect"; from: string; to: string }
   | { op: "disconnect"; from: string; to: string }
+  | { op: "set_program"; name: string; program: Program }
+  | { op: "import_tc6"; xml: string; into?: string }
   | ({ op: "arrange" } & ArrangeReq);
 export interface TagInfo { tag: string; kind: "analog" | "binary"; writable: boolean; min: number | null; max: number | null; refused: string | null }
 export interface Trace { t: number[]; series: Record<string, number[]>; refused: string[] }
@@ -70,6 +86,8 @@ export interface RunEvent {
   ports: Record<string, number>;
   /** whether the run drives hardware: `armed` writes outputs, `disarming` waits for a device that is down, `disarmed` holds their safe values */
   hardware: "off" | "armed" | "disarming" | "disarmed";
+  /** per plc block: variables, timer/counter members and `P.pw.<path>` power (docs/ladder.md); absent without a plc */
+  ladder?: Record<string, number>;
   stopped: string | null;
 }
 /** One hardware block as the read-only check found it (`POST /api/diagrams/{name}/hardware/check`). */

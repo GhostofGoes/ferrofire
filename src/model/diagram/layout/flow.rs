@@ -14,7 +14,7 @@ type End = (usize, Option<bool>, bool);
 fn end(d: &Diagram, by_id: &HashMap<&str, usize>, s: &str) -> Option<End> {
     let (b, port) = s.split_once('.')?;
     let i = *by_id.get(b)?;
-    let ports = block_ports(&d.blocks[i]).ok()?;
+    let ports = block_ports(d, &d.blocks[i]).ok()?;
     let fluid = |n: &str| {
         ports
             .iter()

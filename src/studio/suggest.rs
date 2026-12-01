@@ -109,7 +109,7 @@ pub fn param_names(
     }
     let mut v: Vec<String> = d.params.iter().map(|(k, _)| k.clone()).collect();
     v.extend(
-        (diagram::block_ports(b).unwrap_or_default().into_iter())
+        (diagram::block_ports(d, b).unwrap_or_default().into_iter())
             .filter(|(_, p)| p.dir == Dir::In)
             .map(|(n, _)| n),
     );

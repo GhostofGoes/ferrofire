@@ -202,7 +202,7 @@ e2e-up: web   # start the release studio for browser tests: container ff-e2e on 
 	$(IN) cargo build --release
 	-docker stop ff-e2e >/dev/null 2>&1
 	docker run -d --rm --name ff-e2e --platform $(PLATFORM) -p 127.0.0.1:17654:7654 -v $(CURDIR):/src $(VOLMNT) -w /src $(IMAGE) \
-	  sh -c 'mkdir -p /tmp/e2e && cp models/ieee9.yaml models/lock-and-dam.yaml /tmp/e2e/ && exec target-linux/release/ferrofire studio --dir /tmp/e2e --listen 0.0.0.0:7654 --token e2e' >/dev/null
+	  sh -c 'mkdir -p /tmp/e2e && cp models/ieee9.yaml models/lock-and-dam.yaml models/tank-start-stop.yaml /tmp/e2e/ && exec target-linux/release/ferrofire studio --dir /tmp/e2e --listen 0.0.0.0:7654 --token e2e' >/dev/null
 	n=0; until curl -sf http://127.0.0.1:17654/ >/dev/null; do n=$$((n+1)); [ $$n -lt 60 ] || { docker logs ff-e2e; docker stop ff-e2e; exit 1; }; sleep 1; done
 e2e-down:   # stop the e2e studio container (fine if none runs)
 	-docker stop ff-e2e >/dev/null 2>&1

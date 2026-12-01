@@ -118,4 +118,14 @@ describe("App", () => {
     await click("Run live");
     expect(h.api).toHaveBeenCalledWith("POST", "/api/diagrams/a/run", {});
   });
+
+  it("a warning-only validate result still reads valid", async () => {
+    h.api.mockImplementation(async (_m: string, p: string) => {
+      if (p === "/api/blocks") return [];
+      if (p === "/api/diagrams") return list;
+      return { diagram: dg, rev: 1, ports: {}, issues: [{ block: null, port: null, message: "program `p` is unused", severity: "warning" }] };
+    });
+    await change(host.querySelector("select")!, "a", HTMLSelectElement.prototype);
+    expect(host.querySelector(".pill")!.textContent).toBe("valid");
+  });
 });

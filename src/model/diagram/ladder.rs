@@ -1,0 +1,996 @@
+//! Ladder logic: the `programs` data of a diagram, the `plc` block's ports and its checks. Behaviour follows IEC 61131-3
+//! and PLCopen only (no OpenPLC code). `lower` turns each plc block into the v1 states and expression outputs that run
+//! its scan.
+
+use super::signal::{follow, ode, out_def, INSTANT};
+use super::{is_id, num, text, Block, Diagram, Dir, Doc, Drivers, Port, PortKind};
+use crate::model::{Default_, InputDef, Kind};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+/// One ladder program: its variables and its rungs, top to bottom.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    #[serde(deserialize_with = "vars_of")]
+    pub vars: Vec<Var>,
+    pub rungs: Vec<Rung>,
+}
+
+/// The variables, with a parse error saying which one (by position) it is in.
+fn vars_of<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Var>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Vec<Var>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of variables")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Var>, A::Error> {
+            let mut out = vec![];
+            while let Some(v) = seq
+                .next_element()
+                .map_err(|e| de::Error::custom(format!("variable {}: {e}", out.len())))?
+            {
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(V)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Var {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(rename = "type")]
+    pub ty: VarType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<f64>,
+    /// Free-text description; carried through TC6 as the variable's `documentation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum VarType {
+    #[serde(rename = "BOOL")]
+    Bool,
+    #[serde(rename = "INT")]
+    Int,
+}
+
+/// A rung is a list of series elements.
+pub type Rung = Vec<Node>;
+
+/// A variable name (`start`, `t1.Q`) or a number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Operand {
+    Num(f64),
+    Var(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoilMode {
+    Normal,
+    Set,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TimerKind {
+    Ton,
+    Tof,
+    Tp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CounterKind {
+    Ctu,
+    Ctd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum MathOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// One element of a rung; each variant is told apart by its first key (see the `Deserialize` impl below).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Node {
+    Contact(Contact),
+    Coil(Coil),
+    Timer(Timer),
+    Counter(Counter),
+    Compare(Compare),
+    Move(Move),
+    Math(Math),
+    Parallel(Parallel),
+}
+
+/// A map whose first key was already read: replays it, then the rest of `inner`.
+struct Rest<'a, A> {
+    first: Option<&'a str>,
+    inner: A,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for Rest<'_, A> {
+    type Error = A::Error;
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        match self.first.take() {
+            Some(k) => seed.deserialize(k.into_deserializer()).map(Some),
+            None => self.inner.next_key_seed(seed),
+        }
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.inner.next_value_seed(seed)
+    }
+}
+
+/// The element a rung map starting with `key` holds.
+fn node_of<'de, D: Deserializer<'de>>(key: &str, rest: D) -> Result<Node, D::Error> {
+    match key {
+        "contact" => Contact::deserialize(rest).map(Node::Contact),
+        "coil" => Coil::deserialize(rest).map(Node::Coil),
+        "timer" => Timer::deserialize(rest).map(Node::Timer),
+        "counter" => Counter::deserialize(rest).map(Node::Counter),
+        _ => box_of(key, rest),
+    }
+}
+
+/// The rest of `node_of`: the box elements and the branch.
+fn box_of<'de, D: Deserializer<'de>>(key: &str, rest: D) -> Result<Node, D::Error> {
+    match key {
+        "compare" => Compare::deserialize(rest).map(Node::Compare),
+        "move" => Move::deserialize(rest).map(Node::Move),
+        "math" => Math::deserialize(rest).map(Node::Math),
+        "parallel" => Parallel::deserialize(rest).map(Node::Parallel),
+        _ => Err(de::Error::custom(format!(
+            "unknown rung element `{key}` (expected contact, coil, timer, counter, compare, move, math or parallel)"
+        ))),
+    }
+}
+
+const KEYS: [&str; 8] = [
+    "contact", "coil", "timer", "counter", "compare", "move", "math", "parallel",
+];
+
+/// A map whose first key is not the element's own (a `timer` sent as `instance` first): the map from HTTP and MCP
+/// arrives key-sorted, so buffer it and pick the element by whichever of its keys is one of `KEYS`. Only this path
+/// goes through a JSON value, which reads YAML scalars like `n` as booleans; the streaming path keeps their types.
+fn buffered<'de, A: MapAccess<'de>>(first: &str, mut map: A) -> Result<Node, A::Error> {
+    let mut m = serde_json::Map::new();
+    m.insert(first.into(), map.next_value()?);
+    while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+        m.insert(k, v);
+    }
+    let Some(key) = KEYS.into_iter().find(|k| m.contains_key(*k)) else {
+        return Err(de::Error::custom(format!(
+            "unknown rung element `{first}` (expected contact, coil, timer, counter, compare, move, math or parallel)"
+        )));
+    };
+    node_of(key, serde_json::Value::Object(m))
+        .map_err(|e| de::Error::custom(format!("`{key}` element: {e}")))
+}
+
+struct NodeVisitor;
+
+impl<'de> Visitor<'de> for NodeVisitor {
+    type Value = Node;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a rung element (a map starting with contact, coil, timer, counter, compare, move, math or parallel)")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
+        let key: String = map
+            .next_key()?
+            .ok_or_else(|| de::Error::custom("rung element is an empty map"))?;
+        if !KEYS.contains(&key.as_str()) {
+            return buffered(&key, map);
+        }
+        let at = |e: A::Error| de::Error::custom(format!("`{key}` element: {e}"));
+        let rest = MapAccessDeserializer::new(Rest {
+            first: Some(&key),
+            inner: map,
+        });
+        node_of(&key, rest).map_err(at)
+    }
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Node, D::Error> {
+        d.deserialize_map(NodeVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact {
+    pub contact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nc: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coil {
+    pub coil: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CoilMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timer {
+    pub timer: TimerKind,
+    pub instance: String,
+    pub preset_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Counter {
+    pub counter: CounterKind,
+    pub instance: String,
+    pub preset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compare {
+    pub compare: String,
+    pub a: Operand,
+    pub b: Operand,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Move {
+    #[serde(rename = "move")]
+    pub from: Operand,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Math {
+    pub math: MathOp,
+    pub a: Operand,
+    pub b: Operand,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parallel {
+    pub parallel: Vec<Rung>,
+}
+
+pub fn is_plc(ty: &str) -> bool {
+    ty == "plc"
+}
+
+/// Where an address puts a variable.
+#[derive(PartialEq)]
+enum Place {
+    In,
+    Out,
+    Mem,
+}
+
+fn digits(s: &str, max: u32) -> bool {
+    s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|n| n <= max)
+}
+
+/// Whether `tail` is in range for size letter `X` (bit `byte.bit`) or `W` (word).
+fn size(letter: u8, tail: &str) -> bool {
+    match letter {
+        b'X' => tail
+            .split_once('.')
+            .is_some_and(|(a, b)| digits(a, 127) && digits(b, 7)),
+        b'W' => digits(tail, 1023),
+        _ => false,
+    }
+}
+
+/// `%IX0.0`-`%IX127.7`, `%QX` likewise, `%IW0`-`%IW1023`, `%QW` likewise; `%MX` and `%MW` are internal. Anything else
+/// (`%MD`, `%ML`, ...) is unsupported.
+fn place(addr: &str) -> Option<Place> {
+    let rest = addr.strip_prefix('%')?;
+    let (kind, tail) = (rest.as_bytes().get(..2)?, rest.get(2..)?);
+    let ok = size(kind[1], tail);
+    let place = match kind[0] {
+        b'I' => Place::In,
+        b'Q' => Place::Out,
+        b'M' => Place::Mem,
+        _ => return None,
+    };
+    ok.then_some(place)
+}
+
+/// Whether `addr` is an address this module supports (the same rule the checks use); TC6 import refuses the rest.
+pub(super) fn address_ok(addr: &str) -> bool {
+    place(addr).is_some()
+}
+
+/// The ports a program shows: each `%I` variable an input, each `%Q` variable an output, in declaration order. The
+/// `Port.name` is the placeholder `"var"`; the variable's name is the tuple key, so read that.
+pub fn ext_ports(p: &Program) -> Vec<(String, Port)> {
+    let port = |dir| Port {
+        name: "var",
+        dir,
+        kind: PortKind::Signal,
+        optional: false,
+    };
+    (p.vars.iter())
+        .filter_map(|v| match place(v.address.as_deref()?)? {
+            Place::In => Some((v.name.clone(), port(Dir::In))),
+            Place::Out => Some((v.name.clone(), port(Dir::Out))),
+            Place::Mem => None,
+        })
+        .collect()
+}
+
+/// The program a plc block names, if it exists.
+pub(super) fn program_of<'a>(d: &'a Diagram, b: &Block) -> Option<&'a Program> {
+    d.programs.get(text(b, "program")?)
+}
+
+/// Every node of `rung` and of its branches, outer first.
+fn walk<'a>(
+    rung: &'a [Node],
+    f: &mut impl FnMut(&'a Node) -> Result<(), String>,
+) -> Result<(), String> {
+    for n in rung {
+        f(n)?;
+        if let Node::Parallel(p) = n {
+            p.parallel.iter().try_for_each(|r| walk(r, f))?;
+        }
+    }
+    Ok(())
+}
+
+/// A variable's address and `init` fit its type.
+fn var_ok(v: &Var) -> Result<(), String> {
+    if let Some(a) = v.address.as_deref().filter(|a| place(a).is_none()) {
+        return Err(format!(
+            "address `{a}` is not supported (use %IX, %QX, %IW, %QW, %MX or %MW in range)"
+        ));
+    }
+    if let Some(a) = v.address.as_deref() {
+        // `place` accepted it, so byte 2 is `X` or `W`
+        if (a.as_bytes()[2] == b'X') != (v.ty == VarType::Bool) {
+            return Err(format!(
+                "address `{a}` does not fit type {:?} (X is BOOL, W is INT)",
+                v.ty
+            ));
+        }
+    }
+    match v.init.filter(|&x| !init_fits(v.ty, x)) {
+        Some(x) => Err(format!(
+            "init {x} is not a valid {:?} (BOOL 0 or 1, INT a whole number in -32768..32767)",
+            v.ty
+        )),
+        None => Ok(()),
+    }
+}
+
+fn init_fits(ty: VarType, x: f64) -> bool {
+    match ty {
+        VarType::Bool => x == 0.0 || x == 1.0,
+        VarType::Int => x.fract() == 0.0 && (-32768.0..=32767.0).contains(&x),
+    }
+}
+
+/// What a rung may name: the variables and the timer (`true`) and counter instances of one program.
+struct Scope<'a> {
+    vars: Vec<&'a str>,
+    /// Variables at an `%I` address: read only.
+    inputs: Vec<&'a str>,
+    inst: BTreeMap<&'a str, bool>,
+}
+
+impl<'a> Scope<'a> {
+    /// The variables of `p`, each valid and declared once.
+    fn vars(p: &'a Program) -> Result<Vec<&'a str>, String> {
+        let mut seen: Vec<&str> = vec![];
+        for v in &p.vars {
+            let err = |m: String| Err(format!("variable `{}`: {m}", v.name));
+            if !is_id(&v.name) {
+                return err("name must match [a-z][a-z0-9_]*".into());
+            }
+            if seen.contains(&v.name.as_str()) {
+                return err("declared twice".into());
+            }
+            if v.name == "pw" {
+                return err("`pw` is reserved for the live power keys".into());
+            }
+            seen.push(&v.name);
+            var_ok(v).map_err(|m| format!("variable `{}`: {m}", v.name))?;
+        }
+        Ok(seen)
+    }
+
+    /// The instances named by the nodes of `rung`, each a valid name used once.
+    fn instances(&mut self, rung: &'a [Node]) -> Result<(), String> {
+        walk(rung, &mut |n| {
+            let (name, timer) = match n {
+                Node::Timer(t) => (t.instance.as_str(), true),
+                Node::Counter(c) => (c.instance.as_str(), false),
+                _ => return Ok(()),
+            };
+            if name == "pw" {
+                return Err("instance name `pw` is reserved for the live power keys".into());
+            }
+            if !is_id(name) || self.vars.contains(&name) || self.inst.insert(name, timer).is_some()
+            {
+                return Err(format!("instance name `{name}` is invalid or already used"));
+            }
+            Ok(())
+        })
+    }
+
+    fn bad(n: &str) -> Result<(), String> {
+        Err(format!("`{n}` is not a variable of this program"))
+    }
+
+    /// A variable, or `instance.member` of a timer (Q, ET) or counter (Q, CV).
+    fn read(&self, n: &str) -> Result<(), String> {
+        let member = |(i, m): (&str, &str)| match self.inst.get(i) {
+            Some(true) => matches!(m, "Q" | "ET"),
+            Some(false) => matches!(m, "Q" | "CV"),
+            None => false,
+        };
+        match self.vars.contains(&n) || n.split_once('.').is_some_and(member) {
+            true => Ok(()),
+            false => Self::bad(n),
+        }
+    }
+
+    fn write(&self, n: &str) -> Result<(), String> {
+        match (self.vars.contains(&n), self.inputs.contains(&n)) {
+            (true, false) => Ok(()),
+            (true, true) => Err(format!("`{n}` is an input (%I) and cannot be written")),
+            _ => Self::bad(n),
+        }
+    }
+
+    fn operand(&self, o: &Operand) -> Result<(), String> {
+        match o {
+            Operand::Var(n) => self.read(n),
+            Operand::Num(x) => finite(*x),
+        }
+    }
+
+    fn compare(&self, c: &Compare) -> Result<(), String> {
+        use super::signal::OPS;
+        match OPS.contains(&c.compare.as_str()) {
+            true => self.operand(&c.a).and(self.operand(&c.b)),
+            false => Err(format!(
+                "compare `{}` is not one of {}",
+                c.compare,
+                OPS.join(" ")
+            )),
+        }
+    }
+
+    fn node(&self, n: &Node) -> Result<(), String> {
+        match n {
+            Node::Contact(c) => self.read(&c.contact),
+            Node::Coil(c) => self.write(&c.coil),
+            Node::Timer(t) => finite(t.preset_ms),
+            Node::Counter(c) => finite(c.preset)
+                .and(nonneg(c.preset))
+                .and(c.reset.as_deref().map_or(Ok(()), |r| self.read(r))),
+            Node::Compare(c) => self.compare(c),
+            Node::Move(m) => self.operand(&m.from).and(self.write(&m.to)),
+            Node::Math(m) => self
+                .operand(&m.a)
+                .and(self.operand(&m.b))
+                .and(self.write(&m.to)),
+            Node::Parallel(_) => Ok(()),
+        }
+    }
+}
+
+fn nonneg(x: f64) -> Result<(), String> {
+    match (x >= 0.0, x.fract() == 0.0 && x <= 32767.0) {
+        (false, _) => Err(format!("counter preset {x} is negative")),
+        (_, false) => Err(format!(
+            "counter preset {x} must be a whole number in 0..32767"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn finite(x: f64) -> Result<(), String> {
+    match x.is_finite() {
+        true => Ok(()),
+        false => Err(format!("{x} is not a finite number")),
+    }
+}
+
+/// Checks the plc block `b`: its program exists, its scan is a whole number of steps, its variables and every rung
+/// are valid. Errors read `block.program.rung N: ...`.
+pub(super) fn check(d: &Diagram, b: &Block) -> Result<(), String> {
+    let name = text(b, "program").unwrap_or_default();
+    let Some(p) = d.programs.get(name) else {
+        return Err(format!("block {}: program `{name}` is not defined", b.id));
+    };
+    if num(b, "scan").is_some_and(|s| s.fract() != 0.0 || s < 1.0) {
+        return Err(format!(
+            "block {}: param `scan` must be a whole number of at least 1",
+            b.id
+        ));
+    }
+    let at = format!("{}.{name}", b.id);
+    let mut scope = Scope {
+        vars: Scope::vars(p).map_err(|e| format!("{at}: {e}"))?,
+        inputs: (p.vars.iter())
+            .filter(|v| v.address.as_deref().and_then(place) == Some(Place::In))
+            .map(|v| v.name.as_str())
+            .collect(),
+        inst: BTreeMap::new(),
+    };
+    for (i, rung) in p.rungs.iter().enumerate() {
+        let on = |e: String| format!("{at}.rung {}: {e}", i + 1);
+        scope.instances(rung).map_err(on)?;
+    }
+    for (i, rung) in p.rungs.iter().enumerate() {
+        walk(rung, &mut |n| scope.node(n)).map_err(|e| format!("{at}.rung {}: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
+// ---- scan lowering ------------------------------------------------------------------------------------------------
+
+/// What the studio shows live for every plc block of `d`, as (key, model symbol): `P.<var>` for each variable,
+/// `P.<inst>.Q|ET` for each timer, `P.<inst>.Q|CV` for each counter and `P.pw.<path>` for the power leaving each
+/// element (paths as in `Scan::series`). The symbols are the ones `plc` lowers.
+pub fn live(d: &Diagram) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for b in d.blocks.iter().filter(|b| is_plc(&b.ty)) {
+        if let Some(p) = program_of(d, b) {
+            live_block(&b.id, p, &mut out);
+        }
+    }
+    out
+}
+
+fn live_block(id: &str, p: &Program, out: &mut Vec<(String, String)>) {
+    for v in &p.vars {
+        let input = v.address.as_deref().and_then(place) == Some(Place::In);
+        let held = if input { "i" } else { "v" };
+        out.push((
+            format!("{id}.{}", v.name),
+            format!("{id}.{held}.{}", v.name),
+        ));
+    }
+    for (i, rung) in p.rungs.iter().enumerate() {
+        let _ = walk(rung, &mut |n| {
+            let (name, members) = match n {
+                Node::Timer(t) => (&t.instance, ["Q", "ET"]),
+                Node::Counter(c) => (&c.instance, ["Q", "CV"]),
+                _ => return Ok(()),
+            };
+            for m in members {
+                let sym = format!("{id}.t.{name}.{}", m.to_lowercase());
+                out.push((format!("{id}.{name}.{m}"), sym));
+            }
+            Ok(())
+        });
+        live_power(id, rung, &format!("r{i}"), out);
+    }
+}
+
+/// The power key of each element of `rung` (paths below `base`) and of the elements in its legs.
+fn live_power(id: &str, rung: &[Node], base: &str, out: &mut Vec<(String, String)>) {
+    for (i, n) in rung.iter().enumerate() {
+        let path = format!("{base}.{i}");
+        out.push((format!("{id}.pw.{path}"), format!("{id}.pw.{path}")));
+        if let Node::Parallel(p) = n {
+            for (l, leg) in p.parallel.iter().enumerate() {
+                live_power(id, leg, &format!("{path}.{l}"), out);
+            }
+        }
+    }
+}
+
+/// A bit input latches as 0 or 1; a word input truncates toward zero and clamps to the INT range.
+fn latch(ty: VarType, sym: &str) -> String {
+    match ty {
+        VarType::Bool => format!("({sym} != 0)"),
+        VarType::Int => format!("clamp(sign({sym}) * floor(abs({sym})), -32768, 32767)"),
+    }
+}
+
+/// The solver state of one plc block: `cur` maps a variable to the symbol holding its value at this point of the scan.
+struct Scan<'a> {
+    id: &'a str,
+    cur: HashMap<String, String>,
+    /// The scan period in ms, from the block's `scan` and the file's `dt`.
+    ms: f64,
+    /// The type of each variable, for fitting a written value.
+    tys: HashMap<String, VarType>,
+    /// Every timer and counter member (`t1.acc`, `c1.cv`) kept from scan to scan as a held state.
+    held: Vec<String>,
+    writes: usize,
+    /// The scan instant symbol, 1 on the steps that run a scan.
+    scan: String,
+    doc: &'a mut Doc,
+}
+
+impl<'a> Scan<'a> {
+    /// `name`'s value now. Variable and instance names are lowercase, so lowercasing finds a member (`t1.Q` is held as
+    /// `t1.q`, `c1.CV` as `c1.cv`).
+    fn read(&self, name: &str) -> Result<&str, String> {
+        let key = name.to_lowercase();
+        (self.cur.get(&key).map(String::as_str)).ok_or(format!("`{name}` not supported yet"))
+    }
+
+    /// `name` takes the value `e` from here on; one output symbol per write keeps every expression linear in size.
+    // ponytail: one output per coil write per block; a program with thousands of rungs wants a smarter pass.
+    fn write(&mut self, name: &str, e: String) {
+        let sym = self.emit(name, e);
+        self.cur.insert(name.into(), sym);
+    }
+
+    /// A new output symbol `P.w.<tag>.<n>` holding `e`, so later elements name it instead of inlining `e`.
+    fn emit(&mut self, tag: &str, e: String) -> String {
+        self.writes += 1;
+        let sym = format!("{}.w.{tag}.{}", self.id, self.writes);
+        (self.doc.outputs.0).push((sym.clone(), out_def(Kind::Analog, e)));
+        sym
+    }
+
+    /// The elements of `nodes` in series, power flowing in as `p`; returns the power out. Element `i` has the path
+    /// `{base}.{i}` and its power out is published as `P.pw.<path>`.
+    fn series(&mut self, nodes: &'a [Node], p: String, base: &str) -> Result<String, String> {
+        let mut p = p;
+        for (i, n) in nodes.iter().enumerate() {
+            let path = format!("{base}.{i}");
+            let out = self.node(n, p, &path)?;
+            p = self.power(&path, out);
+        }
+        Ok(p)
+    }
+
+    /// The power leaving the element at `path`, as a symbol so later elements name it instead of inlining it.
+    fn power(&mut self, path: &str, out: String) -> String {
+        let live = self.emit("pw", out);
+        let (held, scan) = (format!("{}.pw.{path}", self.id), &self.scan);
+        let target = format!("({scan} != 0 ? {live} : {held})");
+        follow(self.doc, &held, "0".into(), target, INSTANT.into());
+        live
+    }
+
+    fn coil(&mut self, c: &'a Coil, p: String) -> Result<String, String> {
+        // set and reset keep the old value when power is false; IEC 61131-3 coil clause: unverified
+        let old = self.read(&c.coil)?;
+        let e = match c.mode.unwrap_or(CoilMode::Normal) {
+            CoilMode::Normal => format!("({p})"),
+            CoilMode::Set => format!("(({p}) ? 1 : {old})"),
+            CoilMode::Reset => format!("(({p}) ? 0 : {old})"),
+        };
+        self.write(&c.coil, e);
+        Ok(p)
+    }
+
+    /// Each timer and counter of `rung`: its members start as the previous scan's held values, so rungs above it read
+    /// those.
+    fn register_boxes(&mut self, rung: &[Node]) {
+        let _ = walk(rung, &mut |n| {
+            let (i, members): (&str, &[&str]) = match n {
+                Node::Timer(t) if t.timer == TimerKind::Tp => {
+                    (&t.instance, &["acc", "q", "et", "in"])
+                }
+                Node::Timer(t) => (&t.instance, &["acc", "q", "et"]),
+                Node::Counter(c) => (&c.instance, &["cv", "q", "in"]),
+                _ => return Ok(()),
+            };
+            for k in members {
+                let key = format!("{i}.{k}");
+                self.cur.insert(key.clone(), format!("{}.t.{key}", self.id));
+                self.held.push(key);
+            }
+            Ok(())
+        });
+    }
+
+    /// One scan of `rungs`, top to bottom; errors name `at.rung N`.
+    fn solve(&mut self, rungs: &'a [Rung], at: &str) -> Result<(), String> {
+        rungs.iter().for_each(|r| self.register_boxes(r));
+        for (i, rung) in rungs.iter().enumerate() {
+            let on = |e| format!("{at}.rung {}: {e}", i + 1);
+            self.series(rung, "1".into(), &format!("r{i}"))
+                .map_err(on)?;
+        }
+        Ok(())
+    }
+
+    /// Every timer and counter member keeps its end-of-scan value until the next scan instant.
+    fn keep_boxes(&mut self, scan: &str) {
+        for key in std::mem::take(&mut self.held) {
+            let held = format!("{}.t.{key}", self.id);
+            let target = format!("({scan} != 0 ? {} : {held})", self.cur[&key]);
+            follow(self.doc, &held, "0".into(), target, INSTANT.into());
+        }
+    }
+
+    /// A timer box (IEC 61131-3 timers, 3rd ed. 2013, clause 6.6.3.5: unverified), power in `p`, power out `Q`.
+    /// Time counts in whole scans (`acc`), so `PT` rounds up to the next scan and the first true scan counts 1.
+    /// `ET` is `acc` scans in ms, capped at `PT`; with `PT <= 0` it stays 0.
+    fn timer(&mut self, t: &Timer, p: &str) -> String {
+        let i = &t.instance;
+        let m = |s: &Self, k: &str| s.cur[&format!("{i}.{k}")].clone();
+        let (acc, q) = (m(self, "acc"), m(self, "q"));
+        let (ms, pt) = (format!("{:?}", self.ms), format!("({:?})", t.preset_ms));
+        let (acc_next, q_next) = match t.timer {
+            // TON: counts while the input is true and clears when it drops; Q once the count reaches PT
+            TimerKind::Ton => (
+                format!("(({p}) ? {acc} + 1 : 0)"),
+                format!("(({p}) && ACC * {ms} >= {pt})"),
+            ),
+            // TOF: Q at once; after the input drops it counts (only while Q) and Q clears when the count reaches PT
+            TimerKind::Tof => (
+                format!("(({p}) ? 0 : ({q} != 0 ? {acc} + 1 : {acc}))"),
+                format!("(({p}) || ({q} != 0 && ACC * {ms} < {pt}))"),
+            ),
+            // TP: a rising input starts a pulse of PT (none when PT <= 0); the input is ignored until it ends
+            TimerKind::Tp => {
+                let rise = format!("(({p}) && {} == 0)", m(self, "in"));
+                (
+                    format!("({q} != 0 ? {acc} + 1 : ({rise} ? 0 : (({p}) ? {acc} : 0)))"),
+                    format!("({q} != 0 ? ACC * {ms} < {pt} : ({rise} && {pt} > 0))"),
+                )
+            }
+        };
+        let acc_sym = self.emit(&format!("{i}.acc"), acc_next);
+        let q_sym = self.emit(&format!("{i}.q"), q_next.replace("ACC", &acc_sym));
+        let et = format!("min({acc_sym} * {ms}, max({pt}, 0))");
+        let et_sym = self.emit(&format!("{i}.et"), et);
+        let mut set = vec![("acc", acc_sym), ("q", q_sym.clone()), ("et", et_sym)];
+        if t.timer == TimerKind::Tp {
+            set.push(("in", self.emit(&format!("{i}.in"), format!("({p})"))));
+        }
+        for (k, sym) in set {
+            self.cur.insert(format!("{i}.{k}"), sym);
+        }
+        q_sym
+    }
+
+    /// A number or a variable's value now, as an expression.
+    fn operand(&self, o: &Operand) -> Result<String, String> {
+        match o {
+            Operand::Num(x) => Ok(format!("({x:?})")),
+            Operand::Var(n) => self.read(n).map(str::to_string),
+        }
+    }
+
+    /// `to` becomes `src` fitted to its type while the power `p` (and `guard`, if any) is true, else it keeps its
+    /// value; the power passes through. A bit takes `src != 0`; a word truncates toward zero and wraps modulo 2^16
+    /// into -32768..32767 (as a C implementation does; IEC 61131-3 leaves overflow to the implementation: unverified).
+    fn assign(
+        &mut self,
+        to: &str,
+        p: &str,
+        guard: Option<String>,
+        src: impl FnOnce(&Self) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let old = self.read(to)?.to_string();
+        let v = self.emit("val", src(self)?);
+        let fit = match self.tys[to] {
+            VarType::Bool => format!("({v} != 0)"),
+            VarType::Int => {
+                let t = format!("(sign({v}) * floor(abs({v})))");
+                format!("((({t} + 32768) % 65536 + 65536) % 65536 - 32768)")
+            }
+        };
+        let run = guard.map_or(format!("({p})"), |g| format!("(({p}) && {g})"));
+        self.write(to, format!("({run} ? {fit} : {old})"));
+        Ok(p.to_string())
+    }
+
+    /// MATH box (IEC 61131-3 arithmetic functions, 3rd ed. 2013, clause 6.6.2: unverified). DIV truncates toward zero
+    /// and, with `b == 0`, leaves the destination unchanged (settled; the standard leaves it open: unverified).
+    fn math(&mut self, m: &Math, p: String) -> Result<String, String> {
+        let (a, b) = (self.operand(&m.a)?, self.operand(&m.b)?);
+        let (op, guard) = match m.math {
+            MathOp::Add => ("+", None),
+            MathOp::Sub => ("-", None),
+            MathOp::Mul => ("*", None),
+            MathOp::Div => ("/", Some(format!("{b} != 0"))),
+        };
+        self.assign(&m.to, &p, guard, |_| Ok(format!("({a} {op} {b})")))
+    }
+
+    /// A counter box (IEC 61131-3 counters, 3rd ed. 2013, clause 6.6.3.6: unverified), power in `CU` (CTU) or `CD`
+    /// (CTD), power out `Q`; `reset` is `R` for CTU and `LD` for CTD. A rising edge counts once per scan. CTU counts up
+    /// to `PV` (`Q` at `PV`), reset wins and clears; CTD counts down to 0 (`Q` at 0), load wins and sets `PV`.
+    /// A CTD with no `reset` is never loaded and stays at 0.
+    fn counter(&mut self, c: &Counter, p: &str) -> Result<String, String> {
+        let i = &c.instance;
+        let m = |s: &Self, k: &str| s.cur[&format!("{i}.{k}")].clone();
+        let (cv, prev) = (m(self, "cv"), m(self, "in"));
+        let pv = format!("({:?})", c.preset);
+        let flag = match &c.reset {
+            Some(r) => format!("({} != 0)", self.read(r)?),
+            None => "0".into(),
+        };
+        let rise = format!("(({p}) && {prev} == 0)");
+        let (cv_next, q_next) = match c.counter {
+            CounterKind::Ctu => (
+                format!("({flag} ? 0 : ({rise} ? min({cv} + 1, {pv}) : {cv}))"),
+                format!("CV >= {pv}"),
+            ),
+            CounterKind::Ctd => (
+                format!("({flag} ? {pv} : ({rise} ? max({cv} - 1, 0) : {cv}))"),
+                "CV <= 0".to_string(),
+            ),
+        };
+        let cv_sym = self.emit(&format!("{i}.cv"), cv_next);
+        let q_sym = self.emit(&format!("{i}.q"), q_next.replace("CV", &cv_sym));
+        let prev_sym = self.emit(&format!("{i}.in"), format!("({p})"));
+        for (k, sym) in [("cv", cv_sym), ("q", q_sym.clone()), ("in", prev_sym)] {
+            self.cur.insert(format!("{i}.{k}"), sym);
+        }
+        Ok(q_sym)
+    }
+
+    fn contact(&self, c: &Contact, p: String) -> Result<String, String> {
+        let op = if c.nc == Some(true) { "==" } else { "!=" };
+        Ok(format!("(({p}) && ({} {op} 0))", self.read(&c.contact)?))
+    }
+
+    fn compare(&self, c: &Compare, p: String) -> Result<String, String> {
+        let (a, b) = (self.operand(&c.a)?, self.operand(&c.b)?);
+        Ok(format!("(({p}) && ({a} {} {b}))", c.compare))
+    }
+
+    /// A branch carries the power in; the power out is any branch's (IEC 61131-3 LD branch: unverified).
+    /// Leg `l` of the parallel at `path` is a series with base `{path}.{l}`.
+    fn parallel(&mut self, par: &'a Parallel, p: String, path: &str) -> Result<String, String> {
+        let outs = (par.parallel.iter().enumerate()).map(|(l, r)| {
+            let leg = format!("{path}.{l}");
+            self.series(r, p.clone(), &leg)
+        });
+        let outs: Vec<String> = outs.collect::<Result<_, _>>()?;
+        // `series` gives the join its own symbol: inlining it would double the power string per group in series
+        Ok(format!("({})", outs.join(" || ")))
+    }
+
+    fn node(&mut self, n: &'a Node, p: String, path: &str) -> Result<String, String> {
+        match n {
+            Node::Contact(c) => self.contact(c, p),
+            Node::Coil(c) => self.coil(c, p),
+            Node::Parallel(par) => self.parallel(par, p, path),
+            Node::Timer(t) => Ok(self.timer(t, &p)),
+            Node::Counter(c) => self.counter(c, &p),
+            Node::Compare(c) => self.compare(c, p),
+            Node::Move(m) => self.assign(&m.to, &p, None, |s| s.operand(&m.from)),
+            Node::Math(m) => self.math(m, p),
+        }
+    }
+}
+
+/// Lowers every plc block: an integer step counter, the scan instant, each input latched, each other variable a state
+/// holding its value from the last scan, and each `%Q` variable an output symbol. Rungs read a variable's held
+/// (previous-scan) value until a coil writes it, then that coil's symbol, so rung order decides what each sees.
+/// The `expr` language needed nothing beyond `?:`, `floor`, `clamp`, `sign`, `abs`, `%`, comparisons and `&&`/`||`.
+pub(super) fn lower(d: &Diagram, drv: &Drivers, doc: &mut Doc, run: bool) -> Result<(), String> {
+    for b in d.blocks.iter().filter(|b| is_plc(&b.ty)) {
+        let p = program_of(d, b).expect("checked");
+        let at = format!("{}.{}", b.id, text(b, "program").unwrap_or_default());
+        plc(b, p, drv, doc, &at, run)?;
+    }
+    Ok(())
+}
+
+/// Declares `<id>.force.<var>` (0 or 1) and `<id>.forceval.<var>`, both defaulting to 0, and returns the wire as the
+/// latch should read it: the forced value while `force` is set.
+fn force_tags(doc: &mut Doc, id: &str, var: &str, wire: &str) -> String {
+    let (on, val) = (format!("{id}.force.{var}"), format!("{id}.forceval.{var}"));
+    for (tag, ty) in [(&on, Kind::Binary), (&val, Kind::Analog)] {
+        let def = InputDef {
+            ty,
+            is_bool: ty == Kind::Binary,
+            default: Some(Default_::N(0.0)),
+            min: None,
+            max: None,
+            units: None,
+        };
+        doc.inputs.0.push((tag.clone(), def));
+    }
+    format!("({on} != 0 ? {val} : {wire})")
+}
+
+/// Declares the latched input symbol of `v` and returns it; a run reads the wire through the force tags.
+fn latch_input(doc: &mut Doc, drv: &Drivers, id: &str, v: &Var, run: bool) -> String {
+    let wire = &drv[&format!("{id}.{}", v.name)].1;
+    let wire = match run {
+        true => force_tags(doc, id, &v.name, wire),
+        false => wire.clone(),
+    };
+    let sym = format!("{id}.i.{}", v.name);
+    let def = out_def(Kind::Analog, latch(v.ty, &wire));
+    doc.outputs.0.push((sym.clone(), def));
+    sym
+}
+
+fn plc(
+    b: &Block,
+    p: &Program,
+    drv: &Drivers,
+    doc: &mut Doc,
+    at: &str,
+    run: bool,
+) -> Result<(), String> {
+    let id = b.id.as_str();
+    // the counter gains 1 per step; its rate is baked from dt, and the half step makes the compare robust to rounding
+    // ponytail: the tick rate is baked from the file's dt, so stepping at another dt moves the scan instants
+    let (tick, scan) = (format!("{id}.s.tick"), format!("{id}.s.scan"));
+    ode(doc, &tick, "0".into(), format!("{:?}", 1.0 / doc.dt));
+    let every = num(b, "scan").unwrap_or(1.0);
+    let s_dt = doc.dt;
+    let on = format!("(floor({tick} + 0.5) % {every:?} == 0)");
+    doc.outputs
+        .0
+        .push((scan.clone(), out_def(Kind::Analog, on)));
+
+    let mut s = Scan {
+        id,
+        cur: HashMap::new(),
+        ms: (every * s_dt * 1e12).round() / 1e9,
+        tys: p.vars.iter().map(|v| (v.name.clone(), v.ty)).collect(),
+        held: vec![],
+        writes: 0,
+        scan: scan.clone(),
+        doc,
+    };
+    for v in &p.vars {
+        let sym = match v.address.as_deref().and_then(place) {
+            Some(Place::In) => latch_input(s.doc, drv, id, v, run),
+            _ => format!("{id}.v.{}", v.name),
+        };
+        s.cur.insert(v.name.clone(), sym);
+    }
+    s.solve(&p.rungs, at)?;
+    s.keep_boxes(&scan);
+    for v in &p.vars {
+        let place = v.address.as_deref().and_then(place);
+        if place != Some(Place::In) {
+            let held = format!("{id}.v.{}", v.name);
+            let next = &s.cur[&v.name];
+            let target = format!("({scan} != 0 ? {next} : {held})");
+            follow(
+                s.doc,
+                &held,
+                format!("{:?}", v.init.unwrap_or(0.0)),
+                target,
+                INSTANT.into(),
+            );
+        }
+        if place == Some(Place::Out) {
+            let e = out_def(Kind::Analog, format!("{id}.v.{}", v.name));
+            s.doc.outputs.0.push((format!("{id}.{}", v.name), e));
+        }
+    }
+    Ok(())
+}

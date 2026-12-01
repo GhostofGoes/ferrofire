@@ -4,7 +4,9 @@ use super::lessons::{self as engine, CheckResult, ScoreResult};
 use super::workspace::{Op, Shared, WsError};
 use crate::bundle::{self, Arch};
 use crate::lessons::{self, Lesson, LessonSource, Step, StepKind};
-use crate::model::diagram::{block_ports, import as case_import, to_yaml, Diagram, Dir, PortKind};
+use crate::model::diagram::{
+    block_ports, import as case_import, to_yaml, Diagram, Dir, Param, PortKind,
+};
 use crate::model::{Kind, Model, Value};
 use crate::power::case::{parse_m, parse_py};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,9 @@ pub struct Issue {
     pub block: Option<String>,
     pub port: Option<String>,
     pub message: String,
+    /// `None` is an error; `Some("warning")` does not stop the model loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<&'static str>,
 }
 
 fn is_id_char(c: char) -> bool {
@@ -63,14 +68,35 @@ fn attribute(d: &Diagram, msg: &str) -> (Option<String>, Option<String>) {
         .or_else(|| by_wire(msg, &ids))
         .or_else(|| by_token(msg, &ids))
     {
-        Some((b, p)) => (Some(b), p),
+        Some((b, p)) => {
+            // a token like `plc1.start_stop.rung` is a program name, not a port: keep the block only
+            let real = |p: &str| {
+                let blk = d.blocks.iter().find(|x| x.id == b);
+                blk.and_then(|x| block_ports(d, x).ok())
+                    .is_some_and(|ps| ps.iter().any(|(n, _)| n == p))
+            };
+            let p = p.filter(|p| real(p));
+            (Some(b), p)
+        }
         None => (None, None),
     }
 }
 
 /// Empty when the diagram loads as a model; else the first problem lowering finds.
 pub fn validate(d: &Diagram, dir: &Path) -> Vec<Issue> {
-    load(d, dir).err().into_iter().collect()
+    let unused = (d.programs.keys())
+        .filter(|n| {
+            !d.blocks.iter().any(|b| {
+                b.ty == "plc" && b.params.get("program") == Some(&Param::Text((*n).clone()))
+            })
+        })
+        .map(|n| Issue {
+            block: None,
+            port: None,
+            message: format!("program `{n}` is not used by any plc block"),
+            severity: Some("warning"),
+        });
+    load(d, dir).err().into_iter().chain(unused).collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,11 +172,21 @@ impl Source {
 /// `load` for either kind. A model that does not load gets the template's fetch command added when its data file is
 /// missing.
 pub(crate) fn load_source(s: &Source, dir: &Path) -> Result<Model, Issue> {
+    load_source_as(s, dir, false)
+}
+
+/// `load_source` for a studio run: a diagram's plc inputs also carry force tags.
+pub(crate) fn load_source_for_run(s: &Source, dir: &Path) -> Result<Model, Issue> {
+    load_source_as(s, dir, true)
+}
+
+fn load_source_as(s: &Source, dir: &Path, run: bool) -> Result<Model, Issue> {
     match s {
-        Source::Diagram(d) => load(d, dir),
+        Source::Diagram(d) => load_as(d, dir, run),
         Source::Model { name, text } => Model::load_in(text, Some(dir)).map_err(|m| Issue {
             block: None,
             port: None,
+            severity: None,
             message: match crate::templates::hint_for(text, dir, name) {
                 Some(h) => format!("{m}\n{h}"),
                 None => m,
@@ -160,12 +196,22 @@ pub(crate) fn load_source(s: &Source, dir: &Path) -> Result<Model, Issue> {
 }
 
 pub(crate) fn load(d: &Diagram, dir: &Path) -> Result<Model, Issue> {
-    Model::load_in(&to_yaml(d), Some(dir)).map_err(|message| {
+    load_as(d, dir, false)
+}
+
+fn load_as(d: &Diagram, dir: &Path, run: bool) -> Result<Model, Issue> {
+    let load = if run {
+        Model::load_for_run
+    } else {
+        Model::load_in
+    };
+    load(&to_yaml(d), Some(dir)).map_err(|message| {
         let (block, port) = attribute(d, &message);
         Issue {
             block,
             port,
             message,
+            severity: None,
         }
     })
 }
@@ -299,7 +345,7 @@ pub fn ports(d: &Diagram) -> BTreeMap<String, Vec<PortInfo>> {
         .filter_map(|b| {
             Some((
                 b.id.clone(),
-                block_ports(b).ok()?.into_iter().map(one).collect(),
+                block_ports(d, b).ok()?.into_iter().map(one).collect(),
             ))
         })
         .collect()

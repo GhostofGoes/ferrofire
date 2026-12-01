@@ -69,3 +69,37 @@ export async function settled(page: Page, sel = ".react-flow__node") {
     })
     .toBe(true);
 }
+
+/** A fresh diagram with one plc block `plc1` running an empty program `main`; returns once the studio has it. */
+export async function plcDiagram(request: APIRequestContext, name: string) {
+  await request.delete(`/api/diagrams/${name}`, { headers: json });
+  const made = await request.post("/api/diagrams", { headers: json, data: { name } });
+  expect(made.ok()).toBeTruthy();
+  const ops = [
+    { op: "add_block", id: "plc1", type: "plc", params: { program: "main" } },
+    { op: "set_program", name: "main", program: { vars: [], rungs: [] } },
+  ];
+  const r = await request.post(`/api/diagrams/${name}/ops`, { headers: json, data: { ops, base_rev: ((await made.json()) as { rev: number }).rev } });
+  expect(r.ok()).toBeTruthy();
+}
+
+/** The stored program `main` of a diagram. */
+export async function program(request: APIRequestContext, name: string) {
+  const d = (await (await request.get(`/api/diagrams/${name}`, { headers: auth })).json()) as { diagram: { programs: Record<string, unknown> } };
+  return d.diagram.programs["main"];
+}
+
+/** What `validate` says about the program itself (the plc block's own check), not about unwired ports. */
+export async function programIssues(request: APIRequestContext, name: string): Promise<string[]> {
+  const v = (await (await request.post(`/api/diagrams/${name}/validate`, { headers: json })).json()) as { issues: { message: string; severity?: string }[] };
+  return v.issues.filter((i) => i.severity !== "warning" && i.message.includes("plc1.main")).map((i) => i.message);
+}
+
+/** Open the ladder dialog of `plc1` in diagram `name`. */
+export async function openLadder(page: Page, name: string) {
+  await openEditor(page);
+  await pick(page, name);
+  await node(page, "plc1").click();
+  await page.getByRole("button", { name: "Edit ladder" }).click();
+  await expect(page.getByRole("application", { name: "Ladder editor" })).toBeVisible();
+}

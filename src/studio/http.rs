@@ -8,7 +8,7 @@ use super::workspace::{
     edit_shared, name_ok, Created, Edited, Event, EventKind, Op, Shared, Workspace, WsError,
 };
 use crate::bundle::Arch;
-use crate::model::diagram::layout;
+use crate::model::diagram::{layout, tc6};
 use crate::model::diagram::{registry, Diagram};
 use crate::templates::{self, DataMode, Template};
 use axum::body::Bytes;
@@ -70,6 +70,10 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
         .route("/api/diagrams", get(list).post(create))
         .route("/api/diagrams/{name}", get(read).put(put).delete(remove))
         .route("/api/diagrams/{name}/tags", get(tags))
+        .route(
+            "/api/diagrams/{name}/programs/{program}/tc6",
+            get(tc6_export),
+        )
         .route("/api/diagrams/{name}/ops", post(ops))
         .route("/api/diagrams/{name}/validate", post(validate))
         .route("/api/diagrams/{name}/simulate", post(simulate))
@@ -456,6 +460,22 @@ async fn validate(State(st): State<AppState>, Path(name): Path<String>) -> Res {
     let d = snapshot(&st, &name)?;
     let dir = st.cfg.dir.clone();
     ok(json!({ "issues": blocking(move || actions::validate(&d, &dir)).await? }))
+}
+
+async fn tc6_export(
+    State(st): State<AppState>,
+    Path((name, program)): Path<(String, String)>,
+) -> Result<Response, ApiErr> {
+    let d = snapshot(&st, &name)?;
+    let p = d
+        .programs
+        .get(&program)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, &format!("no program `{program}`")))?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/xml")],
+        tc6::export(&program, p),
+    )
+        .into_response())
 }
 
 async fn tags(State(st): State<AppState>, Path(name): Path<String>) -> Res {

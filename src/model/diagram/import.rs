@@ -252,5 +252,6 @@ pub fn import_case(case: &Case) -> Diagram {
         blocks: out.blocks,
         wires: out.wires,
         publish: None,
+        programs: Default::default(),
     }
 }

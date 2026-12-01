@@ -696,3 +696,59 @@ fn hints_show_reset_and_score_follow_the_lesson() {
         Err(LessonError::NotFound(_))
     ));
 }
+
+#[test]
+fn unused_program_warns() {
+    let prog = "programs:\n  p:\n    vars: []\n    rungs: []\n";
+    let v = validate(&dg(&format!("{LAG}{prog}")), Path::new("."));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].block, None);
+    assert_eq!(v[0].severity, Some("warning"));
+    assert!(v[0].message.contains("`p`"), "{}", v[0].message);
+    // an error carries no severity
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {gain: 2}}\n";
+    assert_eq!(validate(&dg(y), Path::new("."))[0].severity, None);
+    assert!(serde_json::to_value(&v[0]).unwrap()["severity"] == "warning");
+}
+
+#[test]
+fn only_unused_programs_warn() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: c, type: plc, params: {program: p}}\nprograms:\n  p:\n    vars: []\n    rungs: []\n  r:\n    vars: []\n    rungs: []\n";
+    let v = validate(&dg(y), Path::new("."));
+    let w: Vec<_> = v.iter().filter(|i| i.severity.is_some()).collect();
+    assert_eq!(w.len(), 1, "{v:?}");
+    assert!(w[0].message.contains("`r`"), "{}", w[0].message);
+    // a block of another type with a `program` param does not use it
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: g, type: gain, params: {program: p}}\nprograms:\n  p:\n    vars: []\n    rungs: []\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert!(v.iter().any(|i| i.severity == Some("warning")), "{v:?}");
+}
+
+#[test]
+fn shared_and_missing_programs() {
+    // two plc blocks sharing one program: no warning
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: a, type: plc, params: {program: p}}\n  - {id: b, type: plc, params: {program: p}}\nprograms:\n  p:\n    vars: []\n    rungs: []\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert!(v.iter().all(|i| i.severity.is_none()), "{v:?}");
+    // a plc block naming a program that does not exist: one error, and the
+    // unrelated program `q` is the only warning
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: a, type: plc, params: {program: nope}}\nprograms:\n  q:\n    vars: []\n    rungs: []\n";
+    let v = validate(&dg(y), Path::new("."));
+    let e: Vec<_> = v.iter().filter(|i| i.severity.is_none()).collect();
+    let w: Vec<_> = v.iter().filter(|i| i.severity.is_some()).collect();
+    assert_eq!(e.len(), 1, "{v:?}");
+    assert_eq!(w.len(), 1, "{v:?}");
+    assert!(w[0].message.contains("`q`"), "{}", w[0].message);
+}
+
+#[test]
+fn ladder_error_names_the_block_not_a_port() {
+    let y = "version: 2\ndt: 0.1\nblocks:\n  - {id: plc1, type: plc, params: {program: p}}\nprograms:\n  p:\n    vars: []\n    rungs:\n      - - {contact: nope}\n";
+    let v = validate(&dg(y), Path::new("."));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(
+        (v[0].block.as_deref(), v[0].port.as_deref()),
+        (Some("plc1"), None),
+        "{v:?}"
+    );
+}

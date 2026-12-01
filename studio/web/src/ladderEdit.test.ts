@@ -1,0 +1,301 @@
+import { describe, expect, it } from "vitest";
+import type { Node, Program } from "./api";
+import {
+  addLeg, addRung, addVar, blank, branch, insertAfter, insertAt, mirrorCheck, moveRung, proposeAddress, remove, removeRung, setOperand, setPreset, suggest,
+  type Edited,
+} from "./ladderEdit";
+
+const ok = (e: Edited): Program => {
+  if ("error" in e) throw new Error(e.error);
+  return e;
+};
+const bad = (e: Edited): string => ("error" in e ? e.error : "(accepted)");
+
+const vars: Program["vars"] = [
+  { name: "start", address: "%IX0.0", type: "BOOL", desc: "Start button" },
+  { name: "stop", address: "%IX0.1", type: "BOOL" },
+  { name: "motor", address: "%QX0.0", type: "BOOL" },
+  { name: "level", address: "%MW0", type: "INT" },
+  { name: "mem", type: "BOOL" },
+];
+const seal: Program = {
+  vars,
+  rungs: [[{ parallel: [[{ contact: "start" }], [{ contact: "motor" }]] }, { contact: "stop", nc: true }, { coil: "motor" }]],
+};
+const empty: Program = { vars, rungs: [[]] };
+
+describe("edit functions", () => {
+  it("insertAt puts the element in the slot", () => {
+    expect(ok(insertAt(empty, "r0.s0", { contact: "start" }))).toEqual({ vars, rungs: [[{ contact: "start" }]] });
+    expect(ok(insertAt(seal, "r0.0.1.s1", { contact: "stop" })).rungs[0]![0]).toEqual({
+      parallel: [[{ contact: "start" }], [{ contact: "motor" }, { contact: "stop" }]],
+    });
+  });
+  it("insertAfter puts the element after the selected one", () => {
+    const p = ok(insertAfter(seal, "r0.1", { contact: "mem" }));
+    expect(p.rungs[0]!.map((n) => ("contact" in n ? n.contact : "coil" in n ? "coil" : "par"))).toEqual(["par", "stop", "mem", "coil"]);
+  });
+  it("coil_only_at_tail", () => {
+    expect(bad(insertAt(seal, "r0.s1", { coil: "mem" }))).toMatch(/coil/);
+    expect(bad(insertAt(seal, "r0.0.0.s1", { coil: "mem" }))).toMatch(/coil/); // a leg of a parallel that is not last
+    expect(ok(insertAt(empty, "r0.s0", { coil: "mem" })).rungs[0]).toEqual([{ coil: "mem" }]);
+  });
+  it("nothing_after_a_coil", () => {
+    expect(bad(insertAt(seal, "r0.s3", { contact: "start" }))).toMatch(/follow a coil/);
+    expect(bad(insertAfter(seal, "r0.2", { contact: "start" }))).toMatch(/follow a coil/);
+    // before the coil is fine
+    expect(ok(insertAt(seal, "r0.s2", { contact: "start" })).rungs[0]).toHaveLength(4);
+  });
+  it("a rung may end in a parallel of coils", () => {
+    const two: Program = { vars, rungs: [[{ contact: "start" }, { parallel: [[{ coil: "motor" }], [{ coil: "mem" }]] }]] };
+    expect(mirrorCheck(two)).toEqual([]);
+    expect(ok(insertAt(two, "r0.1.1.s0", { contact: "stop" })).rungs[0]).toHaveLength(2);
+  });
+  it("coil_dest_not_an_input", () => {
+    expect(bad(insertAt(empty, "r0.s0", { coil: "start" }))).toMatch(/input/);
+    expect(bad(insertAt(empty, "r0.s0", { coil: "nope" }))).toMatch(/not a variable/);
+    expect(bad(insertAt(empty, "r0.s0", { move: 1, to: "stop" }))).toMatch(/input/);
+    expect(bad(insertAt(empty, "r0.s0", { contact: "nope" }))).toMatch(/not a variable/);
+  });
+  it("an instance name is checked", () => {
+    const t = ok(insertAt(empty, "r0.s0", { timer: "TON", instance: "t1", preset_ms: 1000 }));
+    expect(bad(insertAfter(t, "r0.0", { timer: "TON", instance: "t1", preset_ms: 5 }))).toMatch(/instance/);
+    expect(ok(insertAfter(t, "r0.0", { contact: "t1.Q" })).rungs[0]).toHaveLength(2);
+    expect(bad(insertAfter(t, "r0.0", { contact: "t1.CV" }))).toMatch(/t1\.CV/);
+  });
+  it("branch_wraps_contiguous_selection", () => {
+    const p = ok(branch(seal, "r0.0.0.0", "r0.0.0.0"));
+    expect(p.rungs[0]![0]).toEqual({ parallel: [[{ parallel: [[{ contact: "start" }], []] }], [{ contact: "motor" }]] });
+    const q = ok(insertAt(ok(insertAt(empty, "r0.s0", { contact: "start" })), "r0.s1", { contact: "stop" }));
+    expect(ok(branch(q, "r0.1", "r0.0")).rungs[0]).toEqual([{ parallel: [[{ contact: "start" }, { contact: "stop" }], []] }]);
+    expect(bad(branch(seal, "r0.1", "r0.0.0.0"))).toMatch(/same/);
+    expect(bad(branch(seal, "r0.s1", "r0.s1"))).toMatch(/element/);
+  });
+  it("addLeg appends an empty leg to the enclosing parallel", () => {
+    const p = ok(addLeg(seal, "r0.0.1.0"));
+    expect(p.rungs[0]![0]).toEqual({ parallel: [[{ contact: "start" }], [{ contact: "motor" }], []] });
+    expect(ok(addLeg(seal, "r0.0.0.s0")).rungs[0]![0]).toEqual(p.rungs[0]![0]);
+    expect(ok(addLeg(seal, "r0.0")).rungs[0]![0]).toEqual(p.rungs[0]![0]);
+    expect(bad(addLeg(seal, "r0.1"))).toMatch(/branch/);
+  });
+  it("remove_flattens_one_leg_parallel", () => {
+    const p = ok(remove(seal, "r0.0.1.0")); // motor leg gone, one leg left: flattened into the series
+    expect(p.rungs[0]).toEqual([{ contact: "start" }, { contact: "stop", nc: true }, { coil: "motor" }]);
+  });
+  it("remove_last_leg_element_removes_leg", () => {
+    const three = ok(addLeg(seal, "r0.0.0.0"));
+    expect(ok(remove(three, "r0.0.0.0")).rungs[0]![0]).toEqual({ parallel: [[{ contact: "motor" }], []] });
+    // an empty leg goes with Delete on its slot
+    expect(ok(remove(three, "r0.0.2.s0")).rungs[0]![0]).toEqual(seal.rungs[0]![0]);
+    expect(bad(remove(seal, "r0.s1"))).toMatch(/nothing/);
+    expect(ok(remove(seal, "r0.1")).rungs[0]).toHaveLength(2);
+  });
+  it("removing a nested leg cascades", () => {
+    const n: Program = { vars, rungs: [[{ parallel: [[{ parallel: [[{ contact: "start" }], [{ contact: "stop" }]] }], [{ contact: "motor" }]] }]] };
+    const p = ok(remove(n, "r0.0.0.0.0.0"));
+    expect(p.rungs[0]).toEqual([{ parallel: [[{ contact: "stop" }], [{ contact: "motor" }]] }]);
+  });
+  it("remove refuses to orphan an instance that is still read", () => {
+    const t: Program = { vars, rungs: [[{ timer: "TON", instance: "t1", preset_ms: 5 }, { contact: "t1.Q" }]] };
+    expect(bad(remove(t, "r0.0"))).toMatch(/t1/);
+    expect(ok(remove(t, "r0.1")).rungs[0]).toHaveLength(1);
+  });
+  it("remove_last_rung_leaves_placeholder", () => {
+    expect(ok(removeRung(seal, 0)).rungs).toEqual([[]]);
+    expect(ok(removeRung({ vars, rungs: [[], [{ contact: "start" }]] }, 0)).rungs).toEqual([[{ contact: "start" }]]);
+    expect(ok(remove({ vars, rungs: [[{ contact: "start" }]] }, "r0.0")).rungs).toEqual([[]]);
+  });
+  it("addRung and moveRung", () => {
+    const p: Program = { vars, rungs: [[{ contact: "start" }], [{ contact: "stop" }]] };
+    expect(addRung(p, 0).rungs).toEqual([[{ contact: "start" }], [], [{ contact: "stop" }]]);
+    expect(addRung(p, -1).rungs[0]).toEqual([]);
+    expect(addRung(p, 1).rungs).toHaveLength(3);
+  });
+  it("moveRung_swaps_neighbours", () => {
+    const p: Program = { vars, rungs: [[{ contact: "start" }], [{ contact: "stop" }], []] };
+    expect(moveRung(p, 0, 1).rungs).toEqual([[{ contact: "stop" }], [{ contact: "start" }], []]);
+    expect(moveRung(p, 1, -1).rungs).toEqual([[{ contact: "stop" }], [{ contact: "start" }], []]);
+    expect(moveRung(p, 0, -1)).toBe(p);
+    expect(moveRung(p, 2, 1)).toBe(p);
+  });
+  it("setPreset and setOperand", () => {
+    const p: Program = {
+      vars,
+      rungs: [[{ timer: "TON", instance: "t1", preset_ms: 5 }, { counter: "CTU", instance: "c1", preset: 3 }, { compare: ">", a: "level", b: 2 }, { math: "ADD", a: 1, b: 2, to: "level" }, { contact: "start" }]],
+    };
+    expect(ok(setPreset(p, "r0.0", 250)).rungs[0]![0]).toEqual({ timer: "TON", instance: "t1", preset_ms: 250 });
+    expect(ok(setPreset(p, "r0.1", 7)).rungs[0]![1]).toEqual({ counter: "CTU", instance: "c1", preset: 7 });
+    expect(bad(setPreset(p, "r0.1", -1))).toMatch(/preset/);
+    expect(bad(setPreset(p, "r0.1", 1.5))).toMatch(/preset/);
+    expect(bad(setPreset(p, "r0.4", 1))).toMatch(/preset/);
+    expect(bad(setPreset(p, "r0.0", Number.NaN))).toMatch(/finite/);
+    expect(ok(setOperand(p, "r0.2", "b", "7")).rungs[0]![2]).toEqual({ compare: ">", a: "level", b: 7 });
+    expect(ok(setOperand(p, "r0.2", "a", "mem")).rungs[0]![2]).toEqual({ compare: ">", a: "mem", b: 2 });
+    expect(ok(setOperand(p, "r0.2", "compare", "<=")).rungs[0]![2]).toEqual({ compare: "<=", a: "level", b: 2 });
+    expect(bad(setOperand(p, "r0.2", "compare", "=>"))).toMatch(/compare/);
+    expect(ok(setOperand(p, "r0.3", "to", "mem")).rungs[0]![3]).toEqual({ math: "ADD", a: 1, b: 2, to: "mem" });
+    expect(bad(setOperand(p, "r0.3", "to", "start"))).toMatch(/input/);
+    expect(ok(setOperand(p, "r0.4", "contact", "stop")).rungs[0]![4]).toEqual({ contact: "stop" });
+    expect(bad(setOperand(p, "r0.4", "contact", "ghost"))).toMatch(/not a variable/);
+    expect(bad(setOperand(p, "r0.4", "nonsense", "x"))).toMatch(/no field/);
+    expect(ok(setOperand(p, "r0.1", "reset", "stop")).rungs[0]![1]).toEqual({ counter: "CTU", instance: "c1", preset: 3, reset: "stop" });
+    const r = ok(setOperand(ok(setOperand(p, "r0.1", "reset", "stop")), "r0.1", "reset", ""));
+    expect(r.rungs[0]![1]).toEqual({ counter: "CTU", instance: "c1", preset: 3 });
+    expect(bad(setOperand(p, "r0.2", "b", ""))).toMatch(/operand/);
+  });
+  it("addVar checks the variable", () => {
+    expect(ok(addVar(empty, { name: "lamp", address: "%QX0.1", type: "BOOL", desc: "Lamp" })).vars).toHaveLength(vars.length + 1);
+    expect(bad(addVar(empty, { name: "start", type: "BOOL" }))).toMatch(/twice/);
+    expect(bad(addVar(empty, { name: "Bad", type: "BOOL" }))).toMatch(/name/);
+    expect(bad(addVar(empty, { name: "pw", type: "BOOL" }))).toMatch(/pw/);
+    expect(bad(addVar(empty, { name: "x", address: "%QW0", type: "BOOL" }))).toMatch(/fit/);
+    expect(bad(addVar(empty, { name: "x", address: "%IX200.0", type: "BOOL" }))).toMatch(/address/);
+  });
+});
+
+describe("proposals", () => {
+  it("proposeAddress_skips_used", () => {
+    expect(proposeAddress(seal, "BOOL", "in")).toBe("%IX0.2");
+    expect(proposeAddress(seal, "BOOL", "out")).toBe("%QX0.1");
+    expect(proposeAddress(seal, "INT", "in")).toBe("%IW0");
+    expect(proposeAddress(seal, "INT", "out")).toBe("%QW0");
+    const full: Program = { vars: Array.from({ length: 8 }, (_, i) => ({ name: `i${i}`, address: `%IX0.${i}`, type: "BOOL" as const })), rungs: [] };
+    expect(proposeAddress(full, "BOOL", "in")).toBe("%IX1.0");
+  });
+  it("suggest_matches_name_address_description_and_timer_members", () => {
+    const p: Program = {
+      vars,
+      rungs: [[{ timer: "TON", instance: "t1", preset_ms: 5 }, { counter: "CTU", instance: "c1", preset: 3 }]],
+    };
+    const names = (role: "contact" | "coil" | "dest", q: string) => suggest(p, role, q).map((s) => s.name);
+    expect(names("contact", "star")).toEqual(["start"]);
+    expect(names("contact", "%IX0.1")).toEqual(["stop"]);
+    expect(names("contact", "button")).toEqual(["start"]); // description
+    expect(names("contact", "t1")).toEqual(["t1.Q", "t1.ET"]);
+    expect(names("contact", "c1")).toEqual(["c1.Q", "c1.CV"]);
+    expect(names("contact", "").length).toBe(vars.length + 4);
+    // a coil writes: outputs and internals only, never an input or a member
+    expect(names("coil", "")).toEqual(["motor", "level", "mem"]);
+    expect(names("dest", "t1")).toEqual([]);
+    expect(names("contact", "zzz")).toEqual([]);
+  });
+  it("blank builds a toolbar element with a fresh instance name", () => {
+    const p: Program = { vars, rungs: [[{ timer: "TON", instance: "t1", preset_ms: 5 }]] };
+    expect(blank(p, "TOF")).toEqual({ timer: "TOF", instance: "t2", preset_ms: 1000 });
+    expect(blank(p, "CTD")).toEqual({ counter: "CTD", instance: "c1", preset: 10 });
+    expect(blank(p, "no", "start")).toEqual({ contact: "start" });
+    expect(blank(p, "nc", "start")).toEqual({ contact: "start", nc: true });
+    expect(blank(p, "set", "motor")).toEqual({ coil: "motor", mode: "set" });
+    expect(blank(p, "reset", "motor")).toEqual({ coil: "motor", mode: "reset" });
+    expect(blank(p, "coil", "motor")).toEqual({ coil: "motor" });
+    expect(blank(p, "compare", "level")).toEqual({ compare: ">", a: "level", b: 0 });
+    expect(blank(p, "move", "level")).toEqual({ move: 0, to: "level" });
+    expect(blank(p, "math", "level")).toEqual({ math: "ADD", a: 0, b: 0, to: "level" });
+    expect(blank({ vars: [{ name: "t1", type: "BOOL" }], rungs: [] }, "TON")).toMatchObject({ instance: "t2" });
+  });
+});
+
+describe("mirrorCheck", () => {
+  it("accepts the shapes the editor offers and names what the server would refuse", () => {
+    expect(mirrorCheck(seal)).toEqual([]);
+    expect(mirrorCheck(empty)).toEqual([]);
+    const c = (rungs: Node[][], v = vars) => mirrorCheck({ vars: v, rungs });
+    expect(c([[{ coil: "motor" }, { contact: "start" }]])[0]).toMatch(/follow a coil/);
+    expect(c([[{ parallel: [[{ coil: "motor" }], []] }, { contact: "start" }]])[0]).toMatch(/follow a coil/);
+    expect(c([[{ coil: "start" }]])[0]).toMatch(/input/);
+    expect(c([[{ contact: "zz" }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ counter: "CTU", instance: "c1", preset: -1 }]])[0]).toMatch(/preset/);
+    expect(c([[{ counter: "CTU", instance: "c1", preset: 40000 }]])[0]).toMatch(/preset/);
+    expect(c([[{ counter: "CTU", instance: "c1", preset: 1, reset: "zz" }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ timer: "TON", instance: "pw", preset_ms: 5 }]])[0]).toMatch(/pw/);
+    expect(c([[{ timer: "TON", instance: "start", preset_ms: 5 }]])[0]).toMatch(/instance/);
+    expect(c([[{ timer: "TON", instance: "Bad", preset_ms: 5 }]])[0]).toMatch(/instance/);
+    expect(c([[{ timer: "TON", instance: "t", preset_ms: Infinity }]])[0]).toMatch(/finite/);
+    expect(c([[{ compare: "=>", a: 1, b: 2 }]])[0]).toMatch(/compare/);
+    expect(c([[{ compare: ">", a: "zz", b: 2 }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ move: "zz", to: "mem" }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ move: 1, to: "zz" }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ math: "ADD", a: 1, b: "zz", to: "mem" }]])[0]).toMatch(/not a variable/);
+    expect(c([[{ math: "ADD", a: Number.NaN, b: 1, to: "mem" }]])[0]).toMatch(/finite/);
+    expect(c([], [{ name: "a", type: "BOOL", init: 2 }])[0]).toMatch(/init/);
+    expect(c([], [{ name: "a", type: "INT", init: 1.5 }])[0]).toMatch(/init/);
+    expect(c([], [{ name: "a", type: "INT", init: 40000 }])[0]).toMatch(/init/);
+    expect(c([], [{ name: "a", type: "INT", init: -32768 }, { name: "b", type: "BOOL", init: 1 }])).toEqual([]);
+    expect(c([], [{ name: "a", address: "%MD0", type: "BOOL" }])[0]).toMatch(/address/);
+    expect(c([], [{ name: "a", address: "%IX128.0", type: "BOOL" }])[0]).toMatch(/address/);
+    expect(c([], [{ name: "a", address: "%IX0.8", type: "BOOL" }])[0]).toMatch(/address/);
+    expect(c([], [{ name: "a", address: "%IW1024", type: "INT" }])[0]).toMatch(/address/);
+    expect(c([], [{ name: "a", address: "%IW1023", type: "INT" }, { name: "b", address: "%MX127.7", type: "BOOL" }, { name: "c", address: "%QW0", type: "INT" }])).toEqual([]);
+    expect(c([], [{ name: "a", address: "%IW1", type: "BOOL" }])[0]).toMatch(/fit/);
+    expect(c([], [{ name: "a", address: "%IX1.0", type: "INT" }])[0]).toMatch(/fit/);
+    expect(c([], [{ name: "a", type: "BOOL" }, { name: "a", type: "BOOL" }])[0]).toMatch(/twice/);
+  });
+});
+
+// every gesture at every legal place on a corpus of programs leaves a program the mirrored checker accepts
+describe("every_edit_leaves_a_checked_program", () => {
+  const timer: Program = { vars, rungs: [[{ contact: "start" }, { timer: "TON", instance: "t1", preset_ms: 3000 }, { coil: "motor" }], [{ contact: "t1.Q" }, { coil: "mem" }]] };
+  const counter: Program = { vars, rungs: [[{ contact: "start" }, { counter: "CTU", instance: "c1", preset: 4, reset: "stop" }], [{ compare: ">=", a: "c1.CV", b: 3 }, { move: 5, to: "level" }, { math: "ADD", a: "level", b: 1, to: "level" }]] };
+  const nested: Program = {
+    vars,
+    rungs: [[{ parallel: [[{ parallel: [[{ contact: "start" }], [{ contact: "stop" }]] }, { contact: "mem" }], [{ contact: "motor" }]] }, { parallel: [[{ coil: "motor" }], [{ coil: "mem" }]] }]],
+  };
+  const corpus: [string, Program][] = [["empty", empty], ["no rungs", { vars, rungs: [] }], ["seal", seal], ["timer", timer], ["counter", counter], ["nested", nested]];
+  const slots = (p: Program) => {
+    const out: string[] = [];
+    const series = (s: Node[], prefix: string) => {
+      for (let i = 0; i <= s.length; i++) out.push(`${prefix}.s${i}`);
+      s.forEach((n, i) => "parallel" in n && n.parallel.forEach((leg, l) => series(leg, `${prefix}.${i}.${l}`)));
+    };
+    p.rungs.forEach((r, i) => series(r, `r${i}`));
+    return out;
+  };
+  const elements = (p: Program) => {
+    const out: string[] = [];
+    const series = (s: Node[], prefix: string) =>
+      s.forEach((n, i) => ("parallel" in n ? n.parallel.forEach((leg, l) => series(leg, `${prefix}.${i}.${l}`)) : out.push(`${prefix}.${i}`)));
+    p.rungs.forEach((r, i) => series(r, `r${i}`));
+    return out;
+  };
+  const news: Node[] = [
+    { contact: "start" }, { contact: "t1.Q" }, { coil: "motor" }, { coil: "start" }, { coil: "mem", mode: "set" }, { timer: "TON", instance: "t9", preset_ms: 10 },
+    { counter: "CTD", instance: "c9", preset: 3 }, { compare: ">", a: "level", b: 0 }, { move: 0, to: "level" }, { math: "ADD", a: 0, b: 0, to: "level" },
+  ];
+
+  it("starts from accepted programs", () => {
+    for (const [name, p] of corpus) expect(mirrorCheck(p), name).toEqual([]);
+  });
+
+  it("holds for every gesture", () => {
+    let accepted = 0;
+    let refused = 0;
+    const check = (what: string, e: Edited | Program) => {
+      if ("error" in e) return void refused++;
+      accepted++;
+      expect(mirrorCheck(e), what).toEqual([]);
+    };
+    for (const [name, p] of corpus) {
+      const shown = p.rungs.length === 0 ? { ...p, rungs: [[]] } : p;
+      for (const s of slots(shown)) for (const n of news) check(`${name} insertAt ${s} ${JSON.stringify(n)}`, insertAt(shown, s, n));
+      for (const e of elements(shown)) {
+        for (const n of news) check(`${name} insertAfter ${e}`, insertAfter(shown, e, n));
+        check(`${name} remove ${e}`, remove(shown, e));
+        check(`${name} addLeg ${e}`, addLeg(shown, e));
+        for (const f of elements(shown)) check(`${name} branch ${e} ${f}`, branch(shown, e, f));
+        check(`${name} setPreset ${e}`, setPreset(shown, e, 7));
+        for (const [field, v] of [["a", "level"], ["b", 3], ["to", "mem"], ["to", "start"], ["contact", "stop"], ["coil", "mem"], ["reset", "mem"], ["move", "level"]] as const)
+          check(`${name} setOperand ${e} ${field}`, setOperand(shown, e, field, v));
+      }
+      for (const s of slots(shown)) check(`${name} remove ${s}`, remove(shown, s));
+      shown.rungs.forEach((_, i) => {
+        check(`${name} removeRung`, removeRung(shown, i));
+        check(`${name} addRung`, addRung(shown, i));
+        for (const d of [-1, 1] as const) check(`${name} moveRung`, moveRung(shown, i, d));
+      });
+      check(`${name} addVar`, addVar(shown, { name: "extra", address: proposeAddress(shown, "BOOL", "out"), type: "BOOL" }));
+    }
+    // the corpus exercises both outcomes, so neither a vacuous accept nor a vacuous refuse
+    expect(accepted).toBeGreaterThan(200);
+    expect(refused).toBeGreaterThan(50);
+  });
+});

@@ -5,7 +5,7 @@
 use super::actions::{self, Issue, Source, TagInfo};
 use super::workspace::{Event, EventKind};
 use crate::hw::{self, Dir as HwDir};
-use crate::model::diagram::{Diagram, Dir, Param};
+use crate::model::diagram::{ladder, Diagram, Dir, Param};
 use crate::model::{Kind, Model, Value, WriteSpec};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +37,9 @@ pub struct RunEvent {
     pub ports: BTreeMap<String, f64>,
     /// Whether the run drives hardware: `off`, `armed` (outputs are written) or `disarming` (a device is down, it gets its `safe` values when it is back) or `disarmed` (they hold their `safe` values).
     pub hardware: &'static str,
+    /// What the plc blocks show live (variables, timer and counter members, power per element); absent without one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ladder: BTreeMap<String, f64>,
     /// Set once, on the final event: `stopped`, `deleted` or `error: ...`.
     pub stopped: Option<String>,
 }
@@ -168,12 +171,14 @@ struct Probe {
     tags: Vec<String>,
     /// (`block.port`, the model symbol that holds its value)
     ports: Vec<(String, String)>,
+    /// (`ladder` key, the model symbol that holds its value)
+    ladder: Vec<(String, String)>,
 }
 
 impl Probe {
     fn event(&self, m: &Model, k: u64, step_ms: f64, overruns: u64, hw: u8) -> RunEvent {
         let value = |sym: &str| m.peek(sym);
-        let ports = self.ports.iter();
+        let (ports, ladder) = (self.ports.iter(), self.ladder.iter());
         RunEvent {
             name: self.name.clone(),
             rev: self.rev,
@@ -187,6 +192,9 @@ impl Probe {
                 .filter_map(|(key, sym)| Some((key.clone(), value(sym)?)))
                 .collect(),
             hardware: hw_name(hw),
+            ladder: ladder
+                .filter_map(|(key, sym)| Some((key.clone(), value(sym)?)))
+                .collect(),
             stopped: None,
         }
     }
@@ -213,6 +221,14 @@ fn out_ports(src: &Source) -> Vec<(String, String)> {
             .collect::<Vec<_>>()
     };
     actions::ports(d).into_iter().flat_map(outs).collect()
+}
+
+/// What the plc blocks of a diagram show live; a run-only model has none.
+fn live_ladder(src: &Source) -> Vec<(String, String)> {
+    match src {
+        Source::Diagram(d) => ladder::live(d),
+        Source::Model { .. } => vec![],
+    }
 }
 
 /// A write as a model value, when the tag takes it.
@@ -263,7 +279,7 @@ impl Runs {
         exists: impl FnOnce() -> bool,
     ) -> Result<Vec<TagInfo>, RunError> {
         let src = src.into();
-        let m = actions::load_source(&src, dir).map_err(RunError::Load)?;
+        let m = actions::load_source_for_run(&src, dir).map_err(RunError::Load)?;
         check_tag_count(m.tags().count() + m.input_tags().count())?;
         let tags = actions::tags_of(&m);
         let hw = if hardware && m.hardware_count() > 0 {
@@ -277,6 +293,7 @@ impl Runs {
             dt: m.dt,
             tags: tags.iter().map(|t| t.tag.clone()).collect(),
             ports: out_ports(&src),
+            ladder: live_ladder(&src),
         };
         let every = ((publish.as_secs_f64() / m.dt).round() as u64).max(1);
         let first = probe.event(&m, 0, 0.0, 0, hw);
