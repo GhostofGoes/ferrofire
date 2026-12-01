@@ -1,3 +1,44 @@
+# [2026.12.1](https://github.com/adamsrnmsu/ferrofire/compare/v2026.11.29...v2026.12.1) - 2026-12-01
+
+### ❌ Breaking
+
+_(water)_ [**breaking**]: cited spillway and weir coefficients; verify the engine against published references [_(3d778be)_](https://github.com/adamsrnmsu/ferrofire/commit/3d778be4dfc6b6d000324e70d683683b124fbccc) ([PR 26](https://github.com/adamsrnmsu/ferrofire/pull/26))
+
+> The spillway and weir blocks now use cited discharge coefficients and the
+> gate head is taken at the centreline, which changes lock-and-dam results.
+> 
+> Verification suite (epic ferrofire-3t2), one table per area in the report:
+> - power flow against MATPOWER case9/case14, pandapower, Kundur two-area,
+>   closed forms, phase-shifter goldens and ACTIVSg200 (manual make tamu)
+> - sparse LU against scipy splu on the case300 Jacobian
+> - dynamics: RK4 order, coupling order, RoCoF, governor lag and limits,
+>   scipy/python-control references and WSCC9 trip settling frequency
+> - water: closed forms, EPANET tank and valve, lock-and-dam volume balance
+> - islands: the rules as a spec, a brute-force check and PYPOWER per island
+> - engine: finiteness, expression corners and wire formatting
+
+> cited spillway and weir coefficients; verify the engine against published references
+
+### 🚀 Features
+
+- _(fd)_ run a field device as a HELICS federate [_(13053b8)_](https://github.com/adamsrnmsu/ferrofire/commit/13053b82a1551f2e96b1380c74f45ca0df854ae8) ([PR 31](https://github.com/adamsrnmsu/ferrofire/pull/31))
+
+- _(ladder)_ plc ladder block and a ladder editor in studio [_(7d01c05)_](https://github.com/adamsrnmsu/ferrofire/commit/7d01c058977ef257c8ae00bd370d49965e838666) ([PR 30](https://github.com/adamsrnmsu/ferrofire/pull/30))
+
+- _(studio)_ model templates and guided lessons [_(5c40992)_](https://github.com/adamsrnmsu/ferrofire/commit/5c4099206a4b22b4436b4e59e4cceea31e3a4c45) ([PR 29](https://github.com/adamsrnmsu/ferrofire/pull/29))
+
+- _(studio)_ ibr blocks (pv, wind_turbine, battery, inverter) and an ibr-plant model [_(ad71c2b)_](https://github.com/adamsrnmsu/ferrofire/commit/ad71c2b645e60e2c5f393a44fffb65ec30c49348) ([PR 28](https://github.com/adamsrnmsu/ferrofire/pull/28))
+
+- _(release)_ native Apple Silicon (aarch64-apple-darwin) build in releases and CI (#23) [_(c65faa4)_](https://github.com/adamsrnmsu/ferrofire/commit/c65faa467e844a5ec4b32f186a2d4e4b6746c7b2) ([PR 23](https://github.com/adamsrnmsu/ferrofire/pull/23))
+
+### 🧪 Testing
+
+- _(studio)_ Playwright suite for the editor, make gallery, axe and keyboard checks [_(d203287)_](https://github.com/adamsrnmsu/ferrofire/commit/d203287da400cef7d97adbb956c32b6371992106) ([PR 27](https://github.com/adamsrnmsu/ferrofire/pull/27))
+
+### ⚙️ Miscellaneous Tasks
+
+- put the linux build dir on a per-worktree Docker volume (ferrofire-649) [_(f3d7cf3)_](https://github.com/adamsrnmsu/ferrofire/commit/f3d7cf344dfd087d87ac7b95d01594afbf4e895b) ([PR 25](https://github.com/adamsrnmsu/ferrofire/pull/25))
+
 # [2026.11.29](https://github.com/adamsrnmsu/ferrofire/compare/v2026.11.15...v2026.11.29) - 2026-11-29
 
 ### 🚀 Features
