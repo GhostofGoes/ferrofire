@@ -437,6 +437,8 @@ static REGISTRY: [BlockType; 46] = [
                 opt_const("va"),
                 opt_const("vmax"),
                 opt_const("vmin"),
+                opt_const("gs"),
+                opt_const("bs"),
             ],
         )
     },
@@ -836,9 +838,10 @@ const LINE_PARAMS: [ParamSpec; 4] = [
     opt_const("b"),
     opt_const("rate"),
 ];
-const XFMR_PARAMS: [ParamSpec; 5] = [
+const XFMR_PARAMS: [ParamSpec; 6] = [
     req_const("r"),
     req_const("x"),
+    opt_const("b"),
     opt_const("tap"),
     opt_const("shift"),
     opt_const("rate"),

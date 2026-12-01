@@ -360,6 +360,54 @@ under their controls); that comes with the controls, phase 5 (bead ferrofire-1ij
 [the report](docs/bench/results/ieee8500-feeder.md) beside bennu's [baseline](docs/bench/results/ieee8500-baseline.md);
 the 8500 data is fetched by `bench/ieee8500/fetch.sh`, never committed.
 
+## Templates
+
+Ten starter models, each with a manifest naming its source, licence and what to try first (`templates/<name>/template.yaml`).
+They ship inside the binary; data whose terms are unclear is fetched, never bundled.
+
+| Template | Category | Form | Title | Source | Licence | Data |
+|---|---|---|---|---|---|---|
+| `ieee9` | power | diagram | IEEE 9-bus grid (WSCC) | https://github.com/rwl/PYPOWER/blob/master/pypower/case9.py | model: MIT (this repository); case data: no explicit licence found (unverified) | in the binary |
+| `ieee14` | power | diagram | IEEE 14-bus grid | https://github.com/MATPOWER/matpower/blob/master/data/case14.m | model: MIT (this repository); case data: no explicit licence found (unverified); attribution kept | in the binary |
+| `ieee13` | power | run-only model | IEEE 13-node feeder | https://github.com/dss-extensions/electricdss-tst | repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled (bead ferrofire-chq) | fetched: `make ieee13-export` |
+| `ieee123` | power | run-only model | IEEE 123-node feeder | https://github.com/dss-extensions/electricdss-tst | repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled (bead ferrofire-chq) | fetched: `make ieee123-export` |
+| `ieee8500` | power | run-only model | IEEE 8500-node feeder | https://github.com/dss-extensions/electricdss-tst | repository code BSD-3 (EPRI, DSS-Extensions); no licence found for the IEEE data itself (unverified): fetched, not bundled (bead ferrofire-chq) | fetched: `make ieee8500-export` |
+| `banshee-feeder1` | power | diagram | Banshee feeder 1 (NREL GHOST) | https://github.com/PowerSystemsHIL/EPHCC | MIT, Copyright (c) 2016 Massachusetts Institute of Technology (EPHCC LICENSE.md; GHOST is MIT, NREL); model: MIT (this repository) | in the binary |
+| `waterway` | water | run-only model | Waterway lock | https://github.com/adamsrnmsu/ferrofire | MIT | in the binary |
+| `lock-and-dam` | water | diagram | Lock and dam with a powered grid | https://github.com/adamsrnmsu/ferrofire | MIT | in the binary |
+| `pump-station` | water | run-only model | Pump station on a 3-bus feeder | https://github.com/adamsrnmsu/ferrofire | MIT | in the binary |
+| `quadruple-tank` | industrial | diagram | Quadruple-tank process | https://doi.org/10.1109/87.845876 | equations and parameter values from the paper, cited; no code taken | in the binary |
+
+Load one with any of:
+
+- `ferrofire template list`, then `ferrofire template new <name> <dir>`
+- studio, "New from template" (next to Import)
+- `POST /api/templates/{template}/new` with `{name}`
+- the MCP tool `create_from_template {template, name}`
+
+The three feeder templates need their data fetched before they run: `make ieee13-export ieee123-export ieee8500-export`
+(these need Docker and the `ff-physics:22.04` image). Creating the template works without it and prints the command.
+Studio refuses to run a model over 50,000 tags (the 8500 has 367,921); use `ferrofire run` or `ferrofire top`.
+
+Not here yet: EPANET Net1, which needs a pressurized pipe network solver (bead ferrofire-nlv), and the Kundur two-area
+system, which waits for the verify branch (bead ferrofire-dy9).
+
+## Lessons
+
+Five guided lessons in studio (`lessons/<name>/lesson.yaml`, embedded in the binary). Each step has checks the server
+evaluates, three hints and a short "what you learned"; every cited number names its source, and numbers not found in
+one are marked unverified.
+
+| Lesson | What it teaches |
+|---|---|
+| `tank-to-quadruple` | One tank to the quadruple-tank process |
+| `lock-fill-and-empty` | Fill and empty a navigation lock |
+| `ieee9-gen3-trip` | Trip a generator on the IEEE 9-bus system |
+| `banshee-feeder-1` | Read a microgrid feeder (run-only) |
+| `pump-station-trip` | Run a pump station and trip its feeder (run-only) |
+
+Check one with `ferrofire lesson check <name>`. To add a lesson, follow [docs/lessons/authoring.md](docs/lessons/authoring.md).
+
 ## Quick start
 
 - The compiler is pinned in `rust-toolchain.toml` (exact version, with `rust-version` in `Cargo.toml` and `docker/Dockerfile` kept in step; `tests/toolchain.rs` checks it). To bump: change all three, then `docker build -t ff-rust:22.04 docker`.

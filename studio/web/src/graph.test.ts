@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Diagram, Ports } from "./api";
-import { canConnect, connectOp, groupColor, nextId, paramOp, removeOps, size, toFlow, undoOps } from "./graph";
+import type { BlockType, Diagram, PortInfo, Ports } from "./api";
+import { canConnect, connectOp, fitFirst, fits, groupColor, nextId, paramOp, removeOps, size, toFlow, undoOps } from "./graph";
 
 const d: Diagram = {
   version: 2,
@@ -178,5 +178,28 @@ describe("arrange drawing", () => {
       { op: "move", id: "a", at: [10, 20] },
       { op: "move", id: "b", at: [200, 0] },
     ]);
+  });
+});
+
+it("toFlow_carries_check_marks_into_node_data", () => {
+  const f = toFlow(d, ports, [], undefined, [], { a: "ok", b: "fail" });
+  expect(f.nodes.map((n) => n.data.mark)).toEqual(["ok", "fail", undefined]);
+  expect(toFlow(d, ports, []).nodes.every((n) => !("mark" in n.data))).toBe(true);
+});
+
+describe("fits", () => {
+  const cand = (ports: PortInfo[]): BlockType => ({ name: "x", group: "g", doc: "", ports, params: [] });
+  const sig = { name: "in", dir: "In" as const, kind: "Signal" as const, optional: false };
+  const flu = { name: "w", dir: "Terminal" as const, kind: "Fluid" as const, optional: false };
+  it("accepts same kind and unknown ports", () => {
+    expect(fits({ block: "a" }, wet, cand([sig]))).toBe(true);
+    expect(fits({ block: "a" }, wet, cand([flu]))).toBe(false);
+    expect(fits({ block: "tank", port: "w" }, wet, cand([flu]))).toBe(true);
+    expect(fits({ block: "tank", port: "w" }, wet, cand([sig]))).toBe(false);
+    expect(fits({ block: "ghost" }, wet, cand([flu]))).toBe(true);
+  });
+  it("palette sort puts fitting first and is stable", () => {
+    expect(fitFirst([1, 2, 3, 4, 5, 6], (n) => n % 3 === 0)).toEqual([3, 6, 1, 2, 4, 5]);
+    expect(fitFirst([1, 2], () => false)).toEqual([1, 2]);
   });
 });

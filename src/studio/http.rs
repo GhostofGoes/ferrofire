@@ -1,15 +1,16 @@
 //! The JSON API and the live event stream: a thin adapter over `Workspace` and the actions. Every route passes the
 //! Host, Origin and token checks first.
 
-use super::actions::{self, Bases, CaseFormat, SimError, SimRequest};
+use super::actions::{self, Bases, CaseFormat, LessonError, SimError, SimRequest};
 use super::assets::{self, Table};
 use super::run::{self, publish_interval, RunError, RunEvent, Runs};
 use super::workspace::{
-    edit_shared, name_ok, Edited, Event, EventKind, Op, Shared, Workspace, WsError,
+    edit_shared, name_ok, Created, Edited, Event, EventKind, Op, Shared, Workspace, WsError,
 };
 use crate::bundle::Arch;
 use crate::model::diagram::layout;
 use crate::model::diagram::{registry, Diagram};
+use crate::templates::{self, DataMode, Template};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -42,6 +43,8 @@ pub struct AppState {
     pub ws: Shared,
     pub runs: Arc<Runs>,
     pub cfg: Arc<Config>,
+    #[cfg(feature = "elastic")]
+    pub tutor: Arc<super::tutor::Tutor>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -50,7 +53,17 @@ pub fn router(state: AppState) -> Router {
 
 /// The API plus `extra` routes, all behind the same checks.
 pub fn router_with(state: AppState, extra: Router) -> Router {
-    let api = Router::new()
+    let api = Router::new();
+    #[cfg(feature = "elastic")]
+    let api = api
+        .route(
+            "/api/tutor/key",
+            get(tutor_key_get)
+                .post(tutor_key_set)
+                .delete(tutor_key_clear),
+        )
+        .route("/api/tutor", post(tutor_ask));
+    let api = api
         .route("/", get(root))
         .route("/assets/{file}", get(asset))
         .route("/api/blocks", get(|| async { Json(registry()) }))
@@ -71,12 +84,46 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
         .route("/api/diagrams/{name}/hardware/check", post(hardware_check))
         .route("/api/runs", get(run_list))
         .route("/api/import", post(import))
+        .route("/api/templates", get(template_list))
+        .route("/api/templates/{template}/new", post(template_new))
+        .route("/api/suggest", get(suggest))
+        .route("/api/lessons", get(lessons_list))
+        .route("/api/lessons/{name}", get(lesson_get))
+        .route("/api/lessons/{name}/start", post(lesson_start))
+        .route("/api/lessons/{name}/score", post(lesson_score))
+        .route(
+            "/api/lessons/{name}/steps/{n}/hints/{level}",
+            get(lesson_hint),
+        )
+        .route("/api/lessons/{name}/steps/{n}/check", post(lesson_check))
+        .route("/api/lessons/{name}/steps/{n}/show", post(lesson_show))
+        .route("/api/lessons/{name}/steps/{n}/reset", post(lesson_reset))
         .route("/api/bundles/{file}", get(download))
         .route("/api/events", get(events))
         .fallback(spa)
         .with_state(state.clone());
     api.merge(extra)
+        .layer(middleware::from_fn(plain_rejections))
         .layer(middleware::from_fn_with_state(state, guard))
+}
+
+/// A path or query the extractors refuse answers as text; give it the `{"error": ...}` shape every other refusal has.
+async fn plain_rejections(req: Request, next: Next) -> Response {
+    let r = next.run(req).await;
+    let text = r
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"));
+    if !r.status().is_client_error() || !text {
+        return r;
+    }
+    let (parts, b) = r.into_parts();
+    let b = axum::body::to_bytes(b, 4096).await.unwrap_or_default();
+    refuse(
+        parts.status,
+        &format!("the request is not valid: {}", String::from_utf8_lossy(&b)),
+    )
+    .into_response()
 }
 
 // ---- checks ----------------------------------------------------------------------------------------------------
@@ -98,11 +145,23 @@ impl From<WsError> for ApiErr {
         let code = match &e {
             WsError::BadName(_) | WsError::Invalid(_) => StatusCode::BAD_REQUEST,
             WsError::Layout(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            WsError::NotFound(_) => StatusCode::NOT_FOUND,
-            WsError::Exists(_) | WsError::Conflict { .. } => StatusCode::CONFLICT,
+            WsError::NotFound(_) | WsError::NoTemplate(_) => StatusCode::NOT_FOUND,
+            WsError::Exists(_) | WsError::Conflict { .. } | WsError::RunOnly(_) => {
+                StatusCode::CONFLICT
+            }
             WsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiErr(code, e.json())
+    }
+}
+
+impl From<LessonError> for ApiErr {
+    fn from(e: LessonError) -> ApiErr {
+        match e {
+            LessonError::NotFound(m) => refuse(StatusCode::NOT_FOUND, &m),
+            LessonError::Failed(m) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &m),
+            LessonError::Ws(e) => e.into(),
+        }
     }
 }
 
@@ -311,8 +370,14 @@ async fn create(State(st): State<AppState>, b: Bytes) -> Res {
 }
 
 async fn read(State(st): State<AppState>, Path(name): Path<String>) -> Res {
-    let (diagram, rev) = st.ws.lock().unwrap().get(&name)?;
-    ok(json!({ "ports": actions::ports(&diagram), "diagram": diagram, "rev": rev }))
+    let ws = st.ws.lock().unwrap();
+    if let Ok((text, rev)) = ws.model(&name) {
+        return ok(json!({ "kind": "model", "text": text, "rev": rev }));
+    }
+    let (diagram, rev) = ws.get(&name)?;
+    ok(
+        json!({ "kind": "diagram", "ports": actions::ports(&diagram), "diagram": diagram, "rev": rev }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -394,9 +459,9 @@ async fn validate(State(st): State<AppState>, Path(name): Path<String>) -> Res {
 }
 
 async fn tags(State(st): State<AppState>, Path(name): Path<String>) -> Res {
-    let d = snapshot(&st, &name)?;
+    let (src, _) = st.ws.lock().unwrap().source(&name)?;
     let dir = st.cfg.dir.clone();
-    match blocking(move || actions::tags(&d, &dir)).await? {
+    match blocking(move || actions::tags(src, &dir)).await? {
         Ok(tags) => ok(json!({ "tags": tags })),
         Err(i) => Err(ApiErr(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -407,9 +472,9 @@ async fn tags(State(st): State<AppState>, Path(name): Path<String>) -> Res {
 
 async fn simulate(State(st): State<AppState>, Path(name): Path<String>, b: Bytes) -> Res {
     let req: SimRequest = body(&b)?;
-    let d = snapshot(&st, &name)?;
+    let (src, _) = st.ws.lock().unwrap().source(&name)?;
     let dir = st.cfg.dir.clone();
-    match blocking(move || actions::simulate(&d, &dir, &req)).await? {
+    match blocking(move || actions::simulate(src, &dir, &req)).await? {
         Ok(trace) => ok(json!(trace)),
         Err(SimError::Load(issues)) => Err(ApiErr(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -440,6 +505,7 @@ impl From<RunError> for ApiErr {
             RunError::AlreadyRunning | RunError::TooMany => {
                 refuse(StatusCode::CONFLICT, &e.to_string())
             }
+            RunError::Refused(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
             RunError::Load(i) => ApiErr(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({ "error": i.message, "issues": [i] }),
@@ -458,13 +524,13 @@ struct RunStart {
 
 async fn run_start(State(st): State<AppState>, Path(name): Path<String>, b: Bytes) -> Res {
     let r: RunStart = body(&b)?;
-    let (d, rev) = st.ws.lock().unwrap().get(&name)?;
+    let (src, rev) = st.ws.lock().unwrap().source(&name)?;
     let (runs, dir) = (st.runs.clone(), st.cfg.dir.clone());
     let (publish, hardware) = (publish_interval(r.publish_ms), r.hardware);
     let ws = st.ws.clone();
     let tags = blocking(move || {
-        let alive = || ws.lock().unwrap().get(&name).is_ok();
-        runs.start(&name, &d, rev, &dir, publish, hardware, alive)
+        let alive = || ws.lock().unwrap().source(&name).is_ok();
+        runs.start(&name, src, rev, &dir, publish, hardware, alive)
     })
     .await??;
     ok(json!({ "tags": tags }))
@@ -559,6 +625,98 @@ async fn import(State(st): State<AppState>, b: Bytes) -> Res {
     ok(json!({ "rev": rev, "warnings": warnings }))
 }
 
+#[derive(Deserialize)]
+struct NewFromTemplate {
+    name: String,
+}
+
+/// What a template is, for a picker: its manifest and whether its data has to be fetched first.
+pub(super) fn template_info(t: &Template) -> Value {
+    let mut v = json!(t.manifest);
+    v["needs_data"] = json!(t
+        .manifest
+        .data
+        .as_ref()
+        .is_some_and(|d| d.mode == DataMode::Fetch));
+    v
+}
+
+pub(super) fn created(c: &Created) -> Value {
+    json!({ "rev": c.rev, "kind": c.kind, "notice": c.notice })
+}
+
+pub(super) fn new_from_template(
+    ws: &Shared,
+    template: &str,
+    name: &str,
+) -> Result<Created, WsError> {
+    let t = templates::find(template).ok_or_else(|| WsError::NoTemplate(template.into()))?;
+    ws.lock().unwrap().create_from_template(&t, name)
+}
+
+async fn template_list() -> Res {
+    ok(json!(templates::all()
+        .iter()
+        .map(template_info)
+        .collect::<Vec<_>>()))
+}
+
+async fn template_new(State(st): State<AppState>, Path(template): Path<String>, b: Bytes) -> Res {
+    let r: NewFromTemplate = body(&b)?;
+    ok(created(&new_from_template(&st.ws, &template, &r.name)?))
+}
+
+async fn suggest(State(st): State<AppState>, Query(a): Query<super::suggest::Args>) -> Res {
+    ok(super::suggest::answer(&st.ws, &st.cfg.dir, &a)?)
+}
+
+// ---- lessons: the learner's work is the workspace diagram `lesson-<name>`; the rest is computed from the lesson ------
+
+async fn lessons_list() -> Res {
+    ok(json!(actions::lessons_list()))
+}
+
+async fn lesson_get(Path(name): Path<String>) -> Res {
+    ok(json!(actions::lesson_get(&name)?))
+}
+
+async fn lesson_start(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    ok(json!(actions::lesson_start(&st.ws, &name)?))
+}
+
+async fn lesson_hint(Path((name, n, level)): Path<(String, usize, usize)>) -> Res {
+    ok(json!({ "hint": actions::lesson_hint(&name, n, level)? }))
+}
+
+async fn lesson_check(State(st): State<AppState>, Path((name, n)): Path<(String, usize)>) -> Res {
+    let src = st
+        .ws
+        .lock()
+        .unwrap()
+        .source(&actions::lesson_diagram(&name))?
+        .0;
+    let dir = st.cfg.dir.clone();
+    let results = blocking(move || actions::lesson_check(src, &dir, &name, n)).await??;
+    ok(json!({ "results": results }))
+}
+
+async fn lesson_show(Path((name, n)): Path<(String, usize)>) -> Res {
+    ok(json!({ "ops": actions::lesson_show(&name, n)? }))
+}
+
+async fn lesson_reset(Path((name, n)): Path<(String, usize)>) -> Res {
+    ok(json!({ "diagram": actions::lesson_reset(&name, n)? }))
+}
+
+async fn lesson_score(State(st): State<AppState>, Path(name): Path<String>) -> Res {
+    actions::lesson_can_score(&name)?;
+    let d = snapshot(&st, &actions::lesson_diagram(&name))?;
+    let dir = st.cfg.dir.clone();
+    ok(json!(
+        blocking(move || actions::lesson_score(&d, &dir, &name)).await??
+    ))
+}
+
 /// `<name>-<arch>`, the only file names `bundle` writes.
 fn bundle_file(file: &str) -> bool {
     file.rsplit_once('-')
@@ -624,6 +782,60 @@ async fn events(
         e
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ---- tutor: the key is held in memory, never returned; the provider is called from the server --------------------
+
+#[cfg(feature = "elastic")]
+async fn tutor_key_get(State(st): State<AppState>) -> Res {
+    ok(json!({ "configured": st.tutor.keys.configured() }))
+}
+
+#[cfg(feature = "elastic")]
+async fn tutor_key_clear(State(st): State<AppState>) -> Res {
+    st.tutor.keys.clear();
+    ok(json!({ "configured": false }))
+}
+
+/// Only over loopback, from a loopback peer. The errors never repeat the body (a serde message can quote a value).
+#[cfg(feature = "elastic")]
+async fn tutor_key_set(State(st): State<AppState>, req: Request) -> Res {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if !st.tutor.key_allowed(peer) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "the API key is accepted only from this machine, on a loopback --listen address",
+        ));
+    }
+    let b = axum::body::to_bytes(req.into_body(), 4096)
+        .await
+        .map_err(|_| refuse(StatusCode::BAD_REQUEST, "the body is too large"))?;
+    let key = serde_json::from_slice::<Value>(&b)
+        .ok()
+        .and_then(|v| v["key"].as_str().map(String::from))
+        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "send {\"key\": \"...\"}"))?;
+    st.tutor
+        .keys
+        .set(&key)
+        .map_err(|m| refuse(StatusCode::BAD_REQUEST, &m))?;
+    ok(json!({ "configured": true }))
+}
+
+#[cfg(feature = "elastic")]
+async fn tutor_ask(State(st): State<AppState>, b: Bytes) -> Res {
+    let r: super::tutor::AskRequest = body(&b)?;
+    let key = st
+        .tutor
+        .keys
+        .get()
+        .ok_or_else(|| refuse(StatusCode::CONFLICT, "no API key is set"))?;
+    match blocking(move || super::tutor::ask(&st, &key, &r)).await? {
+        Ok(answer) => ok(json!({ "answer": answer })),
+        Err(m) => Err(refuse(StatusCode::BAD_GATEWAY, &m)),
+    }
 }
 
 #[cfg(test)]

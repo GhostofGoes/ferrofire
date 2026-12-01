@@ -2,11 +2,12 @@
 //! a broadcast of every change. Ops check structure only (ids, types, wire ends), never full validation, so a
 //! half-built diagram stays editable.
 
-use super::actions::{self, PortInfo};
+use super::actions::{self, PortInfo, Source};
 use crate::model::diagram::layout::{self, ArrangeRequest};
 use crate::model::diagram::{
     block_ports, is_id, parse, terminal_clash, to_yaml, Block, Diagram, Dir, Param, Port, Wire,
 };
+use crate::templates::{self, Form, Template};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     AddBlock {
@@ -81,11 +82,21 @@ pub enum EventKind {
     Error,
 }
 
+/// What a workspace file is: a version 2 diagram (canvas, edits) or a version 1 run-only model (run, tags, plots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Diagram,
+    Model,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub name: String,
     pub rev: u64,
     pub kind: EventKind,
+    /// What the file is.
+    pub form: Kind,
     pub diagram: Option<Diagram>,
     /// The ports of `diagram`'s blocks, so a client need not know what a block type has.
     pub ports: Option<BTreeMap<String, Vec<PortInfo>>>,
@@ -96,7 +107,9 @@ pub struct Event {
 pub struct Summary {
     pub name: String,
     pub rev: u64,
+    /// 0 for a model.
     pub blocks: usize,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +123,9 @@ pub enum WsError {
     Invalid(String),
     /// A well-formed request the layout cannot satisfy.
     Layout(String),
+    NoTemplate(String),
+    /// A run-only model has no canvas: the message says what to do instead.
+    RunOnly(String),
     Io(String),
 }
 
@@ -132,6 +148,14 @@ impl fmt::Display for WsError {
             }
             Self::NotFound(n) => write!(f, "no diagram `{n}`"),
             Self::Exists(n) => write!(f, "diagram `{n}` already exists"),
+            Self::NoTemplate(n) => write!(
+                f,
+                "no template `{n}` (see list_templates or GET /api/templates)"
+            ),
+            Self::RunOnly(n) => write!(
+                f,
+                "run-only model `{n}` has no canvas: run, simulate and read its tags, or edit {n}.yaml"
+            ),
             Self::Conflict { current } => {
                 write!(f, "stale base_rev: the diagram is at revision {current}")
             }
@@ -159,9 +183,25 @@ struct Entry {
     rev: u64,
 }
 
+/// A version 1 file, kept as text: the engine loads it when it runs.
+struct ModelEntry {
+    text: String,
+    rev: u64,
+}
+
+/// What `create_from_template` made.
+#[derive(Debug, PartialEq)]
+pub struct Created {
+    pub rev: u64,
+    pub kind: Kind,
+    /// Data the template needs that is not in the directory yet, and how to get it.
+    pub notice: Option<String>,
+}
+
 pub struct Workspace {
     dir: PathBuf,
     entries: BTreeMap<String, Entry>,
+    models: BTreeMap<String, ModelEntry>,
     /// mtime and size of every `*.yaml` already read or written, so the poll reloads only what changed on disk.
     seen: HashMap<String, Sig>,
     /// Files whose last version on disk does not parse, with why: edits refuse to save over them.
@@ -171,14 +211,7 @@ pub struct Workspace {
     tx: broadcast::Sender<Event>,
 }
 
-/// `^[a-z0-9][a-z0-9_-]{0,63}$`
-pub(crate) fn name_ok(n: &str) -> bool {
-    let b = n.as_bytes();
-    (1..=64).contains(&b.len())
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
-}
+pub(crate) use crate::templates::name_ok;
 
 fn io(e: impl fmt::Display) -> WsError {
     WsError::Io(e.to_string())
@@ -445,6 +478,11 @@ fn check(d: &Diagram) -> Result<(), WsError> {
     (d.wires.iter()).try_for_each(|w| connect(&mut t, &w.from, &w.to))
 }
 
+enum Loaded {
+    Diagram(Diagram),
+    Model(String),
+}
+
 #[derive(Deserialize)]
 struct Version {
     version: u32,
@@ -456,6 +494,7 @@ impl Workspace {
         let mut w = Workspace {
             dir: dir.to_path_buf(),
             entries: BTreeMap::new(),
+            models: BTreeMap::new(),
             seen: HashMap::new(),
             broken: HashMap::new(),
             high: HashMap::new(),
@@ -474,13 +513,53 @@ impl Workspace {
     }
 
     pub fn list(&self) -> Vec<Summary> {
-        (self.entries.iter())
-            .map(|(n, e)| Summary {
-                name: n.clone(),
-                rev: e.rev,
-                blocks: e.d.blocks.len(),
-            })
-            .collect()
+        let diagrams = self.entries.iter().map(|(n, e)| Summary {
+            name: n.clone(),
+            rev: e.rev,
+            blocks: e.d.blocks.len(),
+            kind: Kind::Diagram,
+        });
+        let models = self.models.iter().map(|(n, e)| Summary {
+            name: n.clone(),
+            rev: e.rev,
+            blocks: 0,
+            kind: Kind::Model,
+        });
+        let mut all: Vec<Summary> = diagrams.chain(models).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    }
+
+    /// The text and revision of a run-only model.
+    pub fn model(&self, name: &str) -> Result<(String, u64), WsError> {
+        if !name_ok(name) {
+            return Err(WsError::BadName(name.into()));
+        }
+        (self.models.get(name))
+            .map(|e| (e.text.clone(), e.rev))
+            .ok_or_else(|| WsError::NotFound(name.into()))
+    }
+
+    pub fn model_text(&self, name: &str) -> Result<String, WsError> {
+        self.model(name).map(|m| m.0)
+    }
+
+    /// What a run, a simulation or a tag list reads: the diagram or the model of that name, and its revision.
+    pub fn source(&self, name: &str) -> Result<(Source, u64), WsError> {
+        match self.model(name) {
+            Ok((text, rev)) => Ok((
+                Source::Model {
+                    name: name.into(),
+                    text,
+                },
+                rev,
+            )),
+            Err(WsError::NotFound(_)) => {
+                let (d, rev) = self.get(name)?;
+                Ok((Source::Diagram(d), rev))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn get(&self, name: &str) -> Result<(Diagram, u64), WsError> {
@@ -491,6 +570,9 @@ impl Workspace {
     fn entry(&self, name: &str) -> Result<&Entry, WsError> {
         if !name_ok(name) {
             return Err(WsError::BadName(name.into()));
+        }
+        if self.models.contains_key(name) {
+            return Err(WsError::RunOnly(name.into()));
         }
         self.entries
             .get(name)
@@ -514,12 +596,18 @@ impl Workspace {
         diagram: Option<Diagram>,
         error: Option<String>,
     ) {
+        let form = if self.models.contains_key(name) {
+            Kind::Model
+        } else {
+            Kind::Diagram
+        };
         // no subscriber is not an error
         self.tx
             .send(Event {
                 name: name.into(),
                 rev,
                 kind,
+                form,
                 ports: diagram.as_ref().map(actions::ports),
                 diagram,
                 error,
@@ -527,8 +615,8 @@ impl Workspace {
             .ok();
     }
 
-    /// Write `d` (temp file, then rename), record it at `rev` and broadcast it.
-    fn commit(&mut self, name: &str, d: Diagram, rev: u64) -> Result<u64, WsError> {
+    /// Write `text` to `<name>.yaml` (temp file, then rename) and note its mtime as seen.
+    fn save(&mut self, name: &str, text: &str, rev: u64) -> Result<(), WsError> {
         let path = self.path(name);
         // unique per process and per call: another process may save the same diagram at the same moment
         static TMP: AtomicU64 = AtomicU64::new(0);
@@ -540,7 +628,7 @@ impl Workspace {
         let saved = (|| {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(to_yaml(&d).as_bytes())?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?; // on disk before the rename, so a crash never leaves an empty `<name>.yaml`
             std::fs::rename(&tmp, &path)
         })();
@@ -553,18 +641,19 @@ impl Workspace {
             self.seen.insert(name.into(), s);
         }
         self.broken.remove(name);
+        Ok(())
+    }
+
+    /// Write `d`, record it at `rev` and broadcast it.
+    fn commit(&mut self, name: &str, d: Diagram, rev: u64) -> Result<u64, WsError> {
+        self.save(name, &to_yaml(&d), rev)?;
         self.emit(name, rev, EventKind::Changed, Some(d.clone()), None);
         self.entries.insert(name.into(), Entry { d, rev });
         Ok(rev)
     }
 
     pub fn create(&mut self, name: &str, d: Option<Diagram>) -> Result<u64, WsError> {
-        if !name_ok(name) {
-            return Err(WsError::BadName(name.into()));
-        }
-        if self.entries.contains_key(name) || self.path(name).exists() {
-            return Err(WsError::Exists(name.into()));
-        }
+        self.free(name)?;
         let d = d.unwrap_or(Diagram {
             version: 2,
             dt: 0.05,
@@ -577,6 +666,69 @@ impl Workspace {
         check(&d)?;
         let rev = self.next_rev(name);
         self.commit(name, d, rev)
+    }
+
+    /// `BadName` for a name no file may have, `Exists` when a diagram, a model or a file has it.
+    fn free(&self, name: &str) -> Result<(), WsError> {
+        if !name_ok(name) {
+            return Err(WsError::BadName(name.into()));
+        }
+        let taken = self.entries.contains_key(name) || self.models.contains_key(name);
+        if taken || self.path(name).exists() {
+            return Err(WsError::Exists(name.into()));
+        }
+        Ok(())
+    }
+
+    /// A new run-only model: `yaml` must be a version 1 file.
+    pub fn create_model(&mut self, name: &str, yaml: &str) -> Result<u64, WsError> {
+        self.free(name)?;
+        let v = serde_saphyr::from_str::<Version>(yaml).map_err(|e| bad(e.to_string()))?;
+        if v.version != 1 {
+            return Err(bad(format!(
+                "a run-only model is version 1, not {}",
+                v.version
+            )));
+        }
+        let rev = self.next_rev(name);
+        self.save(name, yaml, rev)?;
+        self.models.insert(
+            name.into(),
+            ModelEntry {
+                text: yaml.into(),
+                rev,
+            },
+        );
+        self.emit(name, rev, EventKind::Changed, None, None);
+        Ok(rev)
+    }
+
+    /// New from a template: a diagram or a run-only model named `name`. Nothing is written when the name is bad or
+    /// taken.
+    pub fn create_from_template(&mut self, t: &Template, name: &str) -> Result<Created, WsError> {
+        self.free(name)?;
+        let files = templates::instantiate(t, name).map_err(bad)?;
+        let (main, extras) = files.split_first().expect("a manifest lists a file");
+        templates::put_new(&self.dir, extras).map_err(WsError::Io)?;
+        let (kind, rev) = self
+            .create_text(name, t.manifest.form, &main.1)
+            .inspect_err(|_| {
+                for (f, _) in extras {
+                    let _ = std::fs::remove_file(self.dir.join(f));
+                }
+            })?;
+        let notice = templates::missing_data(t, &self.dir, name);
+        Ok(Created { rev, kind, notice })
+    }
+
+    fn create_text(&mut self, name: &str, form: Form, text: &str) -> Result<(Kind, u64), WsError> {
+        match form {
+            Form::Diagram => {
+                let d = parse(text).map_err(bad)?;
+                Ok((Kind::Diagram, self.create(name, Some(d))?))
+            }
+            Form::Model => Ok((Kind::Model, self.create_model(name, text)?)),
+        }
     }
 
     /// The diagram and its revision for an edit based on `base_rev`, after a look at the disk: a hand edit that
@@ -648,16 +800,20 @@ impl Workspace {
     }
 
     pub fn delete(&mut self, name: &str) -> Result<(), WsError> {
-        let rev = self.entry(name)?.rev;
+        let rev = match self.models.get(name) {
+            Some(m) => m.rev,
+            None => self.entry(name)?.rev,
+        };
         match std::fs::remove_file(self.path(name)) {
             // already gone (removed by hand since the last poll): the goal is met
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
             _ => {}
         }
-        self.entries.remove(name);
-        self.seen.remove(name);
         self.broken.remove(name);
         self.emit(name, rev, EventKind::Deleted, None, None);
+        self.entries.remove(name);
+        self.models.remove(name);
+        self.seen.remove(name);
         Ok(())
     }
 
@@ -693,37 +849,39 @@ impl Workspace {
                 changed.push(name);
             }
         }
-        let gone: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|n| !on_disk.contains(n))
-            .cloned()
+        let gone: Vec<(String, u64)> = (self.entries.iter())
+            .map(|(n, e)| (n, e.rev))
+            .chain(self.models.iter().map(|(n, e)| (n, e.rev)))
+            .filter(|(n, _)| !on_disk.contains(n))
+            .map(|(n, rev)| (n.clone(), rev))
             .collect();
-        for n in gone {
-            let e = self.entries.remove(&n).expect("listed above");
+        for (n, rev) in gone {
+            self.emit(&n, rev, EventKind::Deleted, None, None);
+            self.entries.remove(&n);
+            self.models.remove(&n);
             self.seen.remove(&n);
             self.broken.remove(&n);
-            self.emit(&n, e.rev, EventKind::Deleted, None, None);
             changed.push(n);
         }
         changed
     }
 
-    /// Read `name` from `p`: a diagram replaces the entry (true), one that does not parse is remembered as broken
-    /// and announced, a file that is not version 2 is ignored.
+    /// Read `name` from `p`: a diagram or a model replaces the entry (true), a file that does not parse is remembered as
+    /// broken and announced.
     fn reload(&mut self, name: &str, p: &Path) -> bool {
         match Self::load(p) {
-            Ok(Some(d)) => {
+            Ok(loaded) => {
                 let rev = self.next_rev(name);
                 self.high.insert(name.into(), rev);
                 self.broken.remove(name);
-                self.emit(name, rev, EventKind::Changed, Some(d.clone()), None);
-                self.entries.insert(name.into(), Entry { d, rev });
+                self.adopt(name, rev, loaded);
                 true
             }
-            Ok(None) => false,
             Err(e) => {
-                let rev = self.entries.get(name).map_or(0, |e| e.rev);
+                let rev = match self.models.get(name) {
+                    Some(m) => m.rev,
+                    None => self.entries.get(name).map_or(0, |e| e.rev),
+                };
                 let msg = format!("{name}.yaml: {e}");
                 self.emit(name, rev, EventKind::Error, None, Some(msg));
                 self.broken.insert(name.into(), e);
@@ -732,15 +890,32 @@ impl Workspace {
         }
     }
 
-    /// `Ok(None)`: not a version 2 file, ignored.
-    fn load(p: &Path) -> Result<Option<Diagram>, String> {
+    /// Hold what was read from disk as a diagram or a model, whichever it was before, and say so.
+    fn adopt(&mut self, name: &str, rev: u64, loaded: Loaded) {
+        match loaded {
+            Loaded::Diagram(d) => {
+                self.models.remove(name);
+                self.emit(name, rev, EventKind::Changed, Some(d.clone()), None);
+                self.entries.insert(name.into(), Entry { d, rev });
+            }
+            Loaded::Model(text) => {
+                self.entries.remove(name);
+                self.models.insert(name.into(), ModelEntry { text, rev });
+                self.emit(name, rev, EventKind::Changed, None, None);
+            }
+        }
+    }
+
+    /// A version 2 file is a diagram, a version 1 file a run-only model; another version is an error.
+    fn load(p: &Path) -> Result<Loaded, String> {
         let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
         match serde_saphyr::from_str::<Version>(&text)
             .map_err(|e| e.to_string())?
             .version
         {
-            2 => parse(&text).map(Some),
-            _ => Ok(None),
+            2 => parse(&text).map(Loaded::Diagram),
+            1 => Ok(Loaded::Model(text)),
+            v => Err(format!("unsupported version {v}")),
         }
     }
 }

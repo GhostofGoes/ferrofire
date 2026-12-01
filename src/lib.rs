@@ -20,6 +20,8 @@ pub mod health;
 pub mod helics;
 pub mod hint;
 pub mod hw;
+#[cfg(feature = "studio")]
+pub mod lessons;
 pub mod log;
 pub mod model;
 pub mod power;
@@ -31,6 +33,7 @@ pub mod simulink;
 #[cfg(feature = "studio")]
 pub mod studio;
 pub mod sys;
+pub mod templates;
 pub mod top;
 pub mod trace;
 pub mod transport;

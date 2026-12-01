@@ -1,5 +1,5 @@
 use ferrofire::model::diagram::{parse, Param};
-use ferrofire::studio::workspace::{EventKind, Op, Workspace, WsError};
+use ferrofire::studio::workspace::{EventKind, Kind, Op, Workspace, WsError};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -410,20 +410,33 @@ fn bad_names_refused() {
 }
 
 #[test]
-fn v1_files_ignored() {
+fn v1_files_are_models_and_other_versions_are_errors() {
     let d = dir("v1");
     fs::copy("models/waterway.yaml", d.join("waterway.yaml")).unwrap();
     fs::write(d.join("v2.yaml"), "version: 2\ndt: 0.05\n").unwrap();
+    fs::write(d.join("v3.yaml"), "version: 3\ndt: 0.05\n").unwrap();
     fs::write(d.join("note.txt"), "x").unwrap();
     fs::write(d.join("Bad Name.yaml"), "version: 2\ndt: 0.05\n").unwrap();
     let mut ws = Workspace::open(&d).unwrap();
-    let names: Vec<_> = ws.list().into_iter().map(|s| s.name).collect();
-    assert_eq!(names, ["v2"]);
+    let names: Vec<_> = ws.list().into_iter().map(|s| (s.name, s.kind)).collect();
+    assert_eq!(
+        names,
+        [
+            ("v2".to_string(), Kind::Diagram),
+            ("waterway".to_string(), Kind::Model)
+        ]
+    );
     assert!(ws.rescan().is_empty());
     assert_eq!(
         ws.create("waterway", None),
         Err(WsError::Exists("waterway".into()))
     );
+    let mut rx = ws.subscribe();
+    fs::write(d.join("v4.yaml"), "version: 4\ndt: 0.05\n").unwrap();
+    assert!(ws.rescan().is_empty());
+    let e = rx.try_recv().unwrap();
+    assert_eq!((e.name.as_str(), e.kind), ("v4", EventKind::Error));
+    assert!(e.error.unwrap().contains("unsupported version 4"));
 }
 
 #[test]
@@ -535,6 +548,172 @@ fn two_arranges_in_one_edit_report_first_from_and_last_to() {
         )
         .unwrap();
     assert_eq!(e.moved.unwrap(), vec![]);
+}
+
+const V1: &str = "version: 1\ndt: 0.1\ninputs:\n  x: {tag: x}\noutputs:\n  y: {tag: y, expr: x}\n";
+
+#[test]
+fn create_model_writes_and_lists_as_model() {
+    let mut ws = Workspace::open(&dir("cm")).unwrap();
+    let mut rx = ws.subscribe();
+    let rev = ws.create_model("m", V1).unwrap();
+    assert_eq!(rev, 1);
+    assert_eq!(fs::read_to_string(ws.dir().join("m.yaml")).unwrap(), V1);
+    let l = ws.list();
+    assert_eq!(
+        (l[0].name.as_str(), l[0].kind, l[0].blocks),
+        ("m", Kind::Model, 0)
+    );
+    assert_eq!(ws.model_text("m").unwrap(), V1);
+    assert!(matches!(ws.get("m"), Err(WsError::RunOnly(_))));
+    let e = rx.try_recv().unwrap();
+    assert_eq!(
+        (e.name.as_str(), e.kind, e.rev),
+        ("m", EventKind::Changed, 1)
+    );
+    assert!(e.diagram.is_none());
+    assert_eq!(e.form, Kind::Model);
+    // a diagram and a model share the list, sorted by name
+    ws.create("a", None).unwrap();
+    let names: Vec<_> = ws.list().into_iter().map(|s| (s.name, s.kind)).collect();
+    assert_eq!(
+        names,
+        [
+            ("a".to_string(), Kind::Diagram),
+            ("m".to_string(), Kind::Model)
+        ]
+    );
+    ws.delete("m").unwrap();
+    assert!(!ws.dir().join("m.yaml").exists());
+    assert!(matches!(ws.model_text("m"), Err(WsError::NotFound(_))));
+    // a recreated model never reuses a revision
+    assert_eq!(ws.create_model("m", V1).unwrap(), 2);
+}
+
+#[test]
+fn create_model_refuses_an_existing_diagram_name() {
+    let mut ws = ws_with_a("cmx");
+    assert_eq!(ws.create_model("a", V1), Err(WsError::Exists("a".into())));
+    assert_eq!(ws.create("a", None), Err(WsError::Exists("a".into())));
+    ws.create_model("m", V1).unwrap();
+    assert_eq!(ws.create_model("m", V1), Err(WsError::Exists("m".into())));
+    assert_eq!(ws.create("m", None), Err(WsError::Exists("m".into())));
+    assert!(matches!(
+        ws.create_model("A b", V1),
+        Err(WsError::BadName(_))
+    ));
+    assert!(matches!(
+        ws.create_model("n", "version: 2\ndt: 1\n"),
+        Err(WsError::Invalid(_))
+    ));
+    assert!(!ws.dir().join("n.yaml").exists());
+    // a model is not editable as a diagram
+    assert!(matches!(ws.edit("m", None, &[]), Err(WsError::RunOnly(_))));
+}
+
+#[test]
+fn rescan_picks_up_a_version_1_file_as_a_model() {
+    let mut ws = Workspace::open(&dir("rs1")).unwrap();
+    fs::write(ws.dir().join("m.yaml"), V1).unwrap();
+    assert_eq!(ws.rescan(), ["m"]);
+    assert_eq!(ws.list()[0].kind, Kind::Model);
+    assert_eq!(ws.model_text("m").unwrap(), V1);
+    // opened afresh, the same
+    let ws2 = Workspace::open(ws.dir()).unwrap();
+    assert_eq!(ws2.list()[0].kind, Kind::Model);
+    // changed on disk: reloaded
+    let mut ws = ws;
+    let p = ws.dir().join("m.yaml");
+    fs::write(&p, format!("{V1}# edited\n")).unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(100))
+        .unwrap();
+    assert_eq!(ws.rescan(), ["m"]);
+    assert!(ws.model_text("m").unwrap().ends_with("# edited\n"));
+    // rewritten as a diagram: it is a diagram now, and no longer a model
+    fs::write(&p, "version: 2\ndt: 0.1\nblocks: []\nwires: []\n").unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(200))
+        .unwrap();
+    assert_eq!(ws.rescan(), ["m"]);
+    assert_eq!(ws.list().len(), 1);
+    assert_eq!(ws.list()[0].kind, Kind::Diagram);
+    // removed on disk
+    fs::remove_file(&p).unwrap();
+    assert_eq!(ws.rescan(), ["m"]);
+    assert!(ws.list().is_empty());
+}
+
+#[test]
+fn a_model_from_a_template_is_created_with_its_notice() {
+    use ferrofire::templates::find;
+    let mut ws = Workspace::open(&dir("tpl")).unwrap();
+    let c = ws
+        .create_from_template(&find("waterway").unwrap(), "w")
+        .unwrap();
+    assert_eq!((c.kind, c.rev, c.notice), (Kind::Model, 1, None));
+    assert!(ws
+        .model_text("w")
+        .unwrap()
+        .starts_with("# template: waterway\n"));
+    let c = ws
+        .create_from_template(&find("ieee9").unwrap(), "g")
+        .unwrap();
+    assert_eq!((c.kind, c.rev), (Kind::Diagram, 1));
+    assert_eq!(ws.get("g").unwrap().0.version, 2);
+    // taken, bad, unknown: nothing written
+    let before = fs::read_dir(ws.dir()).unwrap().count();
+    assert_eq!(
+        ws.create_from_template(&find("ieee9").unwrap(), "w"),
+        Err(WsError::Exists("w".into()))
+    );
+    assert_eq!(
+        ws.create_from_template(&find("ieee9").unwrap(), "g"),
+        Err(WsError::Exists("g".into()))
+    );
+    assert!(matches!(
+        ws.create_from_template(&find("ieee9").unwrap(), "../x"),
+        Err(WsError::BadName(_))
+    ));
+    assert_eq!(fs::read_dir(ws.dir()).unwrap().count(), before);
+}
+
+#[test]
+fn a_failed_template_create_removes_its_extra_files() {
+    use ferrofire::templates::Template;
+    let mut ws = Workspace::open(&dir("tplx")).unwrap();
+    let m = "name: x\ntitle: X\ncategory: water\nform: model\ndescription: d\nsource: {citation: c, url: u, licence: l}\ntry_first: []\nfiles:\n  - {from: a, as: \"{name}.yaml\"}\n  - {from: b, as: \"{name}.csv\"}\n";
+    let t = Template::parse(m, &[("a", "version: 3\n"), ("b", "1,2\n")]).unwrap();
+    assert!(matches!(
+        ws.create_from_template(&t, "x"),
+        Err(WsError::Invalid(_))
+    ));
+    assert_eq!(fs::read_dir(ws.dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_model_edited_to_a_bad_version_reports_its_own_rev() {
+    let d = dir("modbad");
+    fs::copy("models/waterway.yaml", d.join("w.yaml")).unwrap();
+    let mut ws = Workspace::open(&d).unwrap();
+    let mut rx = ws.subscribe();
+    let p = d.join("w.yaml");
+    fs::write(&p, "version: 3\ndt: 0.05\n").unwrap();
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(200))
+        .unwrap();
+    assert!(ws.rescan().is_empty());
+    let e = rx.try_recv().unwrap();
+    assert_eq!((e.kind, e.rev), (EventKind::Error, 1));
 }
 
 #[test]

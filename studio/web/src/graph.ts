@@ -10,6 +10,8 @@ export interface BlockData extends Record<string, unknown> {
   messages: string[];
   /** ports an issue names, drawn red */
   badPorts: string[];
+  /** green or red from a lesson check, beside the issue outline */
+  mark?: "ok" | "fail";
   /** the width of a bus drawn as a bar; absent for a box */
   bar?: number;
 }
@@ -30,7 +32,7 @@ export function size(d: Diagram, b: Block, registry: BlockType[]): [number, numb
 const BELOW = "#b";
 export const portName = (handle: string | null | undefined): string => (handle ?? "").replace(BELOW, "");
 
-export function toFlow(d: Diagram, ports: Ports, issues: Issue[], selected?: string, registry: BlockType[] = []): { nodes: BlockNode[]; edges: Edge[] } {
+export function toFlow(d: Diagram, ports: Ports, issues: Issue[], selected?: string, registry: BlockType[] = [], marks: Record<string, "ok" | "fail"> = {}): { nodes: BlockNode[]; edges: Edge[] } {
   const pos = new Map(d.blocks.map((b, i) => [b.id, b.at ?? spot(i)]));
   const box = new Map(d.blocks.map((b) => [b.id, size(d, b, registry)]));
   const bar = (id: string) => registry.find((t) => t.name === d.blocks.find((b) => b.id === id)?.type)?.shape === "bar";
@@ -47,6 +49,7 @@ export function toFlow(d: Diagram, ports: Ports, issues: Issue[], selected?: str
         ports: ports[b.id] ?? [],
         messages: mine.map((x) => x.message),
         badPorts: mine.flatMap((x) => (x.port ? [x.port] : [])),
+        ...(marks[b.id] ? { mark: marks[b.id] } : {}),
         ...(bar(b.id) ? { bar: box.get(b.id)![0] } : {}),
       },
     };
@@ -105,6 +108,19 @@ export function canConnect(c: Conn, ports: Ports): boolean {
   const b = kindOf(ports, `${c.target}.${portName(c.targetHandle)}`);
   return a === undefined || b === undefined || a === b;
 }
+
+const CAND = "\0candidate";
+/** Could a block of type `cand` be wired to `sel` (a block, or one of its ports)? Same rule as a dragged wire; a block
+ *  the ports map does not know is left to the server, so it fits. */
+export function fits(sel: { block: string; port?: string }, ports: Ports, cand: BlockType): boolean {
+  const mine = (ports[sel.block] ?? []).filter((p) => sel.port === undefined || p.name === sel.port);
+  if (mine.length === 0) return true;
+  const all = { ...ports, [CAND]: cand.ports };
+  return mine.some((m) => cand.ports.some((c) => canConnect({ source: sel.block, sourceHandle: m.name, target: CAND, targetHandle: c.name }, all)));
+}
+
+/** The ones for which `fit` holds first; each side keeps its order. */
+export const fitFirst = <T,>(xs: T[], fit: (x: T) => boolean): T[] => [...xs.filter(fit), ...xs.filter((x) => !fit(x))];
 
 /** An In or Out handle fixes the direction whichever way it was drawn; a terminal pair stays as drawn. */
 export function connectOp(c: Conn, ports: Ports): Op {

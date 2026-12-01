@@ -470,3 +470,229 @@ fn peek_reads_inputs_and_binary_values() {
     assert_eq!(model.peek("b"), Some(1.0));
     assert_eq!(model.peek("o"), Some(3.0));
 }
+
+// ---- lessons ----------------------------------------------------------------------------------------------------
+
+const TANK: &str = "tank-to-quadruple";
+
+fn shared(d: &Path) -> ferrofire::studio::workspace::Shared {
+    std::sync::Arc::new(std::sync::Mutex::new(
+        ferrofire::studio::workspace::Workspace::open(d).unwrap(),
+    ))
+}
+
+#[test]
+fn lesson_get_never_contains_show_ops_or_improved() {
+    let v = serde_json::to_value(lesson_get(TANK).unwrap()).unwrap();
+    let s = v.to_string();
+    for banned in ["\"show\"", "\"improved\"", "add_block", "\"op\":"] {
+        assert!(!s.contains(banned), "{banned} leaked: {s}");
+    }
+    let first = &v["steps"][0];
+    assert_eq!(first["hints"], 3, "a count, never the hint text");
+    assert!(first["checks"][0]["text"].is_string());
+    assert!(first["say"].is_string() && first["learn"].is_string());
+    assert_eq!(first["kind"], "build");
+    assert_eq!(v["steps"][1]["kind"], "observe");
+    assert!(v["sources"]["johansson"]["cite"].is_string());
+    assert_eq!(v["score"]["better"], "lower");
+    assert!(matches!(lesson_get("nope"), Err(LessonError::NotFound(_))));
+}
+
+#[test]
+fn lessons_list_summarizes_every_lesson() {
+    let l = lessons_list();
+    assert_eq!(l.len(), ferrofire::lessons::all().len());
+    let t = l.iter().find(|s| s.name == TANK).unwrap();
+    assert_eq!(t.steps, ferrofire::lessons::find(TANK).unwrap().steps.len());
+    assert_eq!((t.kind, t.unverified), ("build", true));
+    assert!(!t.title.is_empty() && !t.goal.is_empty());
+}
+
+#[test]
+fn a_lesson_on_a_model_template_is_run_only() {
+    let model = ferrofire::templates::all()
+        .into_iter()
+        .find(|t| t.manifest.form == ferrofire::templates::Form::Model)
+        .unwrap();
+    let y = format!(
+        "name: m\ntitle: M\ngoal: g\nstart: {{kind: template, template: {}}}\nsteps:\n  - {{title: t, say: s, checks: [{{text: c, validates: true}}], hints: [a, b, c], learn: l}}\n",
+        model.manifest.name
+    );
+    let l = ferrofire::lessons::Lesson::parse(&y).unwrap();
+    assert_eq!(lesson_kind(&l), "run_only");
+    // `start_diagram` has no diagram for a run-only lesson (`start_source` gives its model).
+    assert!(ferrofire::lessons::start_diagram(&l)
+        .unwrap_err()
+        .contains("run-only model"));
+    assert_eq!(
+        lesson_kind(&ferrofire::lessons::find(TANK).unwrap()),
+        "build"
+    );
+}
+
+#[test]
+fn a_run_only_lesson_starts_as_a_model_and_its_checks_run_on_it() {
+    let d = dir("lte");
+    let ws = shared(&d);
+    let s = lesson_start(&ws, "pump-station-trip").unwrap();
+    assert_eq!(s.diagram, "lesson-pump-station-trip");
+    let (src, _) = ws.lock().unwrap().source(&s.diagram).unwrap();
+    assert!(matches!(src, Source::Model { .. }));
+    // the checks write their own inputs, so the untouched model passes steps 1 and 2
+    let r = lesson_check(src.clone(), &d, "pump-station-trip", 0).unwrap();
+    assert!(r.iter().all(|c| c.ok), "{r:?}");
+    let r = lesson_check(src, &d, "pump-station-trip", 1).unwrap();
+    assert!(r.iter().all(|c| c.ok), "{r:?}");
+    // a second start is refused, the model is not overwritten
+    assert!(matches!(
+        lesson_start(&ws, "pump-station-trip"),
+        Err(LessonError::Ws(
+            ferrofire::studio::workspace::WsError::Exists(_)
+        ))
+    ));
+}
+
+#[test]
+fn score_and_reset_on_a_run_only_lesson_refuse_in_plain_words() {
+    let d = dir("lterr");
+    let e = lesson_can_score("pump-station-trip").unwrap_err();
+    assert!(
+        matches!(&e, LessonError::Failed(m) if m == "lesson `pump-station-trip` has no score"),
+        "{e:?}"
+    );
+    let e = lesson_reset("pump-station-trip", 0).unwrap_err();
+    assert!(
+        matches!(&e, LessonError::Failed(m) if m == "lesson `pump-station-trip` has no canvas, so there is nothing to reset"),
+        "{e:?}"
+    );
+    assert!(lesson_can_score("tank-to-quadruple").is_ok());
+    assert!(matches!(
+        lesson_can_score("nope"),
+        Err(LessonError::NotFound(_))
+    ));
+    let _ = d;
+}
+
+#[test]
+fn lesson_start_refuses_a_taken_name_and_writes_nothing() {
+    use ferrofire::studio::workspace::WsError;
+    let d = dir("lstart");
+    let ws = shared(&d);
+    ws.lock()
+        .unwrap()
+        .create("lesson-tank-to-quadruple", Some(dg(PASS)))
+        .unwrap();
+    let before = to_yaml(
+        &ws.lock()
+            .unwrap()
+            .get("lesson-tank-to-quadruple")
+            .unwrap()
+            .0,
+    );
+    let files = std::fs::read_dir(&d).unwrap().count();
+    let e = lesson_start(&ws, TANK).unwrap_err();
+    assert!(matches!(e, LessonError::Ws(WsError::Exists(_))), "{e}");
+    let (now, rev) = ws.lock().unwrap().get("lesson-tank-to-quadruple").unwrap();
+    assert_eq!((to_yaml(&now), rev), (before, 1));
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), files);
+    assert!(matches!(
+        lesson_start(&ws, "nope"),
+        Err(LessonError::NotFound(_))
+    ));
+    assert_eq!(ws.lock().unwrap().list().len(), 1);
+}
+
+#[test]
+fn lesson_start_creates_the_lesson_diagram() {
+    let d = dir("lstart2");
+    let ws = shared(&d);
+    let s = lesson_start(&ws, TANK).unwrap();
+    assert_eq!((s.diagram.as_str(), s.rev), ("lesson-tank-to-quadruple", 1));
+    assert!(ws
+        .lock()
+        .unwrap()
+        .get(&s.diagram)
+        .unwrap()
+        .0
+        .blocks
+        .is_empty());
+}
+
+#[test]
+fn lesson_check_on_a_blank_diagram_is_all_red_with_details() {
+    let blank = dg("version: 2\ndt: 0.05\nblocks: []\nwires: []\n");
+    // step 1 is observe: only simulate asserts, so a blank diagram fails each with a tag detail
+    let r = lesson_check(&blank, Path::new("."), TANK, 1).unwrap();
+    assert!(!r.is_empty());
+    for c in &r {
+        assert!(!c.ok, "{c:?}");
+        assert!(c.detail.contains("not published"), "{c:?}");
+    }
+    let r0 = lesson_check(&blank, Path::new("."), TANK, 0).unwrap();
+    assert!(r0
+        .iter()
+        .any(|c| !c.ok && c.detail.contains("not published")));
+    assert!(r0.iter().all(|c| c.ok || !c.detail.is_empty()));
+    assert!(matches!(
+        lesson_check(&blank, Path::new("."), TANK, 99),
+        Err(LessonError::NotFound(_))
+    ));
+    assert!(matches!(
+        lesson_check(&blank, Path::new("."), "nope", 0),
+        Err(LessonError::NotFound(_))
+    ));
+}
+
+#[test]
+fn hints_show_reset_and_score_follow_the_lesson() {
+    let l = ferrofire::lessons::find(TANK).unwrap();
+    for level in 1..=3 {
+        assert_eq!(
+            lesson_hint(TANK, 0, level).unwrap(),
+            l.steps[0].hints[level - 1]
+        );
+    }
+    for level in [0, 4] {
+        assert!(matches!(
+            lesson_hint(TANK, 0, level),
+            Err(LessonError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        lesson_hint(TANK, 99, 1),
+        Err(LessonError::NotFound(_))
+    ));
+    assert!(matches!(
+        lesson_hint("nope", 0, 1),
+        Err(LessonError::NotFound(_))
+    ));
+
+    assert_eq!(
+        serde_json::to_value(lesson_show(TANK, 0).unwrap()).unwrap(),
+        serde_json::to_value(&l.steps[0].show).unwrap()
+    );
+    assert!(lesson_show(TANK, 0).unwrap().len() > 1);
+    assert!(matches!(
+        lesson_show(TANK, 99),
+        Err(LessonError::NotFound(_))
+    ));
+
+    // reset is the computed start of the step: step 0 starts empty, step 2 starts with steps 0 and 1 applied
+    assert!(lesson_reset(TANK, 0).unwrap().blocks.is_empty());
+    assert!(!lesson_reset(TANK, 2).unwrap().blocks.is_empty());
+    assert!(matches!(
+        lesson_reset(TANK, 99),
+        Err(LessonError::NotFound(_))
+    ));
+
+    // score: the reference scores as the reference, and does not beat itself
+    let reference = ferrofire::studio::lessons::reference_at(&l, l.steps.len() - 1).unwrap();
+    let s = lesson_score(&reference, Path::new("."), TANK).unwrap();
+    assert_eq!(s.yours, s.reference);
+    assert!(!s.beat_reference);
+    assert!(matches!(
+        lesson_score(&reference, Path::new("."), "nope"),
+        Err(LessonError::NotFound(_))
+    ));
+}

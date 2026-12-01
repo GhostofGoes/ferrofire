@@ -1,0 +1,6 @@
+# IEEE 13-node feeder (load-model-1 variant), solved natively. The data: `make ieee13-export`, then copy
+# target/ieee13/ieee13.feeder.json next to this file as {name}.feeder.json.
+version: 1
+dt: 0.05
+power:
+  feeder: "{name}.feeder.json"

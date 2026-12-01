@@ -33,12 +33,29 @@ export type Op =
   | ({ op: "arrange" } & ArrangeReq);
 export interface TagInfo { tag: string; kind: "analog" | "binary"; writable: boolean; min: number | null; max: number | null; refused: string | null }
 export interface Trace { t: number[]; series: Record<string, number[]>; refused: string[] }
-export interface Summary { name: string; rev: number; blocks: number }
+/** A workspace file: a diagram, or a run-only (version 1) model with no canvas. */
+export type Kind = "diagram" | "model";
+export interface Summary { name: string; rev: number; blocks: number; kind: Kind }
+export type Category = "power" | "water" | "industrial";
+/** One starter template as `GET /api/templates` sends it. */
+export interface TemplateInfo {
+  name: string;
+  title: string;
+  category: Category;
+  form: "diagram" | "model";
+  description: string;
+  source: { citation: string; url: string; licence: string };
+  try_first: string[];
+  needs_data: boolean;
+}
+/** The reply of `POST /api/templates/{t}/new`. */
+export interface Created { rev: number; kind: Kind; notice: string | null }
 /** A diagram change as `/api/events` sends it (`change`, `deleted` and `error`). */
 export interface WsEvent {
   name: string;
   rev: number;
   kind: "changed" | "deleted" | "error";
+  form: Kind;
   diagram: Diagram | null;
   ports: Ports | null;
   error: string | null;
@@ -131,4 +148,34 @@ export async function download(url: string, filename: string): Promise<void> {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(href);
+}
+
+/** One check result of a lesson step (`POST /api/lessons/{n}/steps/{i}/check`). */
+export interface CheckResult { id: string; text: string; ok: boolean; blocks: string[]; detail: string; unverified: boolean }
+export interface LessonSummary { name: string; title: string; goal: string; steps: number; kind: "build" | "run_only"; unverified: boolean }
+export interface LessonSource { cite: string; locator: string; licence?: string | null; unverified: boolean }
+export interface LessonStep {
+  title: string;
+  say: string;
+  kind: "build" | "observe";
+  checks: { text: string; blocks: string[]; source: string | null }[];
+  /** how many hints there are, never their text */
+  hints: number;
+  learn: string;
+}
+export interface LessonView {
+  name: string;
+  title: string;
+  goal: string;
+  kind: "build" | "run_only";
+  sources: Record<string, LessonSource>;
+  steps: LessonStep[];
+  score: { better: "lower" | "higher"; published: { value: number; source: string } | null } | null;
+}
+export interface ScoreResult {
+  yours: number;
+  reference: number;
+  published: { value: number; within: boolean; source: string; unverified: boolean } | null;
+  beat_reference: boolean;
+  unverified: boolean;
 }

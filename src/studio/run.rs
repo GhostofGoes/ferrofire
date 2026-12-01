@@ -2,7 +2,7 @@
 //! `RunEvent`s and writes from the browser or an agent checked one by one. A run belongs to no subscriber: it goes on
 //! until it is stopped, its diagram is deleted, or it fails.
 
-use super::actions::{self, Issue, TagInfo};
+use super::actions::{self, Issue, Source, TagInfo};
 use super::workspace::{Event, EventKind};
 use crate::hw::{self, Dir as HwDir};
 use crate::model::diagram::{Diagram, Dir, Param};
@@ -54,6 +54,8 @@ pub enum RunError {
     AlreadyRunning,
     TooMany,
     Load(Issue),
+    /// A model too big to stream to a browser.
+    Refused(String),
 }
 
 impl fmt::Display for RunError {
@@ -64,8 +66,22 @@ impl fmt::Display for RunError {
             Self::AlreadyRunning => f.write_str("this diagram is already running"),
             Self::TooMany => write!(f, "{MAX_RUNS} runs are going: stop one first"),
             Self::Load(i) => f.write_str(&i.message),
+            Self::Refused(m) => f.write_str(m),
         }
     }
+}
+
+/// Most tags a studio run publishes: every event carries all of them, and a browser stalls well before the 8500
+/// feeder's 367,921.
+pub const MAX_STUDIO_TAGS: usize = 50_000;
+
+pub fn check_tag_count(n: usize) -> Result<(), RunError> {
+    if n <= MAX_STUDIO_TAGS {
+        return Ok(());
+    }
+    Err(RunError::Refused(format!(
+        "this model has {n} tags, over studio's limit of {MAX_STUDIO_TAGS}: run it with `ferrofire run` and watch it with `ferrofire top`"
+    )))
 }
 
 /// How often to publish: `ms` clamped to 50..=1000, 100 when absent.
@@ -176,8 +192,12 @@ impl Probe {
     }
 }
 
-/// Every output port of the diagram as (`block.port`, model symbol). An `input` block's value lives under its tag.
-fn out_ports(d: &Diagram) -> Vec<(String, String)> {
+/// Every output port of the source's diagram (none for a model) as (`block.port`, model symbol). An `input` block's
+/// value lives under its tag.
+fn out_ports(src: &Source) -> Vec<(String, String)> {
+    let Source::Diagram(d) = src else {
+        return vec![];
+    };
     let symbol = |b: &str, key: String| {
         let tag = (d.blocks.iter()).find(|x| x.id == b && x.ty == "input");
         match tag.and_then(|x| x.params.get("tag")) {
@@ -235,14 +255,16 @@ impl Runs {
     pub fn start(
         &self,
         name: &str,
-        d: &Diagram,
+        src: impl Into<Source>,
         rev: u64,
         dir: &Path,
         publish: Duration,
         hardware: bool,
         exists: impl FnOnce() -> bool,
     ) -> Result<Vec<TagInfo>, RunError> {
-        let m = actions::load(d, dir).map_err(RunError::Load)?;
+        let src = src.into();
+        let m = actions::load_source(&src, dir).map_err(RunError::Load)?;
+        check_tag_count(m.tags().count() + m.input_tags().count())?;
         let tags = actions::tags_of(&m);
         let hw = if hardware && m.hardware_count() > 0 {
             HW_ARMED
@@ -254,7 +276,7 @@ impl Runs {
             rev,
             dt: m.dt,
             tags: tags.iter().map(|t| t.tag.clone()).collect(),
-            ports: out_ports(d),
+            ports: out_ports(&src),
         };
         let every = ((publish.as_secs_f64() / m.dt).round() as u64).max(1);
         let first = probe.event(&m, 0, 0.0, 0, hw);
@@ -276,8 +298,27 @@ impl Runs {
             return Err(RunError::TooMany);
         }
         let _ = self.tx.send(first);
-        let (r, tx, t) = (run.clone(), self.tx.clone(), self.table.clone());
-        let handle = std::thread::spawn(move || {
+        let handle = self.spawn(run.clone(), m, probe, every);
+        *run.handle.lock().unwrap() = Some(handle);
+        table.insert(name.to_string(), run);
+        drop(table);
+        if !exists() {
+            let _ = self.stop(name, "deleted");
+            return Err(RunError::Gone);
+        }
+        Ok(tags)
+    }
+
+    /// The thread that steps `m`; when it ends it leaves the table and sends the final event.
+    fn spawn(
+        &self,
+        r: Arc<Run>,
+        m: Model,
+        probe: Probe,
+        every: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let (tx, t) = (self.tx.clone(), self.table.clone());
+        std::thread::spawn(move || {
             let reason = guarded(|| drive(m, &r, &probe, every, &tx))
                 .unwrap_or_else(|e| format!("error: {e}"));
             let mut table = t.lock().unwrap();
@@ -292,15 +333,7 @@ impl Runs {
                     ..last
                 });
             }
-        });
-        *run.handle.lock().unwrap() = Some(handle);
-        table.insert(name.to_string(), run);
-        drop(table);
-        if !exists() {
-            let _ = self.stop(name, "deleted");
-            return Err(RunError::Gone);
-        }
-        Ok(tags)
+        })
     }
 
     fn get(&self, name: &str) -> Result<Arc<Run>, RunError> {

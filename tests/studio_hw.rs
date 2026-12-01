@@ -61,6 +61,8 @@ fn state(t: &str, y: &str) -> AppState {
             hosts: vec![],
             bases: Bases::default().with_host(),
         }),
+        #[cfg(feature = "elastic")]
+        tutor: std::sync::Arc::new(ferrofire::studio::tutor::Tutor::new(true, None, None)),
     };
     st.ws.lock().unwrap().create("a", Some(dg(y))).unwrap();
     st

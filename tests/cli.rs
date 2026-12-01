@@ -599,3 +599,146 @@ fn ibr_plant_checks_offline() {
         .expect("bess.soc line");
     assert!(soc > 0.49 && soc < 0.5, "soc {soc}");
 }
+
+/// The description column starts at the same offset on every line, long names included.
+#[test]
+fn template_list_columns_line_up() {
+    let out = text(&ff(&["template", "list"]).stdout);
+    let starts: Vec<_> = out
+        .lines()
+        .map(|l| {
+            let w: Vec<_> = l.split_whitespace().collect();
+            l.find(w[2]).unwrap()
+        })
+        .collect();
+    assert!(starts.windows(2).all(|p| p[0] == p[1]), "{out}");
+}
+
+/// `template list` / `template new`: the starter templates from the command line.
+#[test]
+fn template_list_prints_every_template() {
+    let o = ff(&["template", "list"]);
+    assert!(o.status.success());
+    let out = text(&o.stdout);
+    for n in [
+        "banshee-feeder1",
+        "ieee123",
+        "ieee13",
+        "ieee14",
+        "ieee8500",
+        "ieee9",
+        "waterway",
+        "lock-and-dam",
+        "pump-station",
+    ] {
+        assert!(
+            out.lines().any(|l| l.split_whitespace().nth(1) == Some(n)),
+            "{n}: {out}"
+        );
+    }
+    assert!(out.lines().next().unwrap().starts_with("power "), "{out}");
+    let j: serde_json::Value =
+        serde_json::from_str(&text(&ff(&["template", "list", "--json"]).stdout)).unwrap();
+    assert_eq!(j[0]["name"], "banshee-feeder1");
+    assert_eq!(j[0]["category"], "power");
+    assert_eq!(j[0]["files"][0]["as"], "{name}.yaml");
+}
+
+#[test]
+fn template_new_writes_files_and_refuses_existing() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-template-new");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let o = ff(&["template", "new", "waterway", d]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout).trim(), format!("wrote {d}/waterway.yaml"));
+    let o = ff(&["template", "new", "waterway", d, "--as", "river"]);
+    assert!(o.status.success());
+    assert!(dir.join("river.yaml").exists());
+    // the written file runs
+    let o = ff(&[
+        "check",
+        dir.join("river.yaml").to_str().unwrap(),
+        "--steps",
+        "5",
+    ]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let o = ff(&["template", "new", "waterway", d]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o.stderr)
+            .trim()
+            .ends_with("waterway.yaml already exists"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(text(&o.stderr).trim().lines().count(), 1);
+}
+
+#[test]
+fn template_new_refuses_bad_name_and_bad_dir() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-template-bad");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let file = dir.join("plain_file");
+    std::fs::write(&file, "x").unwrap();
+    for args in [
+        vec!["template", "new", "waterway", d, "--as", "../x"],
+        vec!["template", "new", "waterway", d, "--as", "A b"],
+        vec!["template", "new", "nope", d],
+        vec![
+            "template",
+            "new",
+            "waterway",
+            dir.join("missing").to_str().unwrap(),
+        ],
+        vec!["template", "new", "waterway", file.to_str().unwrap()],
+    ] {
+        let o = ff(&args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            text(&o.stderr).trim().lines().count(),
+            1,
+            "{args:?}: {}",
+            text(&o.stderr)
+        );
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "nothing written"
+    );
+}
+
+/// `lesson check`: the shipped lessons pass; a lesson file with a wrong number fails, exits 1 and names the step.
+#[test]
+fn lesson_check_passes_for_shipped_lessons_and_fails_for_a_broken_one() {
+    let o = ff(&["lesson", "check"]);
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(text(&o.stdout).contains("tank-to-quadruple"));
+    let o = ff(&["lesson", "check", "tank-to-quadruple", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert!(v[0]["steps"][0]["results"][0]["ok"].as_bool().unwrap());
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-lesson-broken");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/lessons/tank-to-quadruple/lesson.yaml"
+    ))
+    .unwrap();
+    // the closed-form level of step 1 is 10.09 cm; 11.5 is wrong
+    let broken = src.replacen("value: 10.09", "value: 11.5", 1);
+    assert_ne!(broken, src);
+    let f = dir.join("lesson.yaml");
+    std::fs::write(&f, broken).unwrap();
+    let o = ff(&["lesson", "check", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = text(&o.stdout);
+    assert!(out.contains("step 1") && out.contains("FAIL"), "{out}");
+    let o = ff(&["lesson", "check", "no-such-lesson"]);
+    assert_eq!(o.status.code(), Some(1));
+}

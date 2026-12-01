@@ -1,0 +1,19 @@
+name: quadruple-tank
+title: Quadruple-tank process
+category: industrial
+form: diagram
+description: >-
+  Johansson's quadruple-tank laboratory process: two pumps feed four coupled tanks through two valves, so each pump
+  fills one lower tank directly and the other lower tank through an upper one. The diagram is the paper's equation (1)
+  with its areas and outlet areas, starts at the paper's minimum-phase point P-, and carries two PI level loops on
+  tanks 1 and 2 (loop.auto). Moving the valves to the paper's P+ values makes the same process non-minimum phase.
+  The paper's printed P- levels are 4.7 percent out of balance at tank 3 (its own data, not a model error).
+source:
+  citation: "K. H. Johansson, The quadruple-tank process: a multivariable laboratory process with an adjustable zero, IEEE Trans. Control Systems Technology 8(3), 456-465, May 2000, DOI 10.1109/87.845876; equation (1) and the P-/P+ table on p. 457. The 0..10 V pump range and the PI gains are this template's (unverified)."
+  url: https://doi.org/10.1109/87.845876
+  licence: equations and parameter values from the paper, cited; no code taken
+try_first:
+  - "Write h1.sp=14 and watch tank1.h rise to 14 cm within a few minutes while tank2.h returns to 12.7 cm."
+  - "Write valve.gamma1=0.43, valve.gamma2=0.34, pump1.k=3.14, pump2.k=3.29, pump1.v_man=3.15, pump2.v_man=3.15, h1.sp=12.6, h2.sp=13.0 (the paper's P+ point) and watch the decentralised PI loops (kp 1, ki 0.02) go unstable at P+: tank1 and tank3 climb past 27 cm by 10 minutes and pin at about 31.5 cm by 20 minutes with tank4 empty and pump1.v at 0 V, so the tanks filling is the model working, not a fault; the zero location is not asserted (the paper's zeros on p. 459 were not read: unverified)."
+files:
+  - {from: quadruple-tank.yaml, as: "{name}.yaml"}

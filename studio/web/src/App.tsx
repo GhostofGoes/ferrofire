@@ -6,9 +6,12 @@ import { Canvas } from "./Canvas";
 import { HardwareToggle } from "./HardwareDialog";
 import { ImportDialog } from "./ImportDialog";
 import { Inspector } from "./Inspector";
+import { LessonsPanel } from "./LessonsPanel";
+import { TutorPanel } from "./TutorPanel";
 import { LivePanel, LivePlots, LiveStatus } from "./LivePanel";
 import { disarmRun, issuesOf, startRun, stopRun } from "./live";
 import { Palette } from "./Palette";
+import { TemplateDialog } from "./TemplateDialog";
 import { RunPanel } from "./RunPanel";
 import { say, useStore } from "./store";
 import { Toasts } from "./Toasts";
@@ -20,6 +23,7 @@ export function App() {
   const [naming, setNaming] = useState(false);
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<string>();
+  const [dragFrom, setDragFrom] = useState<{ block: string; port: string }>();
   const [picked, setPicked] = useState<string[]>([]);
   const [subsystems, setSubsystems] = useState(false);
   const [sim, setSim] = useState(false);
@@ -28,6 +32,9 @@ export function App() {
   const [hardware, setHardware] = useState(false);
   useEffect(() => setHardware(false), [state.open?.name, state.run === undefined]);
   const hasHardware = !!state.open?.diagram.blocks.some((b) => state.registry.find((t) => t.name === b.type)?.group === "hardware");
+  const [templating, setTemplating] = useState(false);
+  const [lessons, setLessons] = useState(false);
+  const [tutor, setTutor] = useState(false);
   // a block id means nothing in another diagram, and the simulate drawer belongs to one
   useEffect(() => {
     setSelected(undefined);
@@ -36,6 +43,8 @@ export function App() {
   }, [state.open?.name]);
   const toast = (text: string) => dispatch({ type: "toast", text });
   const running = state.open?.name;
+  // a run-only model has no canvas: it runs, but there is nothing to validate, simulate, arrange or bundle
+  const canvas = state.open !== undefined && state.open.model === undefined;
   const go = async () => {
     if (!running) return;
     try {
@@ -90,8 +99,8 @@ export function App() {
           </form>
         )}
         {state.open && <span className="sub">rev {state.open.rev}</span>}
-        {state.open && <IssuePill issues={state.open.issues} select={setSelected} />}
-        {state.open && (
+        {canvas && <IssuePill issues={state.open!.issues} select={setSelected} />}
+        {canvas && (
           <button
             className="btn"
             onClick={() =>
@@ -103,7 +112,7 @@ export function App() {
             Validate
           </button>
         )}
-        {state.open && (
+        {canvas && (
           <button className="btn" aria-pressed={sim} disabled={!!state.run} onClick={() => setSim(!sim)}>
             Simulate
           </button>
@@ -119,8 +128,17 @@ export function App() {
               ▶ Run live
             </button>
           ))}
-        {state.open && <ArrangeMenu picked={picked} subsystems={subsystems} onSubsystems={setSubsystems} />}
-        {state.open && <Bundle key={state.open.name} />}
+        {canvas && <ArrangeMenu picked={picked} subsystems={subsystems} onSubsystems={setSubsystems} />}
+        {canvas && <Bundle key={state.open!.name} />}
+        <button className="btn" onClick={() => setTemplating(true)}>
+          New from template…
+        </button>
+        <button className="btn" aria-pressed={lessons} onClick={() => setLessons(!lessons)}>
+          Lessons
+        </button>
+        <button className="btn" aria-pressed={tutor} onClick={() => setTutor(!tutor)}>
+          Tutor
+        </button>
         <button className="btn" onClick={() => setImporting(true)}>
           Import…
         </button>
@@ -148,21 +166,26 @@ export function App() {
         </div>
       )}
       <main>
-        <Palette />
+        <Palette selected={selected} from={dragFrom} />
         <div className="center">
           <div className="canvas">
-            {state.open ? (
-              <Canvas open={state.open} selected={selected} onSelect={setSelected} onPick={setPicked} subsystems={subsystems} />
+            {state.open?.model !== undefined ? (
+              <pre className="sub" aria-label="Model text">
+                {state.open.model}
+              </pre>
+            ) : state.open ? (
+              <Canvas open={state.open} selected={selected} onSelect={setSelected} onDragFrom={setDragFrom} onPick={setPicked} subsystems={subsystems} />
             ) : (
               <p className="sub empty">Choose or create a diagram.</p>
             )}
           </div>
           {state.open && state.run && <LivePlots key={state.open.name} />}
-          {state.open && !state.run && sim && <RunPanel key={state.open.name} onClose={() => setSim(false)} />}
+          {canvas && !state.run && sim && <RunPanel key={state.open!.name} onClose={() => setSim(false)} />}
         </div>
-        {state.run ? <LivePanel /> : <Inspector selected={selected} />}
+        {tutor ? <TutorPanel onClose={() => setTutor(false)} /> : lessons ? <LessonsPanel onClose={() => setLessons(false)} /> : state.run ? <LivePanel /> : canvas ? <Inspector selected={selected} /> : <aside />}
       </main>
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
+      {templating && <TemplateDialog onClose={() => setTemplating(false)} />}
       <Toasts />
     </>
   );

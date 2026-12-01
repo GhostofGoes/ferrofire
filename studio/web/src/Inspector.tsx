@@ -5,8 +5,20 @@ import { useStore, type Open } from "./store";
 
 const shown = (v: Param | undefined) => (v === undefined ? "" : Array.isArray(v) ? v.join(", ") : String(v));
 
-function ParamRow({ spec, value, commit }: { spec: ParamSpec; value: Param | undefined; commit(text: string): void }) {
+/** `names`: what an expression may refer to, from /api/suggest; shown as the input's suggestions. */
+function ParamRow({ spec, value, commit, o, block }: { spec: ParamSpec; value: Param | undefined; commit(text: string): void; o: Open; block: string }) {
   const [text, setText] = useState(shown(value));
+  const [names, setNames] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    if (spec.kind === "Expr")
+      api<{ names: string[] }>("GET", `/api/suggest?kind=param&diagram=${encodeURIComponent(o.name)}&block=${encodeURIComponent(block)}&param=${encodeURIComponent(spec.name)}`)
+        .then((r) => live && setNames(r.names))
+        .catch(() => live && setNames([]));
+    return () => {
+      live = false;
+    };
+  }, [spec.kind, spec.name, o.name, o.rev, block]);
   const done = () => text.trim() !== shown(value) && commit(text);
   return (
     <tr>
@@ -18,11 +30,19 @@ function ParamRow({ spec, value, commit }: { spec: ParamSpec; value: Param | und
         <input
           className="in"
           aria-label={spec.name}
+          list={names.length ? `names-${block}-${spec.name}` : undefined}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onBlur={done}
           onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
         />
+        {names.length > 0 && (
+          <datalist id={`names-${block}-${spec.name}`}>
+            {names.map((n) => (
+              <option key={n} value={n} />
+            ))}
+          </datalist>
+        )}
       </td>
     </tr>
   );
@@ -85,6 +105,8 @@ function BlockInfo({ o, block }: { o: Open; block: Block }) {
             <ParamRow
               key={`${block.id}.${p.name}=${shown(block.params?.[p.name])}`}
               spec={p}
+              o={o}
+              block={block.id}
               value={block.params?.[p.name]}
               commit={(t) => void edit([paramOp(block.id, p.name, t, p.kind === "List")])}
             />

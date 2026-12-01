@@ -1,0 +1,756 @@
+# IEEE 14-bus test case (MATPOWER case14), imported with `ferrofire import-case`; no hand edits.
+version: 2
+dt: 0.1
+blocks:
+- id: bus_1
+  type: bus
+  params:
+    number: 1.0
+    type: slack
+    vm: 1.06
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 0.0
+  - 0.0
+- id: bus_2
+  type: bus
+  params:
+    number: 2.0
+    type: pv
+    va: -4.98
+    vm: 1.045
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 240.0
+  - 0.0
+- id: load_2
+  type: load
+  params:
+    p_mw: 21.7
+    q_mvar: 12.7
+  at:
+  - 320.0
+  - 90.0
+- id: bus_3
+  type: bus
+  params:
+    number: 3.0
+    type: pv
+    va: -12.72
+    vm: 1.01
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 480.0
+  - 0.0
+- id: load_3
+  type: load
+  params:
+    p_mw: 94.2
+    q_mvar: 19.0
+  at:
+  - 560.0
+  - 90.0
+- id: bus_4
+  type: bus
+  params:
+    number: 4.0
+    type: pq
+    va: -10.33
+    vm: 1.019
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 720.0
+  - 0.0
+- id: load_4
+  type: load
+  params:
+    p_mw: 47.8
+    q_mvar: -3.9
+  at:
+  - 800.0
+  - 90.0
+- id: bus_5
+  type: bus
+  params:
+    number: 5.0
+    type: pq
+    va: -8.78
+    vm: 1.02
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 0.0
+  - 240.0
+- id: load_5
+  type: load
+  params:
+    p_mw: 7.6
+    q_mvar: 1.6
+  at:
+  - 80.0
+  - 330.0
+- id: bus_6
+  type: bus
+  params:
+    number: 6.0
+    type: pv
+    va: -14.22
+    vm: 1.07
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 240.0
+  - 240.0
+- id: load_6
+  type: load
+  params:
+    p_mw: 11.2
+    q_mvar: 7.5
+  at:
+  - 320.0
+  - 330.0
+- id: bus_7
+  type: bus
+  params:
+    number: 7.0
+    type: pq
+    va: -13.37
+    vm: 1.062
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 480.0
+  - 240.0
+- id: bus_8
+  type: bus
+  params:
+    number: 8.0
+    type: pv
+    va: -13.36
+    vm: 1.09
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 720.0
+  - 240.0
+- id: bus_9
+  type: bus
+  params:
+    number: 9.0
+    type: pq
+    va: -14.94
+    vm: 1.056
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 0.0
+  - 480.0
+- id: load_9
+  type: load
+  params:
+    p_mw: 29.5
+    q_mvar: 16.6
+  at:
+  - 80.0
+  - 570.0
+- id: bus_10
+  type: bus
+  params:
+    number: 10.0
+    type: pq
+    va: -15.1
+    vm: 1.051
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 240.0
+  - 480.0
+- id: load_10
+  type: load
+  params:
+    p_mw: 9.0
+    q_mvar: 5.8
+  at:
+  - 320.0
+  - 570.0
+- id: bus_11
+  type: bus
+  params:
+    number: 11.0
+    type: pq
+    va: -14.79
+    vm: 1.057
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 480.0
+  - 480.0
+- id: load_11
+  type: load
+  params:
+    p_mw: 3.5
+    q_mvar: 1.8
+  at:
+  - 560.0
+  - 570.0
+- id: bus_12
+  type: bus
+  params:
+    number: 12.0
+    type: pq
+    va: -15.07
+    vm: 1.055
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 720.0
+  - 480.0
+- id: load_12
+  type: load
+  params:
+    p_mw: 6.1
+    q_mvar: 1.6
+  at:
+  - 800.0
+  - 570.0
+- id: bus_13
+  type: bus
+  params:
+    number: 13.0
+    type: pq
+    va: -15.16
+    vm: 1.05
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 0.0
+  - 720.0
+- id: load_13
+  type: load
+  params:
+    p_mw: 13.5
+    q_mvar: 5.8
+  at:
+  - 80.0
+  - 810.0
+- id: bus_14
+  type: bus
+  params:
+    number: 14.0
+    type: pq
+    va: -16.04
+    vm: 1.036
+    vmax: 1.06
+    vmin: 0.94
+  at:
+  - 240.0
+  - 720.0
+- id: load_14
+  type: load
+  params:
+    p_mw: 14.9
+    q_mvar: 5.0
+  at:
+  - 320.0
+  - 810.0
+- id: gen_1
+  type: generator
+  params:
+    pg: 232.4
+    pmax: 332.4
+    qg: -16.9
+    qmax: 10.0
+    vg: 1.06
+  at:
+  - -80.0
+  - 90.0
+- id: gen_2
+  type: generator
+  params:
+    pg: 40.0
+    pmax: 140.0
+    qg: 42.4
+    qmax: 50.0
+    qmin: -40.0
+    vg: 1.045
+  at:
+  - 160.0
+  - 90.0
+- id: gen_3
+  type: generator
+  params:
+    pmax: 100.0
+    qg: 23.4
+    qmax: 40.0
+    vg: 1.01
+  at:
+  - 400.0
+  - 90.0
+- id: gen_6
+  type: generator
+  params:
+    pmax: 100.0
+    qg: 12.2
+    qmax: 24.0
+    qmin: -6.0
+    vg: 1.07
+  at:
+  - 160.0
+  - 330.0
+- id: gen_8
+  type: generator
+  params:
+    pmax: 100.0
+    qg: 17.4
+    qmax: 24.0
+    qmin: -6.0
+    vg: 1.09
+  at:
+  - 640.0
+  - 330.0
+- id: line_1_2
+  type: line
+  params:
+    b: 0.0528
+    r: 0.01938
+    rate: 9900.0
+    x: 0.05917
+  at:
+  - 120.0
+  - 40.0
+- id: breaker_1_2
+  type: breaker
+  params:
+    "on": line_1_2
+  at:
+  - 120.0
+  - -40.0
+- id: line_1_5
+  type: line
+  params:
+    b: 0.0492
+    r: 0.05403
+    rate: 9900.0
+    x: 0.22304
+  at:
+  - 0.0
+  - 160.0
+- id: breaker_1_5
+  type: breaker
+  params:
+    "on": line_1_5
+  at:
+  - 0.0
+  - 80.0
+- id: line_2_3
+  type: line
+  params:
+    b: 0.0438
+    r: 0.04699
+    rate: 9900.0
+    x: 0.19797
+  at:
+  - 360.0
+  - 40.0
+- id: breaker_2_3
+  type: breaker
+  params:
+    "on": line_2_3
+  at:
+  - 360.0
+  - -40.0
+- id: line_2_4
+  type: line
+  params:
+    b: 0.034
+    r: 0.05811
+    rate: 9900.0
+    x: 0.17632
+  at:
+  - 480.0
+  - 40.0
+- id: breaker_2_4
+  type: breaker
+  params:
+    "on": line_2_4
+  at:
+  - 480.0
+  - -40.0
+- id: line_2_5
+  type: line
+  params:
+    b: 0.0346
+    r: 0.05695
+    rate: 9900.0
+    x: 0.17388
+  at:
+  - 120.0
+  - 160.0
+- id: breaker_2_5
+  type: breaker
+  params:
+    "on": line_2_5
+  at:
+  - 120.0
+  - 80.0
+- id: line_3_4
+  type: line
+  params:
+    b: 0.0128
+    r: 0.06701
+    rate: 9900.0
+    x: 0.17103
+  at:
+  - 600.0
+  - 40.0
+- id: breaker_3_4
+  type: breaker
+  params:
+    "on": line_3_4
+  at:
+  - 600.0
+  - -40.0
+- id: line_4_5
+  type: line
+  params:
+    r: 0.01335
+    rate: 9900.0
+    x: 0.04211
+  at:
+  - 360.0
+  - 160.0
+- id: breaker_4_5
+  type: breaker
+  params:
+    "on": line_4_5
+  at:
+  - 360.0
+  - 80.0
+- id: transformer_4_7
+  type: transformer
+  params:
+    r: 0.0
+    rate: 9900.0
+    tap: 0.978
+    x: 0.20912
+  at:
+  - 600.0
+  - 160.0
+- id: breaker_4_7
+  type: breaker
+  params:
+    "on": transformer_4_7
+  at:
+  - 600.0
+  - 80.0
+- id: transformer_4_9
+  type: transformer
+  params:
+    r: 0.0
+    rate: 9900.0
+    tap: 0.969
+    x: 0.55618
+  at:
+  - 360.0
+  - 280.0
+- id: breaker_4_9
+  type: breaker
+  params:
+    "on": transformer_4_9
+  at:
+  - 360.0
+  - 200.0
+- id: transformer_5_6
+  type: transformer
+  params:
+    r: 0.0
+    rate: 9900.0
+    tap: 0.932
+    x: 0.25202
+  at:
+  - 120.0
+  - 280.0
+- id: breaker_5_6
+  type: breaker
+  params:
+    "on": transformer_5_6
+  at:
+  - 120.0
+  - 200.0
+- id: line_6_11
+  type: line
+  params:
+    r: 0.09498
+    rate: 9900.0
+    x: 0.1989
+  at:
+  - 360.0
+  - 400.0
+- id: breaker_6_11
+  type: breaker
+  params:
+    "on": line_6_11
+  at:
+  - 360.0
+  - 320.0
+- id: line_6_12
+  type: line
+  params:
+    r: 0.12291
+    rate: 9900.0
+    x: 0.25581
+  at:
+  - 480.0
+  - 400.0
+- id: breaker_6_12
+  type: breaker
+  params:
+    "on": line_6_12
+  at:
+  - 480.0
+  - 320.0
+- id: line_6_13
+  type: line
+  params:
+    r: 0.06615
+    rate: 9900.0
+    x: 0.13027
+  at:
+  - 120.0
+  - 520.0
+- id: breaker_6_13
+  type: breaker
+  params:
+    "on": line_6_13
+  at:
+  - 120.0
+  - 440.0
+- id: line_7_8
+  type: line
+  params:
+    r: 0.0
+    rate: 9900.0
+    x: 0.17615
+  at:
+  - 600.0
+  - 280.0
+- id: breaker_7_8
+  type: breaker
+  params:
+    "on": line_7_8
+  at:
+  - 600.0
+  - 200.0
+- id: line_7_9
+  type: line
+  params:
+    r: 0.0
+    rate: 9900.0
+    x: 0.11001
+  at:
+  - 240.0
+  - 400.0
+- id: breaker_7_9
+  type: breaker
+  params:
+    "on": line_7_9
+  at:
+  - 240.0
+  - 320.0
+- id: line_9_10
+  type: line
+  params:
+    r: 0.03181
+    rate: 9900.0
+    x: 0.0845
+  at:
+  - 120.0
+  - 520.0
+- id: breaker_9_10
+  type: breaker
+  params:
+    "on": line_9_10
+  at:
+  - 120.0
+  - 440.0
+- id: line_9_14
+  type: line
+  params:
+    r: 0.12711
+    rate: 9900.0
+    x: 0.27038
+  at:
+  - 120.0
+  - 640.0
+- id: breaker_9_14
+  type: breaker
+  params:
+    "on": line_9_14
+  at:
+  - 120.0
+  - 560.0
+- id: line_10_11
+  type: line
+  params:
+    r: 0.08205
+    rate: 9900.0
+    x: 0.19207
+  at:
+  - 360.0
+  - 520.0
+- id: breaker_10_11
+  type: breaker
+  params:
+    "on": line_10_11
+  at:
+  - 360.0
+  - 440.0
+- id: line_12_13
+  type: line
+  params:
+    r: 0.22092
+    rate: 9900.0
+    x: 0.19988
+  at:
+  - 360.0
+  - 640.0
+- id: breaker_12_13
+  type: breaker
+  params:
+    "on": line_12_13
+  at:
+  - 360.0
+  - 560.0
+- id: line_13_14
+  type: line
+  params:
+    r: 0.17093
+    rate: 9900.0
+    x: 0.34802
+  at:
+  - 120.0
+  - 760.0
+- id: breaker_13_14
+  type: breaker
+  params:
+    "on": line_13_14
+  at:
+  - 120.0
+  - 680.0
+wires:
+- from: bus_2.t
+  to: load_2.t
+- from: bus_3.t
+  to: load_3.t
+- from: bus_4.t
+  to: load_4.t
+- from: bus_5.t
+  to: load_5.t
+- from: bus_6.t
+  to: load_6.t
+- from: bus_9.t
+  to: load_9.t
+- from: bus_10.t
+  to: load_10.t
+- from: bus_11.t
+  to: load_11.t
+- from: bus_12.t
+  to: load_12.t
+- from: bus_13.t
+  to: load_13.t
+- from: bus_14.t
+  to: load_14.t
+- from: bus_1.t
+  to: gen_1.t
+- from: bus_2.t
+  to: gen_2.t
+- from: bus_3.t
+  to: gen_3.t
+- from: bus_6.t
+  to: gen_6.t
+- from: bus_8.t
+  to: gen_8.t
+- from: bus_1.t
+  to: line_1_2.a
+- from: line_1_2.b
+  to: bus_2.t
+- from: bus_1.t
+  to: line_1_5.a
+- from: line_1_5.b
+  to: bus_5.t
+- from: bus_2.t
+  to: line_2_3.a
+- from: line_2_3.b
+  to: bus_3.t
+- from: bus_2.t
+  to: line_2_4.a
+- from: line_2_4.b
+  to: bus_4.t
+- from: bus_2.t
+  to: line_2_5.a
+- from: line_2_5.b
+  to: bus_5.t
+- from: bus_3.t
+  to: line_3_4.a
+- from: line_3_4.b
+  to: bus_4.t
+- from: bus_4.t
+  to: line_4_5.a
+- from: line_4_5.b
+  to: bus_5.t
+- from: bus_4.t
+  to: transformer_4_7.a
+- from: transformer_4_7.b
+  to: bus_7.t
+- from: bus_4.t
+  to: transformer_4_9.a
+- from: transformer_4_9.b
+  to: bus_9.t
+- from: bus_5.t
+  to: transformer_5_6.a
+- from: transformer_5_6.b
+  to: bus_6.t
+- from: bus_6.t
+  to: line_6_11.a
+- from: line_6_11.b
+  to: bus_11.t
+- from: bus_6.t
+  to: line_6_12.a
+- from: line_6_12.b
+  to: bus_12.t
+- from: bus_6.t
+  to: line_6_13.a
+- from: line_6_13.b
+  to: bus_13.t
+- from: bus_7.t
+  to: line_7_8.a
+- from: line_7_8.b
+  to: bus_8.t
+- from: bus_7.t
+  to: line_7_9.a
+- from: line_7_9.b
+  to: bus_9.t
+- from: bus_9.t
+  to: line_9_10.a
+- from: line_9_10.b
+  to: bus_10.t
+- from: bus_9.t
+  to: line_9_14.a
+- from: line_9_14.b
+  to: bus_14.t
+- from: bus_10.t
+  to: line_10_11.a
+- from: line_10_11.b
+  to: bus_11.t
+- from: bus_12.t
+  to: line_12_13.a
+- from: line_12_13.b
+  to: bus_13.t
+- from: bus_13.t
+  to: line_13_14.a
+- from: line_13_14.b
+  to: bus_14.t
