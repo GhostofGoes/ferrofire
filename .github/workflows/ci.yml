@@ -65,9 +65,16 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-grammar-static-${{ hashFiles('docker/**') }}
       - name: Format, clippy, dryer, cargo-deny
         run: make TARGET_VOLUME=0 fmt-check lint dry deny
+      # The container wrote the grammar as root; hand it to the runner user so it can be cached. (A hashFiles() test on it in
+      # an if: failed the job outright on main, continue-on-error or not.)
+      - name: Own the tree-sitter grammar
+        id: grammarown
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true'
+        run: test -d target-linux/tree-sitter-grammars && sudo chown -R "$(id -u):$(id -g)" target-linux/tree-sitter-grammars
       - name: Save the tree-sitter grammar
         continue-on-error: true
-        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && hashFiles('target-linux/tree-sitter-grammars/**') != ''
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && steps.grammarown.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux/tree-sitter-grammars
@@ -126,9 +133,16 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
         run: make TARGET_VOLUME=0 crap
+      # The container wrote the grammar as root; hand it to the runner user so it can be cached. (A hashFiles() test on it in
+      # an if: failed the job outright on main, continue-on-error or not.)
+      - name: Own the tree-sitter grammar
+        id: grammarown
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true'
+        run: test -d target-linux/tree-sitter-grammars && sudo chown -R "$(id -u):$(id -g)" target-linux/tree-sitter-grammars
       - name: Save the tree-sitter grammar
         continue-on-error: true
-        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && hashFiles('target-linux/tree-sitter-grammars/**') != ''
+        if: github.event_name == 'push' && steps.grammar.outputs.cache-hit != 'true' && steps.grammarown.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target-linux/tree-sitter-grammars
