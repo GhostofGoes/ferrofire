@@ -123,6 +123,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-grammar-coverage-${{ hashFiles('docker/**') }}
       # crap depends on golden and image; its cargo llvm-cov run is the only test run in CI (no doctests exist in src).
       - name: Tests under coverage, then the CRAP gate
+        env:
+          NEXTEST_PROFILE: ci
         run: make TARGET_VOLUME=0 crap
       - name: Save the tree-sitter grammar
         continue-on-error: true

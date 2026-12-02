@@ -1,0 +1,12 @@
+# cargo-nextest settings. The default profile (local runs) keeps nextest's defaults.
+
+# CI's coverage run (make crap with NEXTEST_PROFILE=ci): most of the suite waits on sockets and timers rather than the CPU,
+# so running more tests than the runner has cores overlaps the waiting (451 s of test time took 117 s on 4 threads).
+[profile.ci]
+test-threads = 8
+fail-fast = false
+
+# Tests that measure wall-clock timing keep the CPU share they had at one test per core: each takes half the slots.
+[[profile.ci.overrides]]
+filter = 'binary(hil_model) | binary(studio_run) | binary(studio_hw) | binary(bundle) | test(/^hw::device::/)'
+threads-required = 4
