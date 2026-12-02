@@ -18,7 +18,7 @@ TARGET_VOL := $(shell tools/target-volume.sh $(CURDIR))
 VOLMNT := $(if $(filter 1,$(TARGET_VOLUME)),-v $(TARGET_VOL):/src/target-linux)
 # crapper, dryer and mutator fetch their tree-sitter grammar on first use; keeping it in the build dir means one download per
 # worktree (and one CI cache), not one per container run.
-DOCKER_RUN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src $(VOLMNT) -w /src -e CARGO_TARGET_DIR=/src/target-linux -e CARGO_BUILD_JOBS=$(CARGO_JOBS) -e TREE_SITTER_LANGUAGE_PACK_CACHE_DIR=/src/target-linux/tree-sitter-grammars
+DOCKER_RUN := docker run --rm --platform $(PLATFORM) -v $(CURDIR):/src $(VOLMNT) -w /src -e CARGO_TARGET_DIR=/src/target-linux -e CARGO_BUILD_JOBS=$(CARGO_JOBS) -e NEXTEST_PROFILE -e TREE_SITTER_LANGUAGE_PACK_CACHE_DIR=/src/target-linux/tree-sitter-grammars
 IN := $(DOCKER_RUN) $(IMAGE)
 # $(call PUBLISH,debug/ferrofire ...): copy those files from the container's target-linux to the host's target-linux/, for what runs outside the build
 # container (conformance, bench and hil scripts, scp to a board). Nothing to do with TARGET_VOLUME=0, where the host dir is the build dir.
