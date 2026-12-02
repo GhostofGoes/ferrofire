@@ -240,9 +240,6 @@ jobs:
           --skip hw::device::tests::the_thread_polls_at_its_period_and_a_disarm_does_not_wait_for_the_next_one
           --skip hw::device::tests::a_watchdog_device_is_rewritten_every_200_ms_whatever_the_period
           --skip step_time_and_overruns_are_reported
-      # Only relinks the bin if the tests did not leave target/release/ferrofire.
-      - name: Build the studio binary
-        run: cargo build --release --locked
       - name: Prune workspace artefacts from the cache
         id: prune
         # Cache housekeeping never fails a gate: if the prune fails, the cache is simply not saved.
@@ -256,6 +253,8 @@ jobs:
         with:
           path: target/release
           key: ${{ runner.os }}-${{ runner.arch }}-macos-15-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # cargo test builds target/release/ferrofire for the integration tests; a separate cargo build here recompiled the
+      # dependencies without the dev-dependency features (1.4 to 2.8 min) for no gain.
       - name: Studio serves the editor
         run: |
           mkdir -p "$RUNNER_TEMP/studio"
@@ -263,3 +262,17 @@ jobs:
           pid=$!
           trap 'kill $pid' EXIT
           curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:17655/ | grep -q 'id="root"'
+
+  # The one check to require on main: green only when every gate passed (fuzz runs on main only, so it may be skipped).
+  ci-ok:
+    if: always()
+    needs: [static, coverage, macos, fuzz]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Every gate passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'to_entries | all(.value.result == "success" or (.key == "fuzz" and .value.result == "skipped"))' >/dev/null
